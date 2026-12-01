@@ -42,6 +42,20 @@ class Contract(unittest.TestCase):
     def opened(self,w,signature=("new-window","new-form","Target"),form_name="Catalog.Items.Target",success=True):
         w.snapshots["destination"]={"signature":signature}
         return dict(success=success,snapshot_id="destination",window={"title":"Target","form_name":form_name},values={})
+    def test_inline_help_refuses_duplicate_titles_even_for_hidden_fields(self):
+        w=Fake()
+        original=dict(name="Code", key="field", handle="one", title="Caption", type="InputField")
+        duplicate=dict(original, name="Hidden", key="hidden", handle="two", title="Caption:", visible=False)
+        w.snapshots["owned"]["elements"]=[original]
+        args=dict(operation="action",action="field_help_open",element="Code",snapshot_id="owned",
+                  expected_window="Card",expected_form="Catalog.Items.Object")
+        with patch.object(w,"elements",return_value=[original,duplicate]), \
+             patch.object(module.WindowEngine,"open_field_help") as help:
+            result=w.handle(args)
+            self.assertFalse(result["action_dispatched"])
+            self.assertIn("unique visible",result["message"])
+            help.assert_not_called()
+
     def test_table_open_requires_changed_target_form_snapshot(self):
         w=Fake()
         with patch.object(module.TableEngine,"run",side_effect=lambda *a,**k:dict(success=True,postcondition_verified=False,row_activation_acknowledged=True)),patch.object(w,"wait_capture",side_effect=lambda *a,**k:self.opened(w)):

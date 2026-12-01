@@ -418,6 +418,29 @@ class Worker:
             raise Rejected("Active form differs from expected_form")
         action = request.get("action")
         self.stage = "dispatch"
+        if action == "field_help_open":
+            if batch or not form or not public.get("form_name") or request.get("expected_form") != public["form_name"]:
+                raise Rejected("Inline help requires a standalone action on the exact managed form")
+            target = self.one(snapshot["elements"], request.get("element"))
+            elements = self.elements(form)
+            current = self.one(elements, request.get("element"))
+            title = current.get("title")
+            if (current.get("type") != "InputField" or not isinstance(title,str) or not title.strip()
+                    or len(title)>256 or any(target.get(k)!=current.get(k) for k in ("key","handle","title","type"))):
+                raise Rejected("The observed input field changed or has no accessible title")
+            engine = ControlEngine(self, Rejected)
+            def label(item):
+                return str(item.get("title") or "").rstrip(":").strip()
+            expected_label = label(current)
+            if (not expected_label or sum(i.get("type") == "InputField" and label(i) == expected_label for i in elements) != 1
+                    or sum(i.get("type") == "InputField" and label(i) == expected_label for i in snapshot["elements"]) != 1
+                    or engine.flag(self.guids.CURRENT_VISIBLE,current) is not True):
+                raise Rejected("A unique visible input field title is required for inline help")
+            engine.guard((window["key"], form["handle"]))
+            self.identity()
+            text = WindowEngine(self, Rejected).open_field_help(public, title)
+            return dict(success=True, action=action, action_dispatched=self.dispatched,
+                        postcondition_verified=True, window=public, element=request["element"], help_text=text)
         if action in WINDOW_ACTIONS:
             if batch:
                 raise Rejected("Native UI actions require standalone observed snapshots")

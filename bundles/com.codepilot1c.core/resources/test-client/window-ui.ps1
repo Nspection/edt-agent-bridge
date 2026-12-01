@@ -44,6 +44,87 @@ function Frame {
  if($found.Count -ne 1){Fail 'source_header_absent_or_ambiguous'}
  return $found[0]
 }
+
+function Field-Help($frame){
+ $names=[System.Windows.Automation.OrCondition]::new((Name-Condition $request.field_title),(Name-Condition ($request.field_title+':')))
+ $filter=[System.Windows.Automation.AndCondition]::new($names,(Type-Condition ([System.Windows.Automation.ControlType]::Edit)))
+ $edits=@($frame.container.FindAll([System.Windows.Automation.TreeScope]::Descendants,$filter)|Where-Object {!$_.Current.IsOffscreen -and $_.Current.ProcessId -eq [int]$request.pid})
+ if($edits.Count -ne 1){Fail 'help_field_absent_or_ambiguous'}
+ $edit=$edits[0];$help=[string]$edit.Current.HelpText
+ if(!$help.Trim() -or $help.Length -gt 4096 -or $edit.Current.BoundingRectangle.IsEmpty){Fail 'field_help_text_unavailable'}
+ $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+ $parent=$walker.GetParent($edit);if(!$parent){Fail 'help_field_parent_unavailable'}
+ $group=$walker.GetParent($parent);if(!$group -or $group.Current.ProcessId -ne [int]$request.pid){Fail 'help_field_group_unavailable'}
+ $box=Rect $edit;$buttons=@()
+ foreach($item in $group.FindAll([System.Windows.Automation.TreeScope]::Children,(Type-Condition ([System.Windows.Automation.ControlType]::Button)))){
+  if($item.Current.ProcessId -ne [int]$request.pid -or $item.Current.IsOffscreen -or !$item.Current.IsEnabled -or $item.Current.Name -or $item.Current.BoundingRectangle.IsEmpty){continue}
+  $rect=Rect $item;$gap=$rect[0]-($box[0]+$box[2]);$mid=$rect[1]+$rect[3]/2
+  if($gap -lt 0 -or $gap -gt $box[3]/2 -or $mid -lt $box[1] -or $mid -gt $box[1]+$box[3] -or $rect[2] -le 2 -or $rect[2] -gt $box[3] -or $rect[3] -le 2 -or $rect[3] -gt $box[3]){continue}
+  $pattern=$null
+  if($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)){$buttons+=,@{node=$item;bounds=$rect}}
+ }
+ if($buttons.Count -ne 1){Fail 'help_button_absent_or_ambiguous'}
+ return [ordered]@{frame=$frame.reference;field=(Rid $edit);group=(Rid $group);button=(Rid $buttons[0].node);bounds=$buttons[0].bounds;text=$help}
+}
+function Help-Panes($frame,$reference){
+ $b=$reference.bounds;$scale=[Math]::Max($b[3],10)
+ $filter=Type-Condition ([System.Windows.Automation.ControlType]::Pane)
+ return @($frame.container.FindAll([System.Windows.Automation.TreeScope]::Descendants,$filter)|Where-Object{
+  if($_.Current.ProcessId -ne [int]$request.pid -or $_.Current.IsOffscreen -or $_.Current.BoundingRectangle.IsEmpty){return $false}
+  $r=Rect $_
+  return $r[2] -gt $b[2] -and $r[3] -gt $b[3] -and $r[3] -lt 18*$scale -and
+   [Math]::Abs($r[0]+$r[2]-($b[0]+$b[2])) -le $scale -and
+   $r[1] -ge ($b[1]+$b[3]-$scale/2) -and $r[1] -le ($b[1]+$b[3]+$scale)
+ })
+}
+function Visible-HelpText($frame,$reference,$previous){
+ $filter=[System.Windows.Automation.AndCondition]::new((Name-Condition $reference.text),(Type-Condition ([System.Windows.Automation.ControlType]::Text)))
+ $found=@{}
+ foreach($pane in (Help-Panes $frame $reference)){
+  if((Rid $pane) -in $previous){continue}
+  foreach($node in $pane.FindAll([System.Windows.Automation.TreeScope]::Descendants,$filter)){
+   if($node.Current.ProcessId -eq [int]$request.pid -and !$node.Current.IsOffscreen -and !$node.Current.BoundingRectangle.IsEmpty){$found[(Rid $node)]=$node}
+  }
+ }
+ return @($found.Values)
+}
+function Open-FieldHelp {
+ $script:phase='probe';Check-Process
+ $frame=Frame;$before=Field-Help $frame
+ if(@(Visible-HelpText $frame $before @()).Count){Fail 'field_help_already_visible'}
+ if(!$frame.reference.window.Enabled -or [BridgeWindowUi]::Active($frame.reference.window.Thread) -cne $frame.reference.window.Handle){Fail 'source_frame_not_active_or_enabled'}
+ $rect=$before.bounds;$point=[BridgeWindowUi+POINT]::new()
+ $point.X=$rect[0]+[int]($rect[2]/2);$point.Y=$rect[1]+[int]($rect[3]/2)
+ if([BridgeWindowUi]::CoveredChild($frame.handle,$point.X,$point.Y) -or ![BridgeWindowUi]::ScreenToClient($frame.handle,[ref]$point) -or ![BridgeWindowUi]::ValidPoint($frame.handle,$point.X,$point.Y)){Fail 'help_button_point_unproven'}
+ $fresh=Frame
+ if(!(Same (Field-Help $fresh) $before) -or @(Visible-HelpText $fresh $before @()).Count){Fail 'field_help_changed_before_input'}
+ $previous=@(Help-Panes $fresh $before|ForEach-Object {Rid $_})
+ $screenX=$rect[0]+[int]($rect[2]/2);$screenY=$rect[1]+[int]($rect[3]/2)
+ if(Menu $fresh){Fail 'menu_blocks_field_help'}
+ foreach($popup in [BridgeWindowUi]::Windows([uint32]$request.pid)){
+  if((Owned-Popup $popup $fresh) -and $screenX -ge $popup.X -and $screenX -lt $popup.X+$popup.Width -and
+    $screenY -ge $popup.Y -and $screenY -lt $popup.Y+$popup.Height){Fail 'owned_popup_blocks_field_help'}
+ }
+ if(!(Same ([BridgeWindowUi]::Info($fresh.handle)) $fresh.reference.window) -or
+  [BridgeWindowUi]::Active($fresh.reference.window.Thread) -cne $fresh.reference.window.Handle -or
+  [BridgeWindowUi]::CoveredChild($fresh.handle,$screenX,$screenY)){Fail 'help_target_changed_before_input'}
+ Check-Process;$script:phase='dispatch';$script:sent=$true
+ $result=[IntPtr]::Zero;$position=[IntPtr]::new(($point.Y -shl 16) -bor ($point.X -band 65535))
+ if([BridgeWindowUi]::SendMessageTimeout($frame.handle,513,[IntPtr]::new(1),$position,2,1000,[ref]$result) -eq [IntPtr]::Zero){Fail 'help_down_delivery_unknown'}
+ if(!(Same ([BridgeWindowUi]::Info($frame.handle)) $frame.reference.window) -or (Rid (Element $frame.handle)) -cne $frame.reference.root_rid){Fail 'source_changed_after_help_down'}
+ if([BridgeWindowUi]::SendMessageTimeout($frame.handle,514,[IntPtr]::Zero,$position,2,1000,[ref]$result) -eq [IntPtr]::Zero){Fail 'help_up_delivery_unknown'}
+ $script:phase='postcondition';$deadline=[Diagnostics.Stopwatch]::StartNew()
+ do{
+  Deadline;Check-Process
+  $fresh=Frame
+  if(!(Same (Field-Help $fresh) $before)){Fail 'source_changed_after_help_open'}
+  $visible=@(Visible-HelpText $fresh $before $previous)
+  if($visible.Count -eq 1){return @{frame=$fresh.reference;text=$before.text}}
+  if($visible.Count -gt 1){Fail 'field_help_text_ambiguous'}
+  Start-Sleep -Milliseconds 40
+ }while($deadline.ElapsedMilliseconds -lt 1200)
+ Fail 'field_help_open_not_proven'
+}
 function Owned-Popup($w,$frame){
  if($w.Handle -ceq $frame.reference.window.Handle -or !$w.Popup -or $w.Thread -ne $frame.reference.window.Thread){return $false}
  $h=Handles $w.Handle
@@ -232,7 +313,8 @@ try {
  # Parent assigns kill-on-close Job before sending these bytes.
  $raw=[Console]::In.ReadToEnd();if([Text.Encoding]::UTF8.GetByteCount($raw) -gt 65536){Fail 'request_limit'}
  $request=$raw | ConvertFrom-Json;$nonce=[string]$request.nonce
- if($nonce -cnotmatch '^[a-f0-9]{32}$' -or $request.op -cnotin @('menu','dialog','table') -or $request.mode -cnotin @('probe','open','close','scroll') -or !$request.source_title -or $request.source_title.Length -gt 1024 -or !$request.started -or $request.pid -le 0){Fail 'invalid_request'}
+ if($nonce -cnotmatch '^[a-f0-9]{32}$' -or $request.op -cnotin @('menu','dialog','table','field_help') -or $request.mode -cnotin @('probe','open','close','scroll') -or !$request.source_title -or $request.source_title.Length -gt 1024 -or !$request.started -or $request.pid -le 0){Fail 'invalid_request'}
+ if($request.op -ceq 'field_help' -and ($request.mode -cne 'open' -or $request.field_title -isnot [string] -or !$request.field_title.Trim() -or $request.field_title.Length -gt 256)){Fail 'invalid_help_target'}
  if($request.op -ceq 'dialog' -and $request.mode -ceq 'open'){Fail 'dialog_open_not_supported'}
  if(($request.op -ceq 'table') -ne ($request.mode -ceq 'scroll')){Fail 'invalid_table_mode'}
  if($request.op -ceq 'table'){
@@ -343,7 +425,10 @@ public class BridgeWindowUi {
 }
 "@
  $clock=[Diagnostics.Stopwatch]::StartNew();$beforeForeground=[BridgeWindowUi]::GetForegroundWindow();$dpi=[BridgeWindowUi]::SetThreadDpiAwarenessContext([IntPtr]::new(-4));if($dpi -eq [IntPtr]::Zero){Fail 'dpi_context_unavailable'}
- if($request.op -ceq 'table'){
+ if($request.op -ceq 'field_help'){
+  $help=Open-FieldHelp
+  $reply=[ordered]@{nonce=$nonce;op=$request.op;mode=$request.mode;backend='windows_header_ui';success=$true;phase=$phase;action_dispatched=$sent;reference=@{frame=$help.frame};help_text=$help.text;foreground_changed=([BridgeWindowUi]::GetForegroundWindow() -ne $beforeForeground)}
+ }elseif($request.op -ceq 'table'){
   $phase='probe';Check-Process;$frame=Frame
   if(Menu $frame){Fail 'menu_blocks_table_scroll'}
   $before=Table-Viewport $frame;$after=Table-Scroll $frame $before

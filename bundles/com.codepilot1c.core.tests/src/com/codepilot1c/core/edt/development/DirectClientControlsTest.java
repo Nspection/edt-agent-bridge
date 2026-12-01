@@ -9,4 +9,12 @@ public class DirectClientControlsTest {
  @Test public void checkboxTableCellsAreTypedButRowMatchRemainsText(){var a=new LinkedHashMap<String,Object>(Map.of("action","table_set","table","Lines","expected_window","Card","snapshot_id","owned","row_match",Map.of("Key","A"),"cells",Map.of("Flag",true,"Text","x")));DirectTestClientService.validateAction(a);a.put("row_match",Map.of("Flag",true));assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(a));a.put("row_match",Map.of("Key","A"));a.put("position",10);assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(a));}
  @Test public void batchValidatesEveryTypedStepBeforeDispatch(){var one=action("check");one.remove("snapshot_id");var two=action("set_date");two.remove("snapshot_id");two.put("date","2026-02-30");var a=Map.<String,Object>of("action","batch","expected_window","Card","snapshot_id","owned","steps",List.of(one,two));assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(a));}
  @Test public void calendarUiRunNeedsScalarProofBeforeLaunch(){var step=action("set_date");step.remove("snapshot_id");step.put("date","2026-02-28");step.put("expect",Map.of("window","Card"));var run=Map.<String,Object>of("project","P","base_uuid","00000000-0000-0000-0000-000000000001","idempotency_key","calendar","steps",List.of(step));assertThrows(IllegalArgumentException.class,()->UiRunService.validate(run));step.put("expect",Map.of("fields",Map.of("CalendarEcho","28.02.2026")));UiRunService.validate(run);step.put("expect",Map.of("fields",Map.of("Field","28.02.2026")));assertThrows(IllegalArgumentException.class,()->UiRunService.validate(run));}
+ @Test public void fieldHelpRequiresExactFormAndDisallowsCoordinates(){
+  var action=action("field_help_open");
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(action));
+  action.put("expected_form","Fixture.Form");
+  DirectTestClientService.validateAction(action);
+  action.put("x",40);
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(action));
+ }
 }

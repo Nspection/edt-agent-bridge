@@ -135,7 +135,7 @@ class WindowEngine:
         remaining = getattr(self.w, "deadline", time.monotonic() + 30) - time.monotonic()
         if remaining < 12:
             raise self.reject("Native UI needs at least12seconds of remaining operation budget; no input sent")
-        request = dict(nonce=secrets.token_hex(16), op=view if view in {"menu", "table"} else "dialog", mode=mode,
+        request = dict(nonce=secrets.token_hex(16), op=view if view in {"menu", "table", "field_help"} else "dialog", mode=mode,
                        pid=self.w.pid, started=started, source_title=source["title"])
         if view == "system_dialog":
             request["dialog_title"] = public["title"]
@@ -163,6 +163,13 @@ class WindowEngine:
         if not isinstance(reply.get("reference"), dict) or not isinstance(reply["reference"].get("frame"), dict):
             raise self.reject("Native UI reference is unavailable")
         return reply
+
+    def open_field_help(self, public, field_title):
+        reply = self.invoke("field_help", public, public, mode="open", table_options={"field_title":field_title})
+        text = reply.get("help_text")
+        if not isinstance(text, str) or not text.strip() or len(text) > 4096 or reply.get("foreground_changed"):
+            raise self.reject("Inline field help was not proven")
+        return text
 
     def scroll_table(self, request, public, signature, column_titles, column_title):
         options = dict(column_titles=column_titles, column_title=column_title)
