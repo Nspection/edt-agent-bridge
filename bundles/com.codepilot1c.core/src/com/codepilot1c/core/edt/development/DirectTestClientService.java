@@ -615,24 +615,33 @@ public final class DirectTestClientService {
         if(full.containsKey("snapshot_id"))out.put("snapshot_id",full.get("snapshot_id"));return out;
     }
     public Optional<Map<String,Object>> scenarioResultByKey(String id,String runId,String key)throws Exception {
-        var state=load(id);
-        if(Boolean.TRUE.equals(state.get("cleaned"))||!Objects.equals(state.get("dt_scenario_run_id"),runId))
-            throw new IllegalStateException("Scenario client history is unavailable");
-        return journal(id).resultByKey(key);
+        synchronized(lock(id)){
+            var state=load(id);
+            if(Boolean.TRUE.equals(state.get("cleaned")) || !Objects.equals(state.get("dt_scenario_run_id"),runId))
+                throw new IllegalStateException("Scenario client history is unavailable");
+            var journal=journal(id);
+            var operation=DirectClientJournal.hash(key);
+            if(journal.resultByKey(key).isEmpty())return Optional.empty();
+            return Optional.of(currentResult(journal,operation));
+        }
     }
     public Map<String,Object> result(String id,String operation)throws Exception {
         synchronized(lock(id)){
             if(Boolean.TRUE.equals(load(id).get("cleaned")))throw new IllegalStateException("Cleanup removed operation details");
-            var journal=journal(id);
-            var record=journal.read(operation);
-            if(!(record.get("result") instanceof Map<?,?>) && record.get("job_id") instanceof String job){
-                var status=BackgroundJobRegistry.getInstance().getStatus(job);
-                if(status.isPresent() && Set.of(BackgroundJobRegistry.JobState.PENDING,
-                        BackgroundJobRegistry.JobState.RUNNING).contains(status.get().getState()))
-                    return Map.of("operation_id",operation,"job_id",job,"state","pending","terminal",false,"next_tool","edt_operation_status");
-            }
-            return journal.result(operation);
+            return currentResult(journal(id),operation);
         }
+    }
+    private static Map<String,Object> currentResult(DirectClientJournal journal,String operation)throws Exception {
+        var record=journal.read(operation);
+        var job=activeJob(record);
+        if(job!=null)return Map.of("operation_id",operation,"job_id",job,"state","pending","terminal",false,"next_tool","edt_operation_status");
+        return journal.result(operation);
+    }
+    private static String activeJob(Map<String,Object> record){
+        if(record.get("result") instanceof Map<?,?> || !(record.get("job_id") instanceof String job))return null;
+        var status=BackgroundJobRegistry.getInstance().getStatus(job);
+        return status.isPresent() && Set.of(BackgroundJobRegistry.JobState.PENDING,
+                BackgroundJobRegistry.JobState.RUNNING).contains(status.get().getState())?job:null;
     }
     public Map<String,Object> stop(String id)throws Exception {
         return StartupConsentService.exclusiveWindow(dir(id),()->{synchronized(lock(id)){
@@ -679,7 +688,12 @@ public final class DirectTestClientService {
 
     public Map<String,Object> cleanup(String id)throws Exception {
         return StartupConsentService.exclusiveWindow(dir(id),()->{synchronized(lock(id)){
-        var state=load(id);if(Boolean.TRUE.equals(state.get("cleaned")))return status(id);stop(id);state=load(id);Path folder=dir(id);List<Path> paths;try(var files=Files.walk(folder)){paths=files.limit(300).toList();}if(paths.size()>=300)throw new IllegalStateException("Unexpected client storage; preserve for review");
+        var state=load(id);if(Boolean.TRUE.equals(state.get("cleaned")))return status(id);
+        var journal=journal(id);
+        var barrier=journal.blockingOperation();
+        if(barrier.isPresent() && (!"stopped".equals(state.get("state")) || activeJob(journal.read(barrier.get()))!=null))
+            throw new IllegalStateException("Inspect the original TestClient operation before cleanup: "+barrier.get());
+        stop(id);state=load(id);Path folder=dir(id);List<Path> paths;try(var files=Files.walk(folder)){paths=files.limit(300).toList();}if(paths.size()>=300)throw new IllegalStateException("Unexpected client storage; preserve for review");
         for(Path file:paths){
             if(Files.isSymbolicLink(file)||!file.toRealPath().startsWith(folder.toRealPath()))throw new IllegalStateException("Client storage changed; preserve for review");
             if(!Files.isRegularFile(file))continue;String relative=folder.relativize(file).toString().replace('\\','/');
