@@ -7,6 +7,21 @@ import com.codepilot1c.core.tools.workspace.BackgroundJobRegistry;
 import org.junit.Test;
 
 public class DtScenarioServiceTest {
+    @Test public void legacyRetryRequiresTheExactTerminalCapacityFailure() throws Exception {
+        var registry=BackgroundJobRegistry.createForTest();
+        try {
+            String error=com.codepilot1c.core.edt.development.DirectClientStartReservation.CAPACITY_BLOCKED_MESSAGE;
+            String capacity=registry.startJob("dt-scenario-testclient",()->{throw new IllegalStateException(error);});
+            String unknown=registry.startJob("dt-scenario-testclient",()->{throw new IllegalStateException("unknown");});
+            String foreign=registry.startJob("unrelated",()->{throw new IllegalStateException(error);});
+            assertTrue(DtScenarioService.legacyCapacityBlocked(registry.awaitStatus(capacity,5000).orElseThrow()));
+            assertFalse(DtScenarioService.legacyCapacityBlocked(registry.awaitStatus(unknown,5000).orElseThrow()));
+            assertFalse(DtScenarioService.legacyCapacityBlocked(registry.awaitStatus(foreign,5000).orElseThrow()));
+        } finally {
+            registry.shutdown();
+        }
+    }
+
     @Test public void scenarioJobStatusOmitsNativeLaunchArguments() throws Exception {
         var registry=BackgroundJobRegistry.createForTest();
         try {

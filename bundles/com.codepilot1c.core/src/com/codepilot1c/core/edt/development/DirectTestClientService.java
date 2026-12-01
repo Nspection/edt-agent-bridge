@@ -74,6 +74,10 @@ public final class DirectTestClientService {
         if(authorizedScope==null||!authorizedScope.matches("[a-f0-9]{64}"))throw new IllegalArgumentException("Scenario scope required");
         return start(args,reserved,null,required(args,"base_uuid"),authorizedScope,UUID.fromString(runId).toString());
     }
+    public boolean scenarioClientCleared(String runId,String clientId,String project,String baseUuid) {
+        return DirectClientStorage.scenarioClientCleared(root,runId,clientId,project,baseUuid);
+    }
+
     Map<String,Object> startRecorder(String project, String baseUuid, String sessionId,
             java.util.function.Consumer<String> reserved) throws Exception {
         return start(Map.of("project",project), reserved, sessionId, baseUuid,null,null);
@@ -622,7 +626,7 @@ public final class DirectTestClientService {
         }
         for(Path file:paths.stream().sorted(Comparator.reverseOrder()).toList())if(!file.equals(folder)&&!file.equals(folder.resolve("client.json")))deleteOwned(file);
         if(state.containsKey("consent_lease"))RuntimeConsentPolicy.workspace().releaseMcpLease(TaskSessionService.object(state.get("consent_lease")));
-        var tombstone=new LinkedHashMap<String,Object>();for(String key:List.of("client_id","project","base_uuid"))tombstone.put(key,state.get(key));tombstone.put("state","cleaned");tombstone.put("cleaned",true);save(id,tombstone);JOURNALS.remove(id);DirectClientStorage.archive(root,folder);return status(id);}});
+        var tombstone=new LinkedHashMap<String,Object>();for(String key:List.of("client_id","project","base_uuid"))tombstone.put(key,state.get(key));if(state.containsKey("dt_scenario_run_id"))tombstone.put("dt_scenario_run_id",state.get("dt_scenario_run_id"));tombstone.put("state","cleaned");tombstone.put("cleaned",true);save(id,tombstone);JOURNALS.remove(id);DirectClientStorage.archive(root,folder);return status(id);}});
     }
     private static void deleteOwned(Path file)throws Exception{
         for(int attempt=0;;attempt++)try{Files.deleteIfExists(file);return;}catch(java.nio.file.FileSystemException locked){if(attempt>=20)throw locked;Thread.sleep(100);}

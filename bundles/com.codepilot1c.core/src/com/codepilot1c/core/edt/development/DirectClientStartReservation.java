@@ -9,6 +9,7 @@ import java.util.*;
 public final class DirectClientStartReservation implements AutoCloseable {
     private static final Object GATE=new Object();
     private static final int LIMIT=4;
+    public static final String CAPACITY_BLOCKED_MESSAGE="Clean up existing direct clients before starting another";
     private final Path directory;
     private final Object fileKey;
     private final Path marker;
@@ -48,7 +49,7 @@ public final class DirectClientStartReservation implements AutoCloseable {
     public static final class CapacityBlocked extends IllegalStateException {
         private final Map<String,Object> result;
         CapacityBlocked(List<Path> pending){
-            super("Clean up existing direct clients before starting another");
+            super(CAPACITY_BLOCKED_MESSAGE);
             var blockers=new ArrayList<Map<String,Object>>();
             for(Path folder:pending.stream().limit(32).toList()){
                 String id=folder.getFileName().toString();var row=new LinkedHashMap<String,Object>();

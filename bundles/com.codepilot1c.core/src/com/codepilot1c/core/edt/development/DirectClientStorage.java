@@ -20,6 +20,32 @@ final class DirectClientStorage {
    result.add(folder);
   }}return result;
  }
+ static boolean scenarioClientCleared(Path root,String runId,String clientId,String project,String baseUuid) {
+  try {
+   if(clientId!=null) {
+    Path folder=resolve(root,clientId);
+    if(!cleaned(folder))return false;
+    var row=receipt(folder);
+    if(!runId.equals(row.get("dt_scenario_run_id"))||!project.equals(row.get("project"))||!baseUuid.equals(row.get("base_uuid")))return false;
+   }
+   for(Path folder:pending(root)) {
+    if(cleaned(folder))continue;
+    var row=receipt(folder);
+    if(runId.equals(row.get("dt_scenario_run_id")))return false;
+   }
+   return true;
+  }catch(Exception unavailable){return false;}
+ }
+ private static Map<?,?> receipt(Path folder)throws Exception {
+  Path file=folder.resolve("client.json");
+  if(Files.isSymbolicLink(folder)||Files.isSymbolicLink(file)
+      ||!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS)||Files.size(file)>32768)
+   throw new IllegalStateException("Client receipt not verified");
+  var row=PythonEnvironmentService.JSON.fromJson(Files.readString(file),Map.class);
+  if(row==null||!folder.getFileName().toString().equals(row.get("client_id")))
+   throw new IllegalStateException("Client receipt identity changed");
+  return row;
+ }
  static boolean archive(Path root,Path folder)throws Exception{
   Path receipt=folder.resolve("client.json");if(Files.isSymbolicLink(folder)||Files.isSymbolicLink(receipt)||!Files.isRegularFile(receipt)||Files.size(receipt)>32768)return false;
   var row=PythonEnvironmentService.JSON.fromJson(Files.readString(receipt),Map.class);

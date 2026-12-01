@@ -462,12 +462,19 @@ public final class DtScenarioService {
             throw new IllegalStateException("Approved project binding changed after import");
     }
 
+    static boolean legacyCapacityBlocked(BackgroundJobRegistry.JobStatus status) {
+        return status.getState()==BackgroundJobRegistry.JobState.FAILED
+                && "dt-scenario-testclient".equals(status.getKind())
+                && DirectClientStartReservation.CAPACITY_BLOCKED_MESSAGE.equals(status.getError());
+    }
+
     public Map<String,Object> startClient(String id) throws Exception {
         Map<String,Object> receipt;
         Map<String,Object> args;
         synchronized (LOCK) {
             receipt = read(id);
-            if (!"restored".equals(receipt.get("state"))) return status(id);
+            boolean inspect="testclient_requires_inspection".equals(receipt.get("state"));
+            if (!inspect && !"restored".equals(receipt.get("state"))) return status(id);
             requireUnexpired(receipt);
             var request = object(receipt.get("request"));
             if (!Boolean.TRUE.equals(request.get("start_testclient"))) throw new IllegalStateException("TestClient was not approved");
@@ -475,6 +482,16 @@ public final class DtScenarioService {
             var binding = new RegisteredInfobaseGateway().describeScope(project,uuid);
             if (!Objects.equals(receipt.get("binding_sha256"),TaskSessionService.fingerprint(binding)))
                 throw new IllegalStateException("Approved project binding changed");
+            if (inspect) {
+                String oldClient=(String)receipt.get("client_id");
+                if (oldClient==null && !(receipt.get("job_id") instanceof String jobId
+                        && BackgroundJobRegistry.getInstance().getStatus(jobId)
+                                .filter(DtScenarioService::legacyCapacityBlocked).isPresent()))
+                    return status(id);
+                if (!new DirectTestClientService().scenarioClientCleared(id,oldClient,project,uuid))
+                    return status(id);
+                receipt.remove("client_id");
+            }
             args = Map.of("project",project,"base_uuid",uuid,"client_kind","thin");
             receipt.remove("testclient_preflight");
             dispatch(receipt,"starting_testclient");
@@ -499,16 +516,20 @@ public final class DtScenarioService {
                                 "action","scenario_confirm_restored_base","run_id",id))));
             }
             return answer;
-        } catch (DirectTestClientService.PreflightBlocked blocked) {
+        } catch (DirectTestClientService.PreflightBlocked | DirectClientStartReservation.CapacityBlocked blocked) {
+            var details=blocked instanceof DirectClientStartReservation.CapacityBlocked capacity
+                    ? capacity.result() : ((DirectTestClientService.PreflightBlocked)blocked).result();
             synchronized (LOCK) {
                 if (receipt.containsKey("client_id")) throw blocked;
                 receipt.put("state","restored");
-                receipt.put("testclient_preflight",blocked.result());
+                receipt.put("testclient_preflight",details);
                 write(receipt);
             }
             var answer = new LinkedHashMap<>(status(id));
             answer.put("client_started",false);
-            if (blocked.result().containsKey("next_call")) answer.put("next_call",blocked.result().get("next_call"));
+            if (details.containsKey("next_call")) answer.put("next_call",details.get("next_call"));
+            answer.put("retry_call",Map.of("tool","edt.edit","arguments",Map.of("op","edt_infobase_provision",
+                    "args",Map.of("action","scenario_start_testclient","run_id",id))));
             return answer;
         } catch (Exception failure) {
             synchronized (LOCK) {

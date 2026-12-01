@@ -4,6 +4,25 @@ import org.junit.*;import static org.junit.Assert.*;import org.junit.rules.Tempo
 public class DirectClientStorageTest {
  @Rule public TemporaryFolder tmp=new TemporaryFolder();
  Path record(Path root,int n,boolean cleaned)throws Exception{Path p=root.resolve(String.format("%032x",n));Files.createDirectory(p);Files.writeString(p.resolve("client.json"),PythonEnvironmentService.JSON.toJson(Map.of("client_id",p.getFileName().toString(),"state",cleaned?"cleaned":"running","cleaned",cleaned)));return p;}
+ @Test public void scenarioRetryRequiresCleanedMatchingClientAndNoOutstandingReservation()throws Exception {
+  Path root=tmp.newFolder().toPath();
+  Path client=record(root,1,false);
+  String id=client.getFileName().toString();
+  Map<String,Object> row=new LinkedHashMap<>(Map.of("client_id",id,"project","TMS",
+      "base_uuid","base","dt_scenario_run_id","run","state","start_failed","cleaned",false));
+  Files.writeString(client.resolve("client.json"),PythonEnvironmentService.JSON.toJson(row));
+  assertFalse(DirectClientStorage.scenarioClientCleared(root,"run",id,"TMS","base"));
+  assertFalse(DirectClientStorage.scenarioClientCleared(root,"run",null,"TMS","base"));
+  row.put("state","cleaned");row.put("cleaned",true);
+  Files.writeString(client.resolve("client.json"),PythonEnvironmentService.JSON.toJson(row));
+  assertTrue(DirectClientStorage.archive(root,client));
+  assertFalse(DirectClientStorage.scenarioClientCleared(root,"run",id,"TMS","another"));
+  assertFalse(DirectClientStorage.scenarioClientCleared(root,"foreign-run",id,"TMS","base"));
+  assertTrue(DirectClientStorage.scenarioClientCleared(root,"run",id,"TMS","base"));
+  assertTrue(DirectClientStorage.scenarioClientCleared(root,"run",null,"TMS","base"));
+  Files.createDirectory(root.resolve("2".repeat(32)));
+  assertFalse(DirectClientStorage.scenarioClientCleared(root,"run",null,"TMS","base"));
+ }
  @Test public void completedHistoryDoesNotRemainInActiveScanAndReceiptStaysReadable()throws Exception{Path root=tmp.newFolder().toPath();for(int i=0;i<100;i++)record(root,i,true);Path active=record(root,101,false);assertEquals(List.of(active),DirectClientStorage.active(root));assertEquals(List.of(active),DirectClientStorage.active(root));for(int i=0;i<100;i++){Path receipt=DirectClientStorage.resolve(root,String.format("%032x",i));assertTrue(receipt.startsWith(root.resolve("history")));assertTrue(Files.isRegularFile(receipt.resolve("client.json")));}}
  @Test public void unknownOrChangedFoldersRemainActiveAndNeverGetDeleted()throws Exception{Path root=tmp.newFolder().toPath();Path changed=record(root,1,true);Files.writeString(changed.resolve("user.txt"),"keep");Path unknown=root.resolve("2".repeat(32));Files.createDirectory(unknown);assertEquals(2,DirectClientStorage.active(root).size());assertEquals("keep",Files.readString(changed.resolve("user.txt")));}
  @Test public void archiveNeverOverwritesAnExistingReceipt()throws Exception{Path root=tmp.newFolder().toPath();Path p=record(root,1,true);Files.createDirectories(root.resolve("history").resolve(p.getFileName()));assertFalse(DirectClientStorage.archive(root,p));assertTrue(Files.isRegularFile(p.resolve("client.json")));}
