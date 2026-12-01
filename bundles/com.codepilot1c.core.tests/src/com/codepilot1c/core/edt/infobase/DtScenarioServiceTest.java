@@ -7,22 +7,6 @@ import com.codepilot1c.core.tools.workspace.BackgroundJobRegistry;
 import org.junit.Test;
 
 public class DtScenarioServiceTest {
-    @org.junit.Rule public org.junit.rules.TemporaryFolder temp=new org.junit.rules.TemporaryFolder();
-
-    @Test public void legacyCapacityFailureCanBeVerifiedFromEclipseLogAfterRestart() throws Exception {
-        var log=temp.newFile("edt.log").toPath();
-        String job="12345678-1234-1234-1234-123456789abc";
-        String message="!MESSAGE [BackgroundJobRegistry] Background job "+job+" failed: "
-                +com.codepilot1c.core.edt.development.DirectClientStartReservation.CAPACITY_BLOCKED_MESSAGE;
-        java.nio.file.Files.writeString(log,"!ENTRY unrelated.plugin 2 0 timestamp\n"+message+"\n");
-        assertFalse(DtScenarioService.loggedLegacyCapacityBlock(log,job));
-        java.nio.file.Files.writeString(log,"!ENTRY com.codepilot1c.core 2 0 timestamp\n"+message+" extra\n");
-        assertFalse(DtScenarioService.loggedLegacyCapacityBlock(log,job));
-        java.nio.file.Files.writeString(log,"!ENTRY com.codepilot1c.core 2 0 timestamp\n"+message+"\n");
-        assertTrue(DtScenarioService.loggedLegacyCapacityBlock(log,job));
-        assertFalse(DtScenarioService.loggedLegacyCapacityBlock(log,"12345678-1234-1234-1234-123456789abd"));
-    }
-
     @Test public void legacyRetryRequiresTheExactTerminalCapacityFailure() throws Exception {
         var registry=BackgroundJobRegistry.createForTest();
         try {

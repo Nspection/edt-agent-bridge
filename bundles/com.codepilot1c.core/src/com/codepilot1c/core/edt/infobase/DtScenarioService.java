@@ -468,34 +468,6 @@ public final class DtScenarioService {
                 && DirectClientStartReservation.CAPACITY_BLOCKED_MESSAGE.equals(status.getError());
     }
 
-    private static boolean legacyCapacityBlocked(String jobId) {
-        var status=BackgroundJobRegistry.getInstance().getStatus(jobId);
-        if(status.isPresent()) return legacyCapacityBlocked(status.orElseThrow());
-        var log=org.eclipse.core.runtime.Platform.getLogFileLocation();
-        return log!=null && loggedLegacyCapacityBlock(log.toFile().toPath(),jobId);
-    }
-
-    static boolean loggedLegacyCapacityBlock(Path log,String jobId) {
-        if(!jobId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-                || !Files.isRegularFile(log,LinkOption.NOFOLLOW_LINKS)) return false;
-        String expected="!MESSAGE [BackgroundJobRegistry] Background job "+jobId+" failed: "
-                +DirectClientStartReservation.CAPACITY_BLOCKED_MESSAGE;
-        try(var in=Files.newInputStream(log,LinkOption.NOFOLLOW_LINKS)) {
-            int limit=8*1024*1024;
-            byte[] bytes=in.readNBytes(limit+1);
-            if(bytes.length>limit)return false;
-            boolean ownEntry=false;
-            for(String line:new String(bytes,java.nio.charset.StandardCharsets.UTF_8).lines().toList()) {
-                if(line.startsWith("!ENTRY ")) ownEntry=line.startsWith("!ENTRY com.codepilot1c.core 2 0 ");
-                if(line.startsWith("!MESSAGE ")) {
-                    if(ownEntry && expected.equals(line))return true;
-                    ownEntry=false;
-                }
-            }
-        }catch(java.io.IOException unavailable){return false;}
-        return false;
-    }
-
     public Map<String,Object> startClient(String id) throws Exception {
         Map<String,Object> receipt;
         Map<String,Object> args;
@@ -513,7 +485,8 @@ public final class DtScenarioService {
             if (inspect) {
                 String oldClient=(String)receipt.get("client_id");
                 if (oldClient==null && !(receipt.get("job_id") instanceof String jobId
-                        && legacyCapacityBlocked(jobId)))
+                        && BackgroundJobRegistry.getInstance().getStatus(jobId)
+                                .filter(DtScenarioService::legacyCapacityBlocked).isPresent()))
                     return status(id);
                 if (!new DirectTestClientService().scenarioClientCleared(id,oldClient,project,uuid))
                     return status(id);
