@@ -40,6 +40,40 @@ public class RuntimePreparationServiceTest {
  Map<String,Object> args(){return new LinkedHashMap<>(Map.of("project","P","base_uuid",UUID,"idempotency_key","one","intent","ui"));}
  Map<String,Object> await(String id)throws Exception{for(int i=0;i<300;i++){var s=service.status(id);if(Boolean.TRUE.equals(s.get("terminal")))return s;Thread.sleep(10);}throw new AssertionError("Preparation did not finish");}
  Map<String,Object> prepare(Map<String,Object>a)throws Exception{return await((String)service.prepare(a).get("preparation_id"));}
+ @Test public void rejectedQueueDoesNotRecordAnUnknownDispatch()throws Exception {
+  var jobs=com.codepilot1c.core.tools.workspace.BackgroundJobRegistry.createForTest();
+  jobs.shutdown();
+  service=new RuntimePreparationService(root,backend,jobs);
+  var result=service.prepare(args());
+  assertEquals("blocked",result.get("state"));
+  assertEquals("preparation_not_dispatched",result.get("reason"));
+  assertEquals(false,TaskSessionService.object(result.get("failure")).get("outcome_unknown"));
+  assertTrue(result.containsKey("cleanup_call"));
+  var compact=WorkflowReplies.preparation(result);
+  assertEquals(RuntimeConsentPolicy.call("prepare",Map.of("action","resume","preparation_id",result.get("preparation_id"))),
+      compact.get("next_call"));
+  assertEquals(result.get("cleanup_call"),compact.get("cleanup_call"));
+  assertEquals(0,backend.starts);
+  String id=(String)result.get("preparation_id");
+  var preview=service.cleanupPreview(id);
+  assertEquals("cleaned",service.cleanup(id,(String)preview.get("plan_sha256")).get("state"));
+  assertTrue(backend.cleaned.isEmpty());
+ }
+
+ @Test public void strandedReservationWithoutJobOrResourcesCanResumeAfterInspection()throws Exception {
+  String id="prep-"+"b".repeat(64);
+  var doc=Map.of("preparation_id",id,"state","reserved","request",args(),"resources",List.of());
+  Files.writeString(root.resolve(id+".json"),new com.google.gson.Gson().toJson(doc));
+  var report=service.status(id);
+  assertEquals("preparation_not_dispatched",report.get("reason"));
+  assertEquals(RuntimePreparationService.prepareOperations(args()),
+      service.operations(Map.of("action","resume","preparation_id",id)));
+  assertEquals(0,backend.starts);
+  service.resume(id);
+  assertEquals("ready",await(id).get("state"));
+  assertEquals(1,backend.starts);
+ }
+
  @Test public void borrowedPythonDoesNotMakeRejectedClientStartUnknown()throws Exception {
   backend=new Fake(){public Map<String,Object> startClient(Map<String,Object>a,String e,Consumer<String> reserved)throws Exception {
    if("one".equals(a.get("idempotency_key")))throw new IllegalStateException("Before reservation");
@@ -77,7 +111,7 @@ public class RuntimePreparationServiceTest {
  @Test public void rejectedFieldDoesNotClaimKeyOrLaunchAndSameKeyCanBeCorrected()throws Exception{var a=args();a.put("timeout_ms",1000);var error=assertThrows(RuntimePreparationContract.RejectedField.class,()->service.prepare(a));assertEquals("timeout_ms",error.diagnostic().get("rejected_field").getAsString());assertEquals(0,backend.starts);assertEquals(0,backend.envs);try(var paths=Files.list(root)){assertEquals(0,paths.count());}a.remove("timeout_ms");assertEquals(true,prepare(a).get("ready"));assertEquals(1,backend.starts);}
  @Test public void rejectedResumeQueueRetainsPauseWithoutLeakingActivityOrLaunching()throws Exception{
   var allowed=new java.util.concurrent.atomic.AtomicBoolean();backend=new Fake(){public Map<String,Object> startClient(Map<String,Object> p,String e,Consumer<String> r)throws Exception{if(!allowed.get())throw new RuntimeConsentPolicy.Required(Map.of("decision",Map.of("options",List.of())));return super.startClient(p,e,r);}};
-  var jobs=com.codepilot1c.core.tools.workspace.BackgroundJobRegistry.createForTest();try{service=new RuntimePreparationService(root,backend,jobs);var paused=prepare(args());String id=(String)paused.get("preparation_id");jobs.shutdown();allowed.set(true);assertThrows(java.util.concurrent.RejectedExecutionException.class,()->service.resume(id));assertEquals("awaiting_consent",service.status(id).get("state"));assertEquals(0,backend.starts);service=new RuntimePreparationService(root,backend);service.resume(id);assertEquals(true,service.waitFor(id,2000).get("ready"));assertEquals(1,backend.starts);}finally{jobs.shutdown();}
+  var jobs=com.codepilot1c.core.tools.workspace.BackgroundJobRegistry.createForTest();try{service=new RuntimePreparationService(root,backend,jobs);var paused=prepare(args());String id=(String)paused.get("preparation_id");jobs.shutdown();allowed.set(true);var rejected=service.resume(id);assertEquals("preparation_not_dispatched",TaskSessionService.object(rejected.get("attempt_failure")).get("reason"));assertEquals("awaiting_consent",service.status(id).get("state"));assertEquals(0,backend.starts);service=new RuntimePreparationService(root,backend);service.resume(id);assertEquals(true,service.waitFor(id,2000).get("ready"));assertEquals(1,backend.starts);}finally{jobs.shutdown();}
  }
  @Test public void oneCallPreparesPythonAndOwnClient()throws Exception{var r=prepare(args());assertEquals("ready",r.get("state"));assertEquals(true,r.get("ready"));assertEquals(1,backend.envs);assertEquals(1,backend.starts);assertEquals(false,r.get("configuration_updated"));assertEquals(2,((List<?>)r.get("resources")).size());}
  @Test public void confirmedCleanedNativeReceiptDoesNotBlockTheNewBinding()throws Exception{
@@ -102,7 +136,20 @@ public class RuntimePreparationServiceTest {
  @Test public void explicitUuidAndEqualAreCheckedBeforeAnySetup()throws Exception{backend.base="another";assertEquals("blocked",prepare(args()).get("state"));assertEquals(0,backend.envs);var a=args();a.put("idempotency_key","two");backend.base=UUID;backend.sync=false;assertEquals("needs_update",prepare(a).get("state"));assertEquals(0,backend.starts);}
  @Test public void changedContextBetweenSetupAndLaunchBlocksLaunch()throws Exception{backend.changeDuringPython=true;var r=prepare(args());assertEquals("blocked",r.get("state"));assertEquals("testclient_launch_not_dispatched",r.get("reason"));assertEquals(0,backend.starts);assertEquals(1,((List<?>)r.get("resources")).size());}
  @Test public void unknownPreviousOperationDoesNotEvenProbeBinding()throws Exception{var a=args();a.put("previous_state","outcome_unknown");assertEquals("blocked",prepare(a).get("state"));assertEquals(0,backend.envs);assertEquals(0,backend.starts);}
- @Test public void partialStartKeepsIdAndNeverRepeats()throws Exception{backend.failAfterReserve=true;var r=prepare(args());assertEquals("outcome_unknown",r.get("state"));assertEquals(2,((List<?>)r.get("resources")).size());backend.failAfterReserve=false;assertEquals("outcome_unknown",service.prepare(args()).get("state"));assertEquals(1,backend.starts);}
+ @Test public void statusRecoversTheExistingReadyClientWithoutLaunchingAnother()throws Exception {
+  backend.connected=false;
+  backend.failAfterReserve=true;
+  var failed=prepare(args());
+  assertEquals("outcome_unknown",failed.get("state"));
+  backend.connected=true;
+  var recovered=service.status((String)failed.get("preparation_id"));
+  assertEquals("ready",recovered.get("state"));
+  assertEquals(true,recovered.get("reconciled"));
+  assertEquals("client",TaskSessionService.object(recovered.get("runtime")).get("client_id"));
+  assertEquals(1,backend.starts);
+ }
+
+ @Test public void partialStartKeepsIdAndNeverRepeats()throws Exception{backend.connected=false;backend.failAfterReserve=true;var r=prepare(args());assertEquals("outcome_unknown",r.get("state"));assertEquals(2,((List<?>)r.get("resources")).size());backend.failAfterReserve=false;assertEquals("outcome_unknown",service.prepare(args()).get("state"));assertEquals(1,backend.starts);}
  @Test public void nativeNeedsPackageWithoutCreatingHost()throws Exception{var a=args();a.put("intent","query");assertEquals("needs_native_package",prepare(a).get("state"));assertEquals(0,backend.hosts);assertEquals(0,backend.envs);}
  @Test public void nativeStartOnceAndStatusOnlyObservesPendingTrust()throws Exception{var a=args();a.put("intent","query");a.put("native_path","C:/native.zip");a.put("expected_native_sha256","a".repeat(64));String id=(String)service.prepare(a).get("preparation_id");for(int i=0;i<200&&backend.hostStarts==0;i++)Thread.sleep(10);Map<String,Object> r=null;for(int i=0;i<200;i++){r=service.status(id);if("awaiting_runtime".equals(r.get("state")))break;Thread.sleep(10);}assertEquals("awaiting_runtime",r.get("state"));assertEquals(false,r.get("ready"));backend.nativeConnected=true;assertEquals(true,service.status(id).get("ready"));service.prepare(a);assertEquals(1,backend.hostStarts);}
  @Test public void readinessIsNotHistoricalReceipt()throws Exception{var r=prepare(args());backend.connected=false;assertEquals(false,service.status((String)r.get("preparation_id")).get("ready"));backend.branch="new";assertEquals("blocked",service.status((String)r.get("preparation_id")).get("state"));assertEquals(1,backend.starts);}
@@ -128,7 +175,7 @@ public class RuntimePreparationServiceTest {
  @Test public void restartWithClaimedJournalNeverCallsBackendAgain()throws Exception{String id="prep-"+"a".repeat(64);var doc=Map.of("preparation_id",id,"state","reserved","request",args(),"resources",List.of(Map.of("kind","testclient","id","reserved","created",true,"cleanup_state","pending")));Files.writeString(root.resolve(id+".json"),new com.google.gson.Gson().toJson(doc));var r=service.status(id);assertEquals("outcome_unknown",r.get("state"));assertEquals(0,backend.starts);}
  @Test public void missingVanessaProfileIsExplicitNotFallbackLaunch()throws Exception{var a=args();a.put("intent","scenario");var r=prepare(a);assertEquals("needs_runner_setup",r.get("state"));assertEquals(0,backend.starts);assertEquals(0,backend.envs);}
  @Test public void requestCannotAskForDatabaseUpdateOrMetadataHost()throws Exception{var a=args();a.put("mode","metadata");try{service.prepare(a);fail();}catch(IllegalArgumentException expected){}assertEquals(0,backend.hosts);}
- @Test public void unknownStartCannotBeBypassedWithNewKeyOrEngine()throws Exception{backend.failAfterReserve=true;prepare(args());var a=args();a.put("idempotency_key","replacement");a.put("intent","query");try{service.prepare(a);fail();}catch(IllegalStateException expected){assertTrue(expected.getMessage().contains("original preparation"));}assertEquals(1,backend.starts);assertEquals(0,backend.hosts);}
+ @Test public void unknownStartCannotBeBypassedWithNewKeyOrEngine()throws Exception{backend.connected=false;backend.failAfterReserve=true;prepare(args());var a=args();a.put("idempotency_key","replacement");a.put("intent","query");try{service.prepare(a);fail();}catch(IllegalStateException expected){assertTrue(expected.getMessage().contains("original preparation"));}assertEquals(1,backend.starts);assertEquals(0,backend.hosts);}
  @Test public void readyClientCannotBeDuplicatedWithAnotherKey()throws Exception{prepare(args());var a=args();a.put("idempotency_key","replacement");try{service.prepare(a);fail();}catch(IllegalStateException expected){}assertEquals(1,backend.starts);}
  @Test public void nativeHelperCanBePlannedAlongsideVerifiedUiClient()throws Exception{prepare(args());var a=args();a.put("idempotency_key","helper");a.put("intent","query");assertEquals("needs_native_package",prepare(a).get("state"));assertEquals(1,backend.starts);}
  @Test public void disconnectedUiCannotAuthorizeAnotherEngine()throws Exception{prepare(args());backend.connected=false;var a=args();a.put("intent","query");a.put("idempotency_key","helper-after-loss");a.put("native_path","C:/native.zip");a.put("expected_native_sha256","a".repeat(64));try{service.prepare(a);fail();}catch(IllegalStateException expected){assertTrue(expected.getMessage().contains("original preparation"));}assertEquals(0,backend.hosts);assertEquals(1,backend.starts);}
@@ -149,7 +196,7 @@ public class RuntimePreparationServiceTest {
  @Test public void consentPauseReusesSamePreparedNativeArtifact()throws Exception {
   var allowed=new java.util.concurrent.atomic.AtomicBoolean();backend=new Fake(){public void startHost(String id){if(!allowed.get())throw new RuntimeConsentPolicy.Required(Map.of("decision",Map.of("options",List.of())));super.startHost(id);}};backend.nativeConnected=true;service=new RuntimePreparationService(root,backend);var a=args();a.put("intent","query");a.put("native_path","C:/native.zip");a.put("expected_native_sha256","a".repeat(64));var paused=prepare(a);String id=(String)paused.get("preparation_id");assertEquals("awaiting_consent",paused.get("state"));assertEquals(1,backend.hosts);allowed.set(true);service.resume(id);var resumed=service.waitFor(id,2000);assertEquals(true,resumed.get("ready"));assertFalse(resumed.containsKey("reason"));assertFalse(resumed.containsKey("decision"));assertEquals(1,backend.hosts);assertEquals(1,backend.hostStarts);
  }
- @Test public void unknownAndCleanedPreparationsCannotResume()throws Exception {backend.failAfterReserve=true;String id=(String)prepare(args()).get("preparation_id");assertThrows(IllegalStateException.class,()->service.resume(id));var plan=service.cleanupPreview(id);service.cleanup(id,(String)plan.get("plan_sha256"));assertThrows(IllegalStateException.class,()->service.resume(id));}
+ @Test public void unknownAndCleanedPreparationsCannotResume()throws Exception {backend.connected=false;backend.failAfterReserve=true;String id=(String)prepare(args()).get("preparation_id");assertThrows(IllegalStateException.class,()->service.resume(id));var plan=service.cleanupPreview(id);service.cleanup(id,(String)plan.get("plan_sha256"));assertThrows(IllegalStateException.class,()->service.resume(id));}
  @Test public void pendingClientResumeDoesNotLaunchReplacement()throws Exception {
   var resumes=new java.util.concurrent.atomic.AtomicInteger();backend=new Fake(){public Map<String,Object> ready(String e,Map<String,Object> a,List<Map<String,Object>> r){return Map.of("ready",resumes.get()>0,"state","starting","client_id","client");}public Map<String,Object> resumeClient(String id){assertEquals("client",id);resumes.incrementAndGet();return Map.of("client_id",id);}};service=new RuntimePreparationService(root,backend);String id=(String)service.prepare(args()).get("preparation_id");assertEquals("awaiting_runtime",service.waitFor(id,15000).get("state"));service.resume(id);assertEquals(true,service.waitFor(id,15000).get("ready"));assertEquals(1,backend.starts);assertEquals(1,resumes.get());
  }

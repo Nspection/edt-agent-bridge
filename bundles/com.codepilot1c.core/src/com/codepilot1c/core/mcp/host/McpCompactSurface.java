@@ -322,12 +322,17 @@ public final class McpCompactSurface {
         addGuide(choices,exposed,"edt_bug_reproduction","record_actions",
             "Use when explicitly asked to record actions and prepare a bug draft. Video is optional.",
             "Use an existing registered test base bound in EDT and confirmed by the developer. An owned copy is needed for DT export. Confirm the exact project/base before start, then use begin and finish with the same session_id or the floating panel.");
-        return Map.of("topic","testclient","routes",choices,
+        var guide=new LinkedHashMap<String,Object>(Map.of("topic","testclient","routes",choices,
             "existing_base","Having a test base does not require a recording. Only request a recording when asked for a journal or draft.",
             "manual_launch","For manual work, use the normal launch from EDT Applications if the profile does not expose a manual launch command.",
             "runtime_routing","Use edt.run op=route to plan. Prefer Native for BSL or data, direct TestClient for supported UI and Vanessa for unsupported UI or explicit scenarios.",
             "managed_batches","When exposed, edt.run op=prepare takes explicit project/base_uuid and op=ui executes a verified batch. Follow next_call and use details_call only as needed. To reuse a verified client, retain the owner with auto_cleanup=false, pass reuse_from_ui_run_id for later starts, and clean up the owner at task end.",
-            "startup_recovery","Check the original client status. If awaiting_manual_startup, have the developer inspect that existing 1C window and resume the same client. An unknown outcome must be investigated before any retry.");
+            "startup_recovery","Check the original client status. If awaiting_manual_startup, inspect that existing window and resume the same client. For an unknown outcome, inspect the original preparation: reuse a verified ready client, resume only on a proven pre-dispatch refusal, or preview cleanup of owned resources."));
+        if(exposed.contains("edt_infobase_provision"))guide.put("scenario_recovery",Map.of(
+                "tool","edt.edit","op","edt_infobase_provision",
+                "recover","Use scenario_recover_testclient for the same run_id after verified cleanup. Follow next_call after scenario_recovered.",
+                "archive","If abandoning the old run, use scenario_archive with the same run_id. It preserves the import receipt and closes the scenario without starting or stopping a client or updating the base."));
+        return guide;
     }
 
     private static void addGuide(List<Map<String,Object>> choices,Set<Object> exposed,String op,String intent,

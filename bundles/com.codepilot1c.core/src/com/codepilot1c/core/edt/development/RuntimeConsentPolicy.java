@@ -52,7 +52,7 @@ public final class RuntimeConsentPolicy {
    requireNotDenied(scope);
    var policy=readScope(scope);
    if("once".equals(policy.get("policy")) && Boolean.TRUE.equals(policy.get("explicit_once")) && claim(scope).isEmpty())
-    throw new IllegalStateException("Explicit one-time runtime permission has already been used");
+    throw new OneTimeUsed();
    String executionId=UUID.randomUUID().toString();
    var execution=executionScope(scope,executionId);
    apply(execution,"once",Objects.toString(preview(execution,"once").get("plan_sha256")));
@@ -91,6 +91,9 @@ public final class RuntimeConsentPolicy {
  public void requireUse(Map<String,Object> scope,Map<String,Object> lease)throws Exception{synchronized(LOCK){requireNotDenied(scope);if(lease.get("mcp_execution_id") instanceof String executionId){if(!Objects.equals(lease.get("policy_revision"),readScope(scope).get("revision")))throw new IllegalStateException("Runtime policy changed during execution");scope=executionScope(scope,executionId);}var r=readScope(scope);if(!Objects.equals(lease.get("consent_id"),r.get("consent_id"))||!Objects.equals(lease.get("revision"),r.get("revision"))||!Objects.equals(lease.get("scope_sha256"),TaskSessionService.fingerprint(scope))||!Set.of("once","remember").contains(r.get("policy")))throw new IllegalStateException("Runtime consent expired/revoked or scope changed; observation and cleanup remain available");}}
  public Map<String,Object> revokePreview(String id)throws Exception{synchronized(LOCK){var out=new LinkedHashMap<String,Object>(Map.of("before",read(id),"consent_id",id,"policy","ask"));out.put("plan_sha256",TaskSessionService.fingerprint(out));return out;}}
  public Map<String,Object> revoke(String id,String expected)throws Exception{synchronized(LOCK){var plan=revokePreview(id);if(!Objects.equals(expected,plan.get("plan_sha256")))throw new IllegalStateException("STALE_RUNTIME_CONSENT_PREVIEW");var r=new LinkedHashMap<>(TaskSessionService.object(plan.get("before")));r.put("policy","ask");r.put("revision",UUID.randomUUID().toString());save(r);return r;}}
+ static final class OneTimeUsed extends IllegalStateException {
+  OneTimeUsed(){super("Explicit one-time runtime permission has already been used");}
+ }
  public static final class Required extends IllegalStateException{private final Map<String,Object> result;public Required(Map<String,Object> result){super("Explicit runtime consent required");this.result=result;}public Map<String,Object> result(){return result;}}
  public static Map<String,Object> call(String tool,Map<String,Object> args){return Map.of("tool","edt.run","arguments",Map.of("op",tool,"args",args));}
  public static Map<String,Object> operation(String tool,Map<String,Object> selector,Map<String,Object> scope,Map<String,Object> args)throws Exception{

@@ -28,7 +28,7 @@ public final class WorkflowReplies {
   return out;
  }
  public static Map<String,Object> preparation(Map<String,Object> source){
-  var out=pick(source,"preparation_id","project","base_uuid","engine","job_id","state","stage","reason","ready","terminal","resources","elapsed_ms","slow_preparation","slowest_stage","slow_threshold_ms","configuration_updated","trust_changed","timed_out","decision","resume_call");
+  var out=pick(source,"preparation_id","project","base_uuid","engine","job_id","state","stage","reason","ready","terminal","resources","elapsed_ms","slow_preparation","slowest_stage","slow_threshold_ms","configuration_updated","trust_changed","timed_out","decision","resume_call","cleanup_call","attempt_failure","reconciled");
   if(source.get("failure") instanceof Map<?,?>)out.put("failure",pick(object(source.get("failure")),"state","phase","reason","code","execution_state","retry_safe","outcome_unknown","host_allocated","host_resources_created","external_project_created","process_started","database_updated","automatic_retry"));
   out.put("automatic_replay",false);
   if("needs_runner_setup".equals(source.get("state"))&&!out.containsKey("reason")&&object(source.get("runtime")).get("reason") instanceof String reason)out.put("reason",reason);
@@ -39,6 +39,7 @@ public final class WorkflowReplies {
   if("outcome_unknown".equals(source.get("state")))out.put("next_call",details);
   else if("awaiting_runtime".equals(source.get("state"))&&object(source.get("runtime")).containsKey("next_call"))out.put("next_call",object(source.get("runtime")).get("next_call"));
   else if(!Boolean.TRUE.equals(source.get("terminal")))out.put("next_call",waitCall("prepare","preparation_id",id));
+  else if(object(source.get("failure")).get("next_call") instanceof Map<?,?> next)out.put("next_call",next);
   else if(!Boolean.TRUE.equals(source.get("ready"))&&!"cleaned".equals(source.get("state")))out.put("next_call",details);
   return out;
  }

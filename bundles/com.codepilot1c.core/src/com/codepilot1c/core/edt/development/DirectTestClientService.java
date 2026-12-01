@@ -134,7 +134,16 @@ public final class DirectTestClientService {
         Path python=selection.python();
         RuntimeProcessLifecycle.global().require(lifecycle);
         var leaseScope=scenarioConsentScope(consentScope,scenarioRunId);
-        var consentLease=RuntimeConsentPolicy.workspace().claimForMcp("edt_test_client",leaseScope);
+        Map<String,Object> consentLease;
+        try {
+            consentLease=RuntimeConsentPolicy.workspace().claimForMcp("edt_test_client",leaseScope);
+        } catch (RuntimeConsentPolicy.OneTimeUsed used) {
+            throw new PreflightBlocked(Map.of("state","blocked","reason","one_time_consent_used",
+                    "project",project,"base_uuid",resolvedUuid,"client_started",false,
+                    "configuration_updated",false,"outcome_unknown",false,
+                    "next_call",RuntimeConsentPolicy.call("edt_test_client",Map.of("action","consent_status",
+                            "project",project,"base_uuid",resolvedUuid,"client_kind",clientKind))));
+        }
         String id=startReservation.id();
         var state=new LinkedHashMap<String,Object>();state.put("consent_lease",consentLease);if(scenarioRunId!=null)state.put("dt_scenario_run_id",scenarioRunId);state.put("client_id",id);if(recorderSession!=null)state.put("recorder_session_id",recorderSession);state.put("project",project);state.put("base_uuid",base.getUuid().toString());state.put("base_identity_sha256",baseHash(base.getConnectionString().asConnectionString()));state.put("state","starting");state.put("readiness_timeout_s",readinessSeconds);state.put("client_kind",clientKind);state.put("startup_phase","preparing_worker");state.put("protocol_connected",false);if(selection.environmentId()!=null)state.put("environment_id",selection.environmentId());timeline.next("preparing_worker");state.put("startup_timeline",timeline.snapshot());save(id,state);startReservation.commit();reserved.accept(id);
         try{

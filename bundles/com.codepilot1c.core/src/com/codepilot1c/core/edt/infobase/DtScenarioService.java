@@ -223,6 +223,17 @@ public final class DtScenarioService {
                         ?"verify_restored_access_then_full_without_reimport"
                         :"inspect_original_import_claim_before_continuing");
             }
+            if (r.containsKey("archived_at_ms")) {
+                out.put("previous_state",r.get("state"));
+                out.put("state","archived");
+                out.put("archived_at_ms",r.get("archived_at_ms"));
+                out.remove("operator_action");
+                return out;
+            }
+            if ("testclient_requires_inspection".equals(r.get("state"))) {
+                if (!expired(r)) out.put("next_call",scenarioCall(id,"scenario_recover_testclient"));
+                out.put("archive_call",scenarioCall(id,"scenario_archive"));
+            }
             if (canContinueImport(r) && !expired(r)) {
                 out.put("next_call",Map.of("tool","edt.edit","arguments",Map.of("op","edt_infobase_provision",
                         "args",Map.of("action","scenario_continue_after_restore","run_id",id))));
@@ -233,6 +244,27 @@ public final class DtScenarioService {
             }
             return out;
         }
+    }
+
+    public Map<String,Object> archive(String id) throws Exception {
+        synchronized (LOCK) {
+            var receipt=read(id);
+            if (receipt.containsKey("archived_at_ms")) return status(id);
+            write(archiveReceipt(receipt,System.currentTimeMillis()));
+            var result=new LinkedHashMap<>(status(id));
+            result.put("client_stopped",false);
+            result.put("configuration_updated",false);
+            return result;
+        }
+    }
+
+    static Map<String,Object> archiveReceipt(Map<String,Object> receipt,long now) {
+        if (!Set.of("approved","restored","restore_requires_inspection","restored_access_pending",
+                "post_restore_full_requires_inspection","testclient_requires_inspection").contains(receipt.get("state")))
+            throw new IllegalStateException("Scenario has an active stage or a started TestClient; inspect it before archiving");
+        var result=new LinkedHashMap<>(receipt);
+        result.put("archived_at_ms",now);
+        return result;
     }
 
     public Map<String,Object> run(String id,String caller,Consumer<Map<String,Object>> progress) throws Exception {
@@ -512,12 +544,17 @@ public final class DtScenarioService {
 
     private static Map<String,Object> recoveryBlocked(String id,String reason) {
         return Map.of("run_id",id,"state","testclient_requires_inspection","recovery_state","blocked",
-                "reason",reason,"client_started",false,"configuration_updated",false);
+                "reason",reason,"client_started",false,"configuration_updated",false,
+                "archive_call",scenarioCall(id,"scenario_archive"));
     }
 
     private static Map<String,Object> scenarioClientRetryCall(String id) {
+        return scenarioCall(id,"scenario_start_testclient");
+    }
+
+    private static Map<String,Object> scenarioCall(String id,String action) {
         return Map.of("tool","edt.edit","arguments",Map.of("op","edt_infobase_provision",
-                "args",Map.of("action","scenario_start_testclient","run_id",id)));
+                "args",Map.of("action",action,"run_id",id)));
     }
 
     private static boolean clientRetryVerified(String id,Map<String,Object> receipt,String project,String uuid)
@@ -744,6 +781,7 @@ public final class DtScenarioService {
         return System.currentTimeMillis() >= ((Number)r.get("expires_at_ms")).longValue();
     }
     private static void requireUnexpired(Map<String,Object> r) {
+        if (r.containsKey("archived_at_ms")) throw new IllegalStateException("DT scenario is archived");
         if (expired(r)) throw new IllegalStateException("DT scenario approval expired");
     }
     private Path file(String id) throws Exception {

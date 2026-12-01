@@ -21,6 +21,10 @@ public class McpCompactSurfaceTest {
     assertEquals(1,((List<?>)scoped.get("routes")).size());
     assertFalse(scoped.toString().contains("edt_bug_reproduction"));
     assertFalse(scoped.toString().contains("edt_launch_app"));
+    assertFalse(scoped.containsKey("scenario_recovery"));
+    var withScenarios=McpCompactSurface.help(args,List.of(tools.get(1),tool("edt_infobase_provision",false)));
+    assertTrue(withScenarios.get("scenario_recovery").toString().contains("scenario_archive"));
+    assertTrue(withScenarios.get("scenario_recovery").toString().contains("scenario_recover_testclient"));
  }
  @Test public void editorGuideOffersAnExplicitMcpFallback(){
     var args=Map.<String,Object>of("action","guide","topic","editor");

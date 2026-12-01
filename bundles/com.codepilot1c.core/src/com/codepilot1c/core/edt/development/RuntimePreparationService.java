@@ -96,7 +96,9 @@ public final class RuntimePreparationService {
             guardOtherPreparations(id,a);
             var d=new LinkedHashMap<String,Object>();d.put("preparation_id",id);d.put("request",a);d.put("request_sha256",TaskSessionService.fingerprint(a));d.put("resources",new ArrayList<>());d.put("state","reserved");d.put("created_at_ms",System.currentTimeMillis());d.put("phase_started_ms",System.currentTimeMillis());write(d);
             CountDownLatch gate=new CountDownLatch(1);var armed=new java.util.concurrent.atomic.AtomicBoolean();var lease=ACTIVE.claim(key(id));
-            try{String job=jobs.startJob("runtime-preparation",progress->{try{PROGRESS.set(progress);gate.await();if(!armed.get())return JSON.toJson(Map.of("state","outcome_unknown","preparation_id",id));run(id);lease.close();return JSON.toJson(status(id));}finally{PROGRESS.remove();lease.close();}});d.put("job_id",job);write(d);armed.set(true);}
+            try{String job=jobs.startJob("runtime-preparation",progress->{try{PROGRESS.set(progress);gate.await();if(!armed.get())return JSON.toJson(enqueueFailure(id));run(id);lease.close();return JSON.toJson(status(id));}finally{PROGRESS.remove();lease.close();}});d.put("job_id",job);write(d);armed.set(true);}
+            catch(Exception notDispatched){d.put("state","blocked");d.put("reason","preparation_not_dispatched");
+                d.put("failure",enqueueFailure(id));write(d);}
             finally{gate.countDown();if(!armed.get())lease.close();}
             return brief(d);
         }}
@@ -104,15 +106,37 @@ public final class RuntimePreparationService {
     public Map<String,Object> resume(String id)throws Exception {
         synchronized(CLAIMS){synchronized(lock(id)){
             if(ACTIVE.contains(key(id)))return status(id);var d=read(id);
-            if(!Set.of("awaiting_consent","awaiting_runtime").contains(d.get("state")))throw new IllegalStateException("Only a known pending preparation may resume; unknown operations never replay");
-            current(d);var lease=ACTIVE.claim(key(id));var gate=new CountDownLatch(1);var armed=new java.util.concurrent.atomic.AtomicBoolean();
+            boolean undispatched=provenNotDispatched(d);
+            if(!undispatched && !Set.of("awaiting_consent","awaiting_runtime").contains(d.get("state")))
+                throw new IllegalStateException("Only a known pending or undispatched preparation may resume");
+            if(undispatched) guardOtherPreparations(id,object(d.get("request"))); else current(d);
+            var previous=new LinkedHashMap<>(d);var lease=ACTIVE.claim(key(id));var gate=new CountDownLatch(1);var armed=new java.util.concurrent.atomic.AtomicBoolean();
             try{
-                String job=jobs.startJob("runtime-preparation-resume",progress->{try{PROGRESS.set(progress);gate.await();if(!armed.get())return JSON.toJson(Map.of("state","outcome_unknown","preparation_id",id));run(id);lease.close();return JSON.toJson(status(id));}finally{PROGRESS.remove();lease.close();}});
-                d.put("state","preparing");d.remove("decision");d.remove("reason");d.put("job_id",job);write(d);armed.set(true);
+                String job=jobs.startJob("runtime-preparation-resume",progress->{try{PROGRESS.set(progress);gate.await();if(!armed.get())return JSON.toJson(enqueueFailure(id));run(id);lease.close();return JSON.toJson(status(id));}finally{PROGRESS.remove();lease.close();}});
+                d.put("state","preparing");d.remove("decision");d.remove("reason");d.remove("failure");d.put("job_id",job);write(d);armed.set(true);
+            }catch(Exception notDispatched){
+                write(previous);
+                lease.close();
+                var response=brief(previous);
+                response.put("attempt_failure",enqueueFailure(id));
+                return response;
             }finally{gate.countDown();if(!armed.get())lease.close();}
             return brief(d);
         }}
     }
+    private static boolean provenNotDispatched(Map<String,Object> receipt) {
+        if(!resources(receipt).isEmpty())return false;
+        return ("reserved".equals(receipt.get("state")) && !receipt.containsKey("job_id"))
+                || ("blocked".equals(receipt.get("state")) && "preparation_not_dispatched".equals(receipt.get("reason"))
+                    && Boolean.FALSE.equals(object(receipt.get("failure")).get("action_dispatched")));
+    }
+
+    private static Map<String,Object> enqueueFailure(String id) {
+        return Map.of("preparation_id",id,"state","blocked","reason","preparation_not_dispatched",
+                "action_dispatched",false,"outcome_unknown",false,
+                "next_call",RuntimeConsentPolicy.call("prepare",Map.of("action","resume","preparation_id",id)));
+    }
+
     private void run(String id)throws Exception{
         var d=read(id);var a=object(d.get("request"));
         try{
@@ -171,11 +195,13 @@ public final class RuntimePreparationService {
     public Set<String> operations(Map<String,Object>a)throws Exception{
         if("prepare".equals(a.get("action")))return prepareOperations(a);
         var d=read(required(a,"preparation_id"));var result=new HashSet<String>();
-        if(Set.of("status","wait","details").contains(a.get("action")))result.addAll(prepareOperations(object(d.get("request"))));
+        if(Set.of("status","wait","details").contains(a.get("action"))
+                || ("resume".equals(a.get("action")) && provenNotDispatched(d)))
+            result.addAll(prepareOperations(object(d.get("request"))));
         for(var r:resources(d))result.add("host".equals(r.get("kind"))?"edt_runtime_host":"edt_test_client");return result;
     }
     private static void describeTiming(Map<String,Object> out){var phases=object(out.get("phase_timings_ms"));if(out.get("elapsed_ms") instanceof Number elapsed){out.put("slow_preparation",elapsed.longValue()>=10000);out.put("slow_threshold_ms",10000);out.put("slowest_stage",phases.entrySet().stream().max(Comparator.comparingLong(e->((Number)e.getValue()).longValue())).map(Map.Entry::getKey).orElse("not_observed"));}}
-    private Map<String,Object> brief(Map<String,Object>d){var out=new LinkedHashMap<String,Object>();for(String k:List.of("preparation_id","state","stage","reason","engine","job_id","runtime","decision","failure","phase_timings_ms","elapsed_ms"))if(d.containsKey(k))out.put(k,d.get(k));var a=object(d.get("request"));out.put("project",a.get("project"));out.put("base_uuid",a.get("base_uuid"));out.put("resources",resources(d));if(Set.of("cleaned","cleanup_incomplete").contains(d.get("state"))&&d.get("runtime") instanceof Map<?,?>){out.put("runtime",cleanupRuntime(d));out.put("runtime_before_cleanup_historical",true);}describeTiming(out);out.put("ready",false);out.put("terminal",!ACTIVE.contains(key((String)d.get("preparation_id")))&&!"awaiting_runtime".equals(d.get("state")));out.put("configuration_updated",false);out.put("trust_changed",false);if(Set.of("awaiting_consent","awaiting_runtime").contains(d.get("state")))out.put("resume_call",RuntimeConsentPolicy.call("prepare",Map.of("action","resume","preparation_id",d.get("preparation_id"))));var failure=object(d.get("failure"));out.put("next_call",failure.getOrDefault("next_call",RuntimeConsentPolicy.call("prepare",Map.of("action","status","preparation_id",d.get("preparation_id")))));return out;}
+    private Map<String,Object> brief(Map<String,Object>d){var out=new LinkedHashMap<String,Object>();for(String k:List.of("preparation_id","state","stage","reason","engine","job_id","runtime","decision","failure","phase_timings_ms","elapsed_ms"))if(d.containsKey(k))out.put(k,d.get(k));var a=object(d.get("request"));out.put("project",a.get("project"));out.put("base_uuid",a.get("base_uuid"));out.put("resources",resources(d));if(Set.of("cleaned","cleanup_incomplete").contains(d.get("state"))&&d.get("runtime") instanceof Map<?,?>){out.put("runtime",cleanupRuntime(d));out.put("runtime_before_cleanup_historical",true);}describeTiming(out);out.put("ready",false);out.put("terminal",!ACTIVE.contains(key((String)d.get("preparation_id")))&&!"awaiting_runtime".equals(d.get("state")));out.put("configuration_updated",false);out.put("trust_changed",false);if(Set.of("awaiting_consent","awaiting_runtime").contains(d.get("state")))out.put("resume_call",RuntimeConsentPolicy.call("prepare",Map.of("action","resume","preparation_id",d.get("preparation_id"))));var failure=object(d.get("failure"));out.put("next_call",failure.getOrDefault("next_call",RuntimeConsentPolicy.call("prepare",Map.of("action","status","preparation_id",d.get("preparation_id")))));if(!ACTIVE.contains(key((String)d.get("preparation_id")))&&Set.of("blocked","reserved","preparing","outcome_unknown","cleanup_incomplete").contains(d.get("state")))out.put("cleanup_call",RuntimeConsentPolicy.call("prepare",Map.of("action","cleanup_preview","preparation_id",d.get("preparation_id"))));return out;}
     private static Map<String,Object> cleanupRuntime(Map<String,Object> preparation){
         var runtime=new LinkedHashMap<String,Object>();var old=object(preparation.get("runtime"));
         for(String id:List.of("host_id","client_id"))if(old.containsKey(id))runtime.put(id,old.get(id));
@@ -186,10 +212,50 @@ public final class RuntimePreparationService {
     }
     public Map<String,Object> status(String id)throws Exception{
         synchronized(lock(id)){var d=read(id);var out=brief(d);if(ACTIVE.contains(key(id))){if(!Boolean.TRUE.equals(d.get("timing_finalized"))&&d.get("phase_started_ms") instanceof Number since){var times=new LinkedHashMap<>(object(d.get("phase_timings_ms")));String phase=Objects.toString(d.get("stage"),"queued");times.put(phase,((Number)times.getOrDefault(phase,0)).longValue()+Math.max(0,System.currentTimeMillis()-since.longValue()));out.put("phase_timings_ms",times);if(d.get("created_at_ms") instanceof Number began)out.put("elapsed_ms",Math.max(0,System.currentTimeMillis()-began.longValue()));}describeTiming(out);out.put("state","preparing");out.put("terminal",false);return out;}
-            if(Set.of("reserved","preparing").contains(d.get("state"))){out.put("state","outcome_unknown");out.put("reason","interrupted_by_restart_no_replay");return out;}
+            if(provenNotDispatched(d)) {
+                var proof=enqueueFailure(id);
+                out.put("state","blocked");
+                out.put("reason","preparation_not_dispatched");
+                out.put("failure",proof);
+                out.put("next_call",proof.get("next_call"));
+                return out;
+            }
+            if(Set.of("reserved","preparing","outcome_unknown").contains(d.get("state"))) {
+                var recovered=observeExistingTestClient(d);
+                if(recovered!=null) {
+                    d.put("state","ready");
+                    d.put("runtime",recovered);
+                    d.remove("reason");
+                    d.remove("failure");
+                    write(d);
+                    out=brief(d);
+                    out.put("ready",true);
+                    out.put("reconciled",true);
+                    return out;
+                }
+                if(!"outcome_unknown".equals(d.get("state"))) {
+                    out.put("state","outcome_unknown");
+                    out.put("reason","interrupted_by_restart_no_replay");
+                }
+                return out;
+            }
             if(Set.of("ready","awaiting_runtime").contains(d.get("state"))){try{current(d);var r=backend.ready((String)d.get("engine"),object(d.get("request")),resources(d));out.put("runtime",r);boolean ready=Boolean.TRUE.equals(r.get("ready"));out.put("ready",ready);boolean pending=!ready&&"awaiting_runtime".equals(d.get("state"))&&Set.of("native","testclient").contains(d.get("engine"))&&Set.of("starting","running","awaiting_application_startup").contains(Objects.toString(r.get("state"),""));out.put("state",ready?"ready":pending?"awaiting_runtime":"blocked");out.put("terminal",!pending);if(ready&&"awaiting_runtime".equals(d.get("state"))){d.put("state","ready");d.put("runtime",r);write(d);}}catch(Exception changed){out.put("state","blocked");out.put("reason","live_binding_or_runtime_unavailable");out.put("terminal",true);}}return out;
         }
     }
+    private Map<String,Object> observeExistingTestClient(Map<String,Object> receipt) {
+        if(!"testclient".equals(receipt.get("engine")))return null;
+        var clients=resources(receipt).stream().filter(r->"testclient".equals(r.get("kind"))
+                && Boolean.TRUE.equals(r.get("created")) && "pending".equals(r.get("cleanup_state"))).toList();
+        if(clients.size()!=1)return null;
+        try {
+            current(receipt);
+            var observed=backend.ready("testclient",object(receipt.get("request")),resources(receipt));
+            if(Boolean.TRUE.equals(observed.get("ready"))
+                    && Objects.equals(clients.get(0).get("id"),observed.get("client_id")))return observed;
+        }catch(Exception unavailable){/* Retain the original uncertainty if observation cannot prove readiness. */}
+        return null;
+    }
+
  public Map<String,Object> waitFor(String id,int timeout)throws Exception {
   String job;synchronized(lock(id)){job=(String)read(id).get("job_id");}
   return WorkflowReplies.waitFor(job,timeout,()->ACTIVE.contains(key(id)),()->status(id));

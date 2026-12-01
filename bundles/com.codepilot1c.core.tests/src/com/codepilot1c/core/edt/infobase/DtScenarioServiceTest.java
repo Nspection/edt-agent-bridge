@@ -7,6 +7,21 @@ import com.codepilot1c.core.tools.workspace.BackgroundJobRegistry;
 import org.junit.Test;
 
 public class DtScenarioServiceTest {
+    @Test public void archiveKeepsImportEvidenceAndPreventsRetry() {
+        var waiting=Map.<String,Object>of("run_id","run","restore_journal","journal",
+                "state","testclient_requires_inspection","expires_at_ms",Long.MAX_VALUE);
+        var archived=DtScenarioService.archiveReceipt(waiting,123L);
+        assertEquals("journal",archived.get("restore_journal"));
+        assertEquals("testclient_requires_inspection",archived.get("state"));
+        assertEquals(123L,archived.get("archived_at_ms"));
+        assertFalse(waiting.containsKey("archived_at_ms"));
+        assertThrows(IllegalStateException.class,()->DtScenarioService.recoveredClientReceipt(archived));
+        assertThrows(IllegalStateException.class,()->DtScenarioService.archiveReceipt(
+                Map.of("state","starting_testclient"),123L));
+        assertThrows(IllegalStateException.class,()->DtScenarioService.archiveReceipt(
+                Map.of("state","restoring"),123L));
+    }
+
     @Test public void recoveryKeepsImportEvidenceAndRejectsAnExpiredTransition() {
         var receipt=new java.util.LinkedHashMap<String,Object>(Map.of(
                 "run_id","run","job_id","old-job","restore_journal","journal",
