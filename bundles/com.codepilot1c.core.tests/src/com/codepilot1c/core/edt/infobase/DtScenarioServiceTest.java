@@ -3,9 +3,31 @@ package com.codepilot1c.core.edt.infobase;
 
 import static org.junit.Assert.*;
 import java.util.Map;
+import com.codepilot1c.core.tools.workspace.BackgroundJobRegistry;
 import org.junit.Test;
 
 public class DtScenarioServiceTest {
+    @Test public void scenarioJobStatusOmitsNativeLaunchArguments() throws Exception {
+        var registry=BackgroundJobRegistry.createForTest();
+        try {
+            String secret="synthetic password with spaces";
+            String message="EDT did not confirm the operation";
+            String job=registry.startJob("dt-scenario-restore",()->{
+                try {
+                    throw new IllegalStateException("1cv8 DESIGNER /N fixture /P "+secret);
+                } catch (IllegalStateException failure) {
+                    throw DtScenarioService.scenarioJobFailure(failure,message);
+                }
+            });
+            var status=registry.awaitStatus(job,5000).orElseThrow();
+            assertEquals(BackgroundJobRegistry.JobState.FAILED,status.getState());
+            assertEquals(message,status.getError());
+            assertFalse(status.getError().contains(secret));
+        } finally {
+            registry.shutdown();
+        }
+    }
+
     @Test public void unplannedLicenseStepWarnsAndOffersContinuationOnSameRun() {
         var result=DtScenarioService.unplannedLicenseWarning("run-1","client-1");
         assertEquals("awaiting_license_decision",result.get("state"));

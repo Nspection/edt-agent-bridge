@@ -320,9 +320,8 @@ public final class DtScenarioService {
                 if (failure instanceof FullUpdateFailure full) receipt.put("full_update_failure",full.diagnostic());
                 write(receipt);
             }
-            if (failure instanceof FullUpdateFailure full) throw full;
-            throw new IllegalStateException(com.codepilot1c.core.logging.LogSanitizer.redactSecrets(
-                    Objects.toString(failure.getMessage(),"EDT did not confirm the operation. Inspect the original job.")));
+            throw scenarioJobFailure(failure,
+                    "EDT did not confirm scenario completion. Inspect the original operation in EDT.");
         }
         return status(id);
     }
@@ -418,11 +417,17 @@ public final class DtScenarioService {
                 if (failure instanceof FullUpdateFailure full) receipt.put("full_update_failure",full.diagnostic());
                 write(receipt);
             }
-            if (failure instanceof FullUpdateFailure full) throw full;
-            throw new IllegalStateException(com.codepilot1c.core.logging.LogSanitizer.redactSecrets(
-                    Objects.toString(failure.getMessage(),"EDT did not confirm the operation. Inspect the original job.")));
+            throw scenarioJobFailure(failure,fullMayHaveStarted.get()
+                    ? "EDT did not confirm the first FULL. Inspect the original operation before retrying."
+                    : "EDT did not confirm restored infobase access. Do not repeat the DT import.");
         }
         return status(id);
+    }
+
+    static Exception scenarioJobFailure(Throwable failure,String message) {
+        if (failure instanceof FullUpdateFailure full) return full;
+        // Native errors can contain launch arguments and credentials without labels.
+        return new IllegalStateException(message);
     }
 
     private static boolean hasImportMarker(Map<String,Object> receipt) {
