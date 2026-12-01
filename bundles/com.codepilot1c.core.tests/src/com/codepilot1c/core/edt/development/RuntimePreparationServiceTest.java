@@ -53,6 +53,7 @@ public class RuntimePreparationServiceTest {
   assertEquals(RuntimeConsentPolicy.call("prepare",Map.of("action","resume","preparation_id",result.get("preparation_id"))),
       compact.get("next_call"));
   assertEquals(result.get("cleanup_call"),compact.get("cleanup_call"));
+  assertEquals(false,TaskSessionService.object(compact.get("failure")).get("action_dispatched"));
   assertEquals(0,backend.starts);
   String id=(String)result.get("preparation_id");
   var preview=service.cleanupPreview(id);

@@ -29,7 +29,7 @@ public final class WorkflowReplies {
  }
  public static Map<String,Object> preparation(Map<String,Object> source){
   var out=pick(source,"preparation_id","project","base_uuid","engine","job_id","state","stage","reason","ready","terminal","resources","elapsed_ms","slow_preparation","slowest_stage","slow_threshold_ms","configuration_updated","trust_changed","timed_out","decision","resume_call","cleanup_call","attempt_failure","reconciled");
-  if(source.get("failure") instanceof Map<?,?>)out.put("failure",pick(object(source.get("failure")),"state","phase","reason","code","execution_state","retry_safe","outcome_unknown","host_allocated","host_resources_created","external_project_created","process_started","database_updated","automatic_retry"));
+  if(source.get("failure") instanceof Map<?,?>)out.put("failure",pick(object(source.get("failure")),"state","phase","reason","code","execution_state","retry_safe","outcome_unknown","host_allocated","host_resources_created","external_project_created","process_started","database_updated","automatic_retry","action_dispatched","client_started"));
   out.put("automatic_replay",false);
   if("needs_runner_setup".equals(source.get("state"))&&!out.containsKey("reason")&&object(source.get("runtime")).get("reason") instanceof String reason)out.put("reason",reason);
   if(source.get("runtime") instanceof Map<?,?>&&Set.of("ready","awaiting_runtime").contains(source.getOrDefault("state","unknown")))out.put("runtime",pick(object(source.get("runtime")),"ready","state","client_id","host_id","reason","outcome_unknown","connected","transport","startup_phase","borrowed","next_call"));
