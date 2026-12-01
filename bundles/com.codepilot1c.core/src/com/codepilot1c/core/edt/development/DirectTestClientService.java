@@ -626,6 +626,31 @@ public final class DirectTestClientService {
         state.remove("pid");state.remove("process_started_at");state.put("state","stopped");save(id,state);return status(id);
         }});
     }
+    public Map<String,Object> screenshot(String id,String windowId,String fingerprint)throws Exception {
+        var state=load(id);
+        if (!"running".equals(state.get("state"))) {
+            return Map.of("success",false,"reason","testclient_not_running","client_id",id);
+        }
+        verifyTarget(state);
+        var process=verifyProcess(state);
+        String started=String.valueOf(state.get("process_started_at"));
+        ProcessWindowCapture.BeforePublication verifyClient=()->{
+            var live=load(id);
+            verifyTarget(live);
+            if (!"running".equals(live.get("state")) || verifyProcess(live).pid()!=process.pid()
+                    || !started.equals(live.get("process_started_at"))) {
+                throw new IllegalStateException("TestClient changed during window observation");
+            }
+        };
+        var result=ProcessWindowCapture.execute(windowId==null?"list":"snapshot",
+                process.pid(),started,windowId,false,false,fingerprint,verifyClient);
+        if(windowId==null) verifyClient.verify();
+        var response=new LinkedHashMap<>(result);
+        response.put("client_id",id);
+        response.put("observation_only",true);
+        return response;
+    }
+
     public Map<String,Object> cleanup(String id)throws Exception {
         return StartupConsentService.exclusiveWindow(dir(id),()->{synchronized(lock(id)){
         var state=load(id);if(Boolean.TRUE.equals(state.get("cleaned")))return status(id);stop(id);state=load(id);Path folder=dir(id);List<Path> paths;try(var files=Files.walk(folder)){paths=files.limit(300).toList();}if(paths.size()>=300)throw new IllegalStateException("Unexpected client storage; preserve for review");

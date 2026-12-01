@@ -24,6 +24,14 @@ public final class ProcessWindowCapture {
     static void dimensions(int width,int height){if(width<1 || height<1 || width>6000 || height>6000 || (long)width*height>16000000)throw new IllegalArgumentException("Unsupported window dimensions");}
     public static Map<String,Object> execute(String action,Long pid,String started,String windowId)throws Exception{return execute(action,pid,started,windowId,true,false);}
     public static Map<String,Object> execute(String action,Long pid,String started,String windowId,boolean includePopups,boolean expectPopup)throws Exception {
+        return execute(action,pid,started,windowId,includePopups,expectPopup,null,()->{});
+    }
+
+    @FunctionalInterface
+    interface BeforePublication { void verify() throws Exception; }
+
+    static Map<String,Object> execute(String action,Long pid,String started,String windowId,boolean includePopups,
+            boolean expectPopup,String expectedFingerprint,BeforePublication beforePublication)throws Exception {
         if(!"win32".equals(SWT.getPlatform()))throw new IllegalStateException("Native process-window capture requires Windows");
         if(expectPopup&&!includePopups)throw new IllegalArgumentException("expect_popup requires include_popups=true");
         if("list".equals(action)) {
@@ -35,7 +43,7 @@ public final class ProcessWindowCapture {
         if(!"snapshot".equals(action)||pid==null||started==null||windowId==null)throw new IllegalArgumentException("snapshot requires process_id, process_started_at and window_id from list");
         ProcessInfo process=requireProcess(pid);if(!process.started.equals(Instant.parse(started)))throw new IllegalArgumentException("Process identity changed; list windows again");
         long handle=Long.parseUnsignedLong(windowId.startsWith("0x")?windowId.substring(2):windowId,16);
-        return onWorker(process, lease -> capture(process,new Pointer(handle),includePopups,expectPopup,lease));
+        return onWorker(process, lease -> capture(process,new Pointer(handle),includePopups,expectPopup,expectedFingerprint,lease),beforePublication);
     }
 
     record VideoFrame(int width,int height,byte[] jpeg) {}
@@ -74,17 +82,21 @@ public final class ProcessWindowCapture {
     private interface CaptureWork<T>{T capture(ProcessCaptureLease lease)throws Exception;}
 
     private static <T> T onWorker(ProcessInfo process,CaptureWork<T> work)throws Exception {
+        return onWorker(process,work,()->{});
+    }
+
+    private static <T> T onWorker(ProcessInfo process,CaptureWork<T> work,BeforePublication beforePublication)throws Exception {
         var lease=ProcessCaptureLease.acquire(process.pid+"/"+process.started,System::nanoTime,TimeUnit.SECONDS.toNanos(5));Future<T> future;
         try{future=WORKERS.submit(()->{try(lease){T result=work.capture(lease);lease.complete();return result;}});}
         catch(RejectedExecutionException busy){lease.close();throw new IllegalStateException("Capture workers are busy; inspect target responsiveness before retrying");}
-        try{T result=future.get(5,TimeUnit.SECONDS);lease.accept();return result;}
+        try{T result=future.get(5,TimeUnit.SECONDS);beforePublication.verify();lease.accept();return result;}
         catch(TimeoutException timeout){lease.cancel();throw new IllegalStateException("Window capture timed out; native worker retains the process gate until it actually finishes. No UI input was sent.");}
         catch(InterruptedException interrupted){lease.cancel();Thread.currentThread().interrupt();throw interrupted;}
         catch(ExecutionException error){lease.cancel();if(error.getCause() instanceof Exception cause)throw cause;throw error;}
         catch(Exception publicationFailed){lease.cancel();throw publicationFailed;}
     }
     private static Map<String,Object> row(ProcessInfo process){var row=new LinkedHashMap<String,Object>();row.put("process_id",process.pid);row.put("executable",process.name);row.put("process_started_at",process.started.toString());try(var dpi=new DpiContext()){row.put("windows",windows(process).stream().map(ProcessWindowCapture::describeWindow).toList());}return row;}
-    private static Map<String,Object> describeWindow(ProcessCaptureScope.Window window){var row=new LinkedHashMap<String,Object>(window.describe());NativeLibrary user=NativeLibrary.getInstance("user32");Memory title=new Memory(4096);title.clear();Pointer hwnd=new Pointer(window.handle());user.getFunction("GetWindowTextW").invokeInt(new Object[]{hwnd,title,2048});row.put("title",title.getWideString(0));row.put("hung_hint",user.getFunction("IsHungAppWindow").invokeInt(new Object[]{hwnd})!=0);return row;}
+    private static Map<String,Object> describeWindow(ProcessCaptureScope.Window window){var row=new LinkedHashMap<String,Object>(window.describe());NativeLibrary user=NativeLibrary.getInstance("user32");Memory title=new Memory(4096);title.clear();Pointer hwnd=new Pointer(window.handle());user.getFunction("GetWindowTextW").invokeInt(new Object[]{hwnd,title,2048});row.put("title",title.getWideString(0));row.put("window_fingerprint",com.codepilot1c.core.edt.infobase.InfobasePaths.fingerprintHash(row));row.put("hung_hint",user.getFunction("IsHungAppWindow").invokeInt(new Object[]{hwnd})!=0);return row;}
     private static void ownChildren(ProcessInfo process,Pointer hwnd){NativeLibrary user=NativeLibrary.getInstance("user32");boolean[] owned={true};Visitor visitor=(child,data)->{Memory pid=new Memory(4);pid.clear();user.getFunction("GetWindowThreadProcessId").invokeInt(new Object[]{child,pid});if(user.getFunction("IsWindowVisible").invokeInt(new Object[]{child})!=0 && Integer.toUnsignedLong(pid.getInt(0))!=process.pid){owned[0]=false;return 0;}return 1;};user.getFunction("EnumChildWindows").invokeInt(new Object[]{hwnd,visitor,Pointer.NULL});if(!owned[0])throw new IllegalStateException("A visible embedded window belongs to another process");}
     private static final class DpiContext implements AutoCloseable {
         final NativeLibrary user=NativeLibrary.getInstance("user32");final Pointer previous;
@@ -103,17 +115,29 @@ public final class ProcessWindowCapture {
         user.getFunction("EnumWindows").invokeInt(new Object[]{visitor,Pointer.NULL});if(failure[0]!=null)throw new IllegalStateException("Process window inventory changed or exceeded its bound",failure[0]);return result;
     }
     private static void unchanged(ProcessInfo process,ProcessCaptureScope.Window before,ProcessCaptureLease lease){lease.check();if(!requireProcess(process.pid).started.equals(process.started)||!before.equals(window(process,new Pointer(before.handle()))))throw new IllegalStateException("Process/window identity or geometry changed during capture");}
-    private static Map<String,Object> capture(ProcessInfo process,Pointer target,boolean includePopups,boolean expectPopup,ProcessCaptureLease lease)throws Exception {
+    private static Map<String,Object> capture(ProcessInfo process,Pointer target,boolean includePopups,boolean expectPopup,String expectedFingerprint,ProcessCaptureLease lease)throws Exception {
         try(var dpi=new DpiContext()) {
-            lease.check();var root=window(process,target);var selected=ProcessCaptureScope.select(root,windows(process),includePopups);var result=print(process,root,lease);var images=new ArrayList<Map<String,Object>>();boolean complete=true;
+            lease.check();var root=window(process,target);
+            if(expectedFingerprint!=null) {
+                if(!root.visible()||root.minimized())throw new IllegalStateException("Selected window is not visible");
+                verifyFingerprint(expectedFingerprint,describeWindow(root));
+            }
+            var selected=ProcessCaptureScope.select(root,windows(process),includePopups);var result=print(process,root,lease);var images=new ArrayList<Map<String,Object>>();boolean complete=true;
             for(int i=1;i<selected.size();i++) {var popup=selected.get(i);var row=new LinkedHashMap<String,Object>(describeWindow(popup));try{var image=print(process,popup,lease);row.putAll(image);boolean informative=Boolean.TRUE.equals(image.get("content_informative"));row.put("render_success",true);row.put("content_informative",informative);if(!informative)row.put("reason","uniform_or_transparent_popup_surface");}catch(CancellationException cancelled){throw cancelled;}catch(Exception failed){row.put("render_success",false);row.put("reason","popup_print_failed");row.put("error",String.valueOf(failed.getMessage()));complete=false;}images.add(row);}
-            unchanged(process,root,lease);boolean stable;
+            unchanged(process,root,lease);
+            if(expectedFingerprint!=null)verifyFingerprint(expectedFingerprint,describeWindow(root));
+            boolean stable;
             try{stable=selected.equals(ProcessCaptureScope.select(window(process,target),windows(process),includePopups));}
             catch(Exception changed){lease.check();stable=false;result.put("inventory_error",String.valueOf(changed.getMessage()));}complete&=stable;
             long rendered=images.stream().filter(row->Boolean.TRUE.equals(row.get("render_success"))).count();long informative=images.stream().filter(row->Boolean.TRUE.equals(row.get("content_informative"))).count();boolean expected=complete&&!Boolean.TRUE.equals(result.get("blank"))&&(!expectPopup||informative>0);
             result.put("success",expected);result.put("state",expected?"captured":expectPopup?"popup_not_observed_or_not_captured":"window_capture_incomplete");result.put("capture_scope",includePopups?"selected_window_and_same_ui_thread_popup_images":"selected_window");result.put("composed",false);result.put("popup_images",images);result.put("popup_window_count",images.size());result.put("captured_popup_count",rendered);result.put("informative_popup_count",informative);result.put("capture_complete",complete);result.put("inventory_stable",stable);result.put("pixel_content_verified",false);result.put("expected_menu_identity_verified",false);result.put("captured_at",Instant.now().toString());result.put("note","image_path is the selected window only. Inspect every popup_images PNG separately. This is one bounded inventory, not an atomic composed desktop frame. An informative WS_POPUP is not proof of the intended menu identity. Only popups present during capture can be observed; no UI input, activation or command replay is performed.");lease.check();return result;
         }
     }
+    static void verifyFingerprint(String expected,Map<String,Object> window) {
+        if(!expected.equals(window.get("window_fingerprint")))
+            throw new IllegalArgumentException("Selected window changed; list the TestClient windows again");
+    }
+
     private static Map<String,Object> print(ProcessInfo process,ProcessCaptureScope.Window window,ProcessCaptureLease lease)throws Exception {
         int width=window.width(),height=window.height();
         var surface=surface(process,window,lease);

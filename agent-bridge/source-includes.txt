@@ -647,6 +647,7 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/tools/development/EdtInfob
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/NativeHostBatchPlan.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/DirectClientJournal.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/DirectTestClientService.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/EdtCheckCatalog.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/tools/development/EdtTestClientTool.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/PythonEnvironmentService.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/mcp/host/McpCompactSurface.java
