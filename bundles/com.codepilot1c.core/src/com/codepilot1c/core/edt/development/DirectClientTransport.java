@@ -13,6 +13,16 @@ public final class DirectClientTransport {
   var wire=new LinkedHashMap<>(payload);wire.put("_operation_id",operationId);validatePayload(wire);return wire;
  }
  static boolean shouldClose(Map<String,Object> result){Object health=result.get("transport_state");if(health!=null)return "broken".equals(health);return Set.of("outcome_unknown","transport_failed").contains(result.getOrDefault("state",""));}
+ static void describeRecovery(Map<String,Object> result,String clientId){
+  if(!"broken".equals(result.get("transport_state")))return;
+  boolean notDispatched=Boolean.FALSE.equals(result.get("action_dispatched"))
+    &&Boolean.FALSE.equals(result.get("outcome_unknown"))&&"not_dispatched".equals(result.get("execution_state"));
+  result.put("next_call",RuntimeConsentPolicy.call("edt_test_client",Map.of("action","status","client_id",clientId)));
+  if(notDispatched){
+   result.put("recovery","restart_owned_client_then_observe_and_retry");
+   result.put("message","The TestClient connection broke before the UI action was sent. Check status, clean up the owned client, start a new client on the same base, and observe the form again before retrying. The original result is terminal.");
+  }
+ }
  static Map<String,Object> failure(Exception error,boolean mutation){
   boolean mayHaveReached=!(error instanceof WorkerFailure f)||f.mayHaveReachedWorker;boolean unknown=mutation&&mayHaveReached;var out=new LinkedHashMap<String,Object>();out.put("success",false);out.put("state",unknown?"outcome_unknown":"transport_failed");out.put("outcome_unknown",unknown);if(!unknown)out.put("action_dispatched",false);out.put("execution_state",unknown?"not_proven":"not_dispatched");out.put("action_dispatch_state",unknown?"not_proven":"not_dispatched");out.put("transport_state","broken");out.put("retry_safe",false);out.put("message","Inspect original operation and diagnostics; no action was automatically replayed");out.put("diagnostics",error instanceof WorkerFailure f?f.diagnostics:Map.of("failure_kind","worker_call_failed","error_type",error.getClass().getSimpleName()));return out;
  }

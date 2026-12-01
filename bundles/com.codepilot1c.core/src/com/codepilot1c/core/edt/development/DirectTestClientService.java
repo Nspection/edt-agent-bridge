@@ -262,6 +262,10 @@ public final class DirectTestClientService {
             out.put("user_action","Inspect the existing owned 1C client for a startup prompt. Resolve it manually before resuming this client.");
             out.put("next_call",RuntimeConsentPolicy.call("edt_test_client",Map.of("action","resume","client_id",id)));
         }
+        if(!blocked && verified && "running".equals(state.get("state"))
+                && "broken".equals(out.get("transport_state")) && !out.containsKey("next_call")){
+            out.put("next_call",RuntimeConsentPolicy.call("edt_test_client",Map.of("action","cleanup","client_id",id)));
+        }
         return out;
     }
     static void effectiveReadiness(Map<String,Object> out,Map<String,Object> startup,boolean connected){
@@ -402,20 +406,24 @@ public final class DirectTestClientService {
         if (scenarioRunId!=null && !Objects.equals(state.get("dt_scenario_run_id"),scenarioRunId))
             throw new IllegalStateException("This TestClient lease covers only approved DT scenario actions");
         var payload=new LinkedHashMap<>(args);payload.keySet().removeAll(Set.of("transport","client_id","idempotency_key"));boolean dialog="dialog_answer".equals(payload.get("action"));if(dialog)validateDialog(payload,state);else validateAction(payload);payload.put("operation",dialog?"dialog_answer":"batch".equals(payload.get("action"))?"batch":"action");
-        var wirePayload=DirectClientTransport.wirePayload(payload,DirectClientJournal.hash(key));var journal=journal(id);var previous=journal.existing(key,payload);if(previous.isPresent())return existingReply(journal,previous.orElseThrow(),payload,id);if(!"running".equals(state.get("state")))throw new IllegalStateException("Direct client is not running");verifyTarget(state);requireConsent(state);StartupConsentService.requireNoUnknown(dir(id));var claim=dialog?journal.claimDialog(key,payload):journal.claim(key,payload);var record=claim.record();String operation=String.valueOf(record.get("operation_id"));
-        if(!claim.created())return existingReply(journal,record,payload,id);
-        String job=queueAction(BackgroundJobRegistry.getInstance(),journal,record,()->{
-            Map<String,Object> result;
-            try{var currentState=load(id);verifyTarget(currentState);requireConsent(currentState);}catch(Exception unavailable){var rejected=new LinkedHashMap<String,Object>(Map.of("success",false,"outcome_unknown",false,"action_dispatched",false,"state","rejected","message","Live client binding changed before dispatch"));var completed=journal.read(operation);completed.put("result",rejected);completed.put("state","failed");journal.write(operation,completed);return JSON.toJson(correlatedResult(rejected,payload,operation));}
-            try{result=pipe(id).call(wirePayload);}catch(Exception unavailable){result=DirectClientTransport.failure(unavailable,true);}
-            if(!dialog&&Boolean.TRUE.equals(result.get("dialog_available")))result.put("next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_test_client","args",Map.of("action","dialog_inspect","client_id",id,"blocking_operation_id",operation))));
-            var primary=result;
-            java.util.concurrent.Callable<Map<String,Object>> optionalCapture="menu_open".equals(payload.get("action"))&&!Boolean.FALSE.equals(payload.get("capture"))&&Boolean.TRUE.equals(primary.get("success"))
-                ?()->NativeUiCapture.observe(state,primary,()->{verifyTarget(load(id));return pipe(id).call(Map.of("operation","observe","view","menu","operation_timeout_s",30));}):null;
-            result=DirectActionCompletion.finish(journal,operation,primary,optionalCapture);try{noteFailure(id,result,operation);}catch(Exception diagnosticUnavailable){/* Durable operation result already contains diagnostics. */}return JSON.toJson(correlatedResult(result,payload,operation));
-        });
-        if (job==null) return existingReply(journal,journal.read(operation),payload,id);
-        return Map.of("job_id",job,"client_id",id,"operation_id",operation,"next_tool","edt_operation_status");
+        synchronized(lock(id)){
+            var wirePayload=DirectClientTransport.wirePayload(payload,DirectClientJournal.hash(key));var journal=journal(id);var previous=journal.existing(key,payload);if(previous.isPresent())return existingReply(journal,previous.orElseThrow(),payload,id);if(!"running".equals(state.get("state")))throw new IllegalStateException("Direct client is not running");verifyTarget(state);requireConsent(state);StartupConsentService.requireNoUnknown(dir(id));
+            var claim=dialog?journal.claimDialog(key,payload):journal.claim(key,payload);var record=claim.record();String operation=String.valueOf(record.get("operation_id"));
+            if(!claim.created())return existingReply(journal,record,payload,id);
+            String job=queueAction(BackgroundJobRegistry.getInstance(),journal,record,()->{
+                Map<String,Object> result;
+                try{var currentState=load(id);verifyTarget(currentState);requireConsent(currentState);}catch(Exception unavailable){var rejected=new LinkedHashMap<String,Object>(Map.of("success",false,"outcome_unknown",false,"action_dispatched",false,"state","rejected","message","Live client binding changed before dispatch"));var completed=journal.read(operation);completed.put("result",rejected);completed.put("state","failed");journal.write(operation,completed);return JSON.toJson(correlatedResult(rejected,payload,operation));}
+                try{result=pipe(id).call(wirePayload);}catch(Exception unavailable){result=DirectClientTransport.failure(unavailable,true);}
+                if(!dialog&&Boolean.TRUE.equals(result.get("dialog_available")))result.put("next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_test_client","args",Map.of("action","dialog_inspect","client_id",id,"blocking_operation_id",operation))));
+                DirectClientTransport.describeRecovery(result,id);
+                var primary=result;
+                java.util.concurrent.Callable<Map<String,Object>> optionalCapture="menu_open".equals(payload.get("action"))&&!Boolean.FALSE.equals(payload.get("capture"))&&Boolean.TRUE.equals(primary.get("success"))
+                    ?()->NativeUiCapture.observe(state,primary,()->{verifyTarget(load(id));return pipe(id).call(Map.of("operation","observe","view","menu","operation_timeout_s",30));}):null;
+                result=DirectActionCompletion.finish(journal,operation,primary,optionalCapture);try{noteFailure(id,result,operation);}catch(Exception diagnosticUnavailable){/* Durable operation result already contains diagnostics. */}return JSON.toJson(correlatedResult(result,payload,operation));
+            });
+            if (job==null) return existingReply(journal,journal.read(operation),payload,id);
+            return Map.of("job_id",job,"client_id",id,"operation_id",operation,"next_tool","edt_operation_status");
+        }
     }
 
     static String queueAction(BackgroundJobRegistry registry,DirectClientJournal journal,
@@ -436,7 +444,12 @@ public final class DirectTestClientService {
                 return null;
             }
             record.put("job_id",job);
-            journal.write((String)record.get("operation_id"),record);
+            try {
+                journal.write((String)record.get("operation_id"),record);
+            } catch (Exception unableToPersist) {
+                try {journal.queueRejected(record);}catch(Exception unableToResolve){unableToPersist.addSuppressed(unableToResolve);throw unableToPersist;}
+                return null;
+            }
             armed.set(true);
             return job;
         } finally {
@@ -589,7 +602,7 @@ public final class DirectTestClientService {
     static Map<String,Object> present(Map<String,Object> full,Map<String,Object> request,String operation){
         if(!"summary".equals(request.get("response_mode")))return full;
         var out=new LinkedHashMap<String,Object>();
-        for(String key:List.of("success","state","outcome_unknown","action_dispatched","postcondition_verified","message","reason","stage","failed_step_index","wait","transport_state","execution_state","action_dispatch_state","retry_safe","diagnostics","mutation_blocked","payload_truncated","execution_success","original_state","dialog_available","next_call","ui_backend","native_capture","native_dialog_close","viewport"))if(full.containsKey(key))out.put(key,full.get(key));
+        for(String key:List.of("success","state","outcome_unknown","action_dispatched","postcondition_verified","message","reason","recovery","stage","failed_step_index","wait","transport_state","execution_state","action_dispatch_state","retry_safe","diagnostics","mutation_blocked","payload_truncated","execution_success","original_state","dialog_available","next_call","ui_backend","native_capture","native_dialog_close","viewport"))if(full.containsKey(key))out.put(key,full.get(key));
         out.put("operation_id",operation);out.put("details_tool","edt_test_client");out.put("details_action","result");
         Object results=full.get("results");var steps=new ArrayList<Map<String,Object>>();
         List<?> entries="batch".equals(request.get("action"))?(results instanceof List<?> list?list:List.of()):List.of(full);
@@ -607,7 +620,20 @@ public final class DirectTestClientService {
             throw new IllegalStateException("Scenario client history is unavailable");
         return journal(id).resultByKey(key);
     }
-    public Map<String,Object> result(String id,String operation)throws Exception {if(Boolean.TRUE.equals(load(id).get("cleaned")))throw new IllegalStateException("Cleanup removed operation details");return journal(id).result(operation);}
+    public Map<String,Object> result(String id,String operation)throws Exception {
+        synchronized(lock(id)){
+            if(Boolean.TRUE.equals(load(id).get("cleaned")))throw new IllegalStateException("Cleanup removed operation details");
+            var journal=journal(id);
+            var record=journal.read(operation);
+            if(!(record.get("result") instanceof Map<?,?>) && record.get("job_id") instanceof String job){
+                var status=BackgroundJobRegistry.getInstance().getStatus(job);
+                if(status.isPresent() && Set.of(BackgroundJobRegistry.JobState.PENDING,
+                        BackgroundJobRegistry.JobState.RUNNING).contains(status.get().getState()))
+                    return Map.of("operation_id",operation,"job_id",job,"state","pending","terminal",false,"next_tool","edt_operation_status");
+            }
+            return journal.result(operation);
+        }
+    }
     public Map<String,Object> stop(String id)throws Exception {
         return StartupConsentService.exclusiveWindow(dir(id),()->{synchronized(lock(id)){
         var state=load(id);if(Boolean.TRUE.equals(state.get("cleaned")))return status(id);
