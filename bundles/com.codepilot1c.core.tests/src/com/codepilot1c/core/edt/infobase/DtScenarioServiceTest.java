@@ -93,6 +93,19 @@ public class DtScenarioServiceTest {
         assertFalse(DtScenarioService.postRestoreTraceAllowed(NativeInfobaseGateway.PlatformTrace.UNVERIFIED,approved));
     }
 
+    @Test public void legacyPlanWithInactiveTracingDoesNotApproveLaterTracing() {
+        var legacy = Map.<String,Object>of("request",Map.of(),"trace","INACTIVE",
+                "update_trace_credential_warning",true);
+        var activePlan = Map.<String,Object>of("request",Map.of(),"trace","ACTIVE",
+                "update_trace_credential_warning",true);
+        assertFalse(DtScenarioService.withinFullCycle(legacy,activePlan));
+        for (var trace : NativeInfobaseGateway.PlatformTrace.values()) {
+            boolean inactive = trace == NativeInfobaseGateway.PlatformTrace.INACTIVE;
+            assertEquals(inactive,DtScenarioService.updateTraceAllowed(trace,legacy));
+            assertEquals(inactive,DtScenarioService.postRestoreTraceAllowed(trace,legacy));
+        }
+    }
+
     @Test public void taskWideTraceConsentCoversUpdatesAndPostRestoreWithoutDependingOnTraceDetection() {
         var previous = Map.<String,Object>of("request",Map.of(),"post_restore_trace_credential_warning",true);
         var approved = Map.<String,Object>of("request",Map.of(),"update_trace_credential_warning",true);

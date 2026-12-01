@@ -95,8 +95,10 @@ public final class DtScenarioService {
         result.put("testclient_scope_sha256",TaskSessionService.fingerprint(scope));
         var trace=gateway.platformCommandTrace();
         result.put("trace",trace.name());
-        result.put("update_trace_credential_warning",true);
-        result.put("trace_risk","EDT platform tracing can write infobase credentials to the local trace in plain text.");
+        if (trace != NativeInfobaseGateway.PlatformTrace.INACTIVE) {
+            result.put("update_trace_credential_warning",true);
+            result.put("trace_risk","EDT platform tracing can write infobase credentials to the local trace in plain text.");
+        }
         var steps=new ArrayList<String>();
         if (restoreDt) {
             if (backup) steps.add("backup");
@@ -149,7 +151,7 @@ public final class DtScenarioService {
                 previous = read(previousRunId);
                 checkRevision(previous,plan);
                 if (Objects.equals(previous.get("plan_sha256"),plan.get("plan_sha256"))
-                        && Boolean.TRUE.equals(previous.get("update_trace_credential_warning"))) return status(previousRunId);
+                        && traceWarningAccepted(previous)) return status(previousRunId);
             }
             return saveApproval(plan,previousRunId,previous,"full_cycle");
         }
@@ -161,7 +163,7 @@ public final class DtScenarioService {
         return (!Boolean.TRUE.equals(plan.get("post_restore_trace_credential_warning"))
                     || Boolean.TRUE.equals(previous.get("post_restore_trace_credential_warning")))
                 && (!Boolean.TRUE.equals(plan.get("update_trace_credential_warning"))
-                    || Boolean.TRUE.equals(previous.get("update_trace_credential_warning")))
+                    || traceWarningAccepted(previous))
                 && (!Boolean.TRUE.equals(revised.get("accept_legal_updates"))
                     || Boolean.TRUE.equals(original.get("accept_legal_updates")))
                 && (!"moved".equals(plan.get("restored_base_choice"))
@@ -278,7 +280,7 @@ public final class DtScenarioService {
                 receipt.put("operation_sha256",live.get("operation_sha256"));
                 write(receipt);
             }
-            traceCredentialsApproved=Boolean.TRUE.equals(receipt.get("update_trace_credential_warning"));
+            traceCredentialsApproved=traceWarningAccepted(receipt);
             var trace = NativeInfobaseGateway.PlatformTrace.valueOf((String)live.get("trace"));
             if (!updateTraceAllowed(trace,receipt)) return requireTraceReapproval(id,receipt);
             apply = new LinkedHashMap<>();
@@ -334,7 +336,7 @@ public final class DtScenarioService {
                 write(receipt);
             }
             if (failure instanceof FullUpdateFailure full) throw full;
-            if (Boolean.TRUE.equals(receipt.get("update_trace_credential_warning")))
+            if (traceWarningAccepted(receipt))
                 throw new IllegalStateException("EDT did not confirm completion. Inspect the original job in EDT.");
             throw failure;
         }
@@ -411,7 +413,7 @@ public final class DtScenarioService {
                                 try {
                                     verifyContinuationBinding(request,receipt);
                                     requirePostRestoreTrace(receipt);
-                                    boolean approved=Boolean.TRUE.equals(receipt.get("update_trace_credential_warning"))
+                                    boolean approved=traceWarningAccepted(receipt)
                                             || Boolean.TRUE.equals(receipt.get("post_restore_trace_credential_warning"));
                                     if (gateway.reconnectAfterFailedAccessVerification(project,ref,approved))
                                         reconnect="restored";
@@ -445,7 +447,7 @@ public final class DtScenarioService {
             }
             if (failure instanceof FullUpdateFailure full) throw full;
             if (Boolean.TRUE.equals(receipt.get("post_restore_trace_credential_warning"))
-                    || Boolean.TRUE.equals(receipt.get("update_trace_credential_warning")))
+                    || traceWarningAccepted(receipt))
                 throw new IllegalStateException(fullMayHaveStarted.get()
                         ? "First FULL did not confirm synchronization. Inspect the original job in EDT."
                         : "Post-restore access verification failed or FULL could not start. Inspect the original job in EDT.");
@@ -454,9 +456,15 @@ public final class DtScenarioService {
         return status(id);
     }
 
+    private static boolean traceWarningAccepted(Map<String,Object> receipt) {
+        // Older plans stored the warning even when tracing was confirmed inactive.
+        return Boolean.TRUE.equals(receipt.get("update_trace_credential_warning"))
+                && !NativeInfobaseGateway.PlatformTrace.INACTIVE.name().equals(receipt.get("trace"));
+    }
+
     static boolean updateTraceAllowed(NativeInfobaseGateway.PlatformTrace trace,Map<String,Object> receipt) {
         return trace==NativeInfobaseGateway.PlatformTrace.INACTIVE
-                || Boolean.TRUE.equals(receipt.get("update_trace_credential_warning"));
+                || traceWarningAccepted(receipt);
     }
 
     static boolean postRestoreTraceAllowed(NativeInfobaseGateway.PlatformTrace trace,Map<String,Object> receipt) {
