@@ -93,12 +93,6 @@ public final class DtScenarioService {
         result.put("binding_sha256",TaskSessionService.fingerprint(binding));
         result.put("dt_sha256",digest);
         result.put("testclient_scope_sha256",TaskSessionService.fingerprint(scope));
-        var trace=gateway.platformCommandTrace();
-        result.put("trace",trace.name());
-        if (trace != NativeInfobaseGateway.PlatformTrace.INACTIVE) {
-            result.put("update_trace_credential_warning",true);
-            result.put("trace_risk","EDT platform tracing can write infobase credentials to the local trace in plain text.");
-        }
         var steps=new ArrayList<String>();
         if (restoreDt) {
             if (backup) steps.add("backup");
@@ -112,6 +106,7 @@ public final class DtScenarioService {
         result.put("steps",steps);
         result.put("operation_sha256",operationFingerprint(result));
         result.put("plan_sha256",TaskSessionService.fingerprint(result));
+        result.put("trace",gateway.platformCommandTrace().name());
         return result;
     }
 
@@ -150,8 +145,7 @@ public final class DtScenarioService {
             if (previousRunId != null) {
                 previous = read(previousRunId);
                 checkRevision(previous,plan);
-                if (Objects.equals(previous.get("plan_sha256"),plan.get("plan_sha256"))
-                        && traceWarningAccepted(previous)) return status(previousRunId);
+                if (Objects.equals(previous.get("plan_sha256"),plan.get("plan_sha256"))) return status(previousRunId);
             }
             return saveApproval(plan,previousRunId,previous,"full_cycle");
         }
@@ -160,11 +154,7 @@ public final class DtScenarioService {
     static boolean withinFullCycle(Map<String,Object> previous,Map<String,Object> plan) {
         var original=object(previous.get("request"));
         var revised=object(plan.get("request"));
-        return (!Boolean.TRUE.equals(plan.get("post_restore_trace_credential_warning"))
-                    || Boolean.TRUE.equals(previous.get("post_restore_trace_credential_warning")))
-                && (!Boolean.TRUE.equals(plan.get("update_trace_credential_warning"))
-                    || traceWarningAccepted(previous))
-                && (!Boolean.TRUE.equals(revised.get("accept_legal_updates"))
+        return (!Boolean.TRUE.equals(revised.get("accept_legal_updates"))
                     || Boolean.TRUE.equals(original.get("accept_legal_updates")))
                 && (!"moved".equals(plan.get("restored_base_choice"))
                     || "moved".equals(previous.get("restored_base_choice")))
@@ -233,8 +223,7 @@ public final class DtScenarioService {
                         ?"verify_restored_access_then_full_without_reimport"
                         :"inspect_original_import_claim_before_continuing");
             }
-            if (canContinueImport(r) && !expired(r)
-                    && postRestoreTraceAllowed(gateway.platformCommandTrace(),r)) {
+            if (canContinueImport(r) && !expired(r)) {
                 out.put("next_call",Map.of("tool","edt.edit","arguments",Map.of("op","edt_infobase_provision",
                         "args",Map.of("action","scenario_continue_after_restore","run_id",id))));
             }
@@ -249,7 +238,6 @@ public final class DtScenarioService {
     public Map<String,Object> run(String id,String caller,Consumer<Map<String,Object>> progress) throws Exception {
         Map<String,Object> receipt;
         Map<String,Object> apply;
-        boolean traceCredentialsApproved;
         synchronized (LOCK) {
             receipt = read(id);
             if (!"approved".equals(receipt.get("state"))) return status(id);
@@ -275,14 +263,13 @@ public final class DtScenarioService {
                 previousFormat.remove("update_trace_credential_warning");
                 previousFormat.remove("trace_risk");
                 previousFormat.remove("plan_sha256");
+                previousFormat.remove("trace");
+                if (receipt.containsKey("trace")) previousFormat.put("trace",receipt.get("trace"));
                 if (!Objects.equals(TaskSessionService.fingerprint(previousFormat),receipt.get("plan_sha256")))
                     throw new IllegalStateException("DT scenario plan changed");
                 receipt.put("operation_sha256",live.get("operation_sha256"));
                 write(receipt);
             }
-            traceCredentialsApproved=traceWarningAccepted(receipt);
-            var trace = NativeInfobaseGateway.PlatformTrace.valueOf((String)live.get("trace"));
-            if (!updateTraceAllowed(trace,receipt)) return requireTraceReapproval(id,receipt);
             apply = new LinkedHashMap<>();
             if ("restore_dt".equals(live.get("update_mode"))) {
                 apply.putAll(object(live.get("restore_args")));
@@ -299,15 +286,13 @@ public final class DtScenarioService {
             String target=(String)receipt.get("approved_target_identity_sha256");
             var monitor=new org.eclipse.core.runtime.NullProgressMonitor();
             com.codepilot1c.core.edt.runtime.EdtRuntimeService.BeforeNativeUpdate checkBinding=()->{
-                if (!updateTraceAllowed(gateway.platformCommandTrace(),receipt))
-                    throw new IllegalStateException("EDT platform trace changed before the approved update");
                 var binding=new RegisteredInfobaseGateway().describeScope(project,uuid);
                 if(!Objects.equals(receipt.get("binding_sha256"),TaskSessionService.fingerprint(binding)))
                     throw new IllegalStateException("Approved project binding changed");
             };
             Map<String,Object> result=switch((String)receipt.get("update_mode")) {
                 case "restore_dt" -> new ServerInfobaseProvisionService(caller).runApprovedScenario(apply,progress,
-                        false,traceCredentialsApproved,
+                        false,
                         !Boolean.FALSE.equals(receipt.get("backup_before_restore")),true,journal->{
                             synchronized(LOCK){
                                 receipt.put("restore_journal",journal.toString());
@@ -336,9 +321,8 @@ public final class DtScenarioService {
                 write(receipt);
             }
             if (failure instanceof FullUpdateFailure full) throw full;
-            if (traceWarningAccepted(receipt))
-                throw new IllegalStateException("EDT did not confirm completion. Inspect the original job in EDT.");
-            throw failure;
+            throw new IllegalStateException(com.codepilot1c.core.logging.LogSanitizer.redactSecrets(
+                    Objects.toString(failure.getMessage(),"EDT did not confirm the operation. Inspect the original job.")));
         }
         return status(id);
     }
@@ -353,14 +337,6 @@ public final class DtScenarioService {
             request=object(receipt.get("request"));
             verifyContinuationBinding(request,receipt);
             requireCurrentImport(request,receipt);
-            if (!postRestoreTraceAllowed(gateway.platformCommandTrace(),receipt)) {
-                // Preserve the confirmed import when a previous job stopped before recording this stage.
-                if (!"restored_access_pending".equals(receipt.get("state"))) {
-                    receipt.put("state","restored_access_pending");
-                    write(receipt);
-                }
-                return requireTraceReapproval(id,receipt);
-            }
             receipt.remove("reason");
             receipt.remove("access_reconnect");
             receipt.remove("full_update_failure");
@@ -373,7 +349,7 @@ public final class DtScenarioService {
                     new org.eclipse.core.runtime.NullProgressMonitor(),()->{
                         verifyContinuationBinding(request,receipt);
                         requireCurrentImport(request,receipt);
-                        requirePostRestoreTrace(receipt);
+
                         var target=new ServerInfobaseTarget((String)request.get("server_address"),(String)request.get("server_infobase"));
                         var ref=gateway.serverReference(target);
                         if(!uuid.equals(ref.getUuid().toString()))
@@ -388,14 +364,14 @@ public final class DtScenarioService {
                         try {
                             verifyContinuationBinding(request,receipt);
                             var staging=Files.createTempDirectory(gateway.stateRoot(),"post-restore-access-");
-                            requirePostRestoreTrace(receipt);
+
                             gateway.export(gateway.runtime(ref,(String)request.get("runtime_version")),
                                     ref,staging.resolve("configuration"),access);
                             if(credentials!=null && (!Objects.equals(credentials.user(),access.getUsername())
                                     || !Objects.equals(credentials.password(),Objects.toString(access.getPassword(),""))))
                                 throw new IllegalStateException("EDT substituted the approved post-restore credentials");
                             verifyContinuationBinding(request,receipt);
-                            requirePostRestoreTrace(receipt);
+
                             if(credentials!=null) gateway.restoredAccess(ref,credentials.user(),credentials.password());
                             var savedNow=gateway.existingServerArguments(ref,null,null,monitor,null);
                             if(access.getAccess()!=savedNow.getAccess()
@@ -403,7 +379,7 @@ public final class DtScenarioService {
                                     || !Objects.equals(access.getPassword(),savedNow.getPassword()))
                                 throw new IllegalStateException("Stored EDT access changed after verification");
                             verifyContinuationBinding(request,receipt);
-                            requirePostRestoreTrace(receipt);
+
                             gateway.requireFull(ref);
                             new ServerInfobaseProvisionService(gateway).clearConfirmedImportClaim(target,
                                     Path.of(RuntimeExecutionPlan.required(receipt,"restore_journal")));
@@ -412,10 +388,7 @@ public final class DtScenarioService {
                                 String reconnect="unconfirmed";
                                 try {
                                     verifyContinuationBinding(request,receipt);
-                                    requirePostRestoreTrace(receipt);
-                                    boolean approved=traceWarningAccepted(receipt)
-                                            || Boolean.TRUE.equals(receipt.get("post_restore_trace_credential_warning"));
-                                    if (gateway.reconnectAfterFailedAccessVerification(project,ref,approved))
+                                    if (gateway.reconnectAfterFailedAccessVerification(project,ref))
                                         reconnect="restored";
                                 } catch (Exception | LinkageError reconnectFailure) {
                                     failure.addSuppressed(reconnectFailure);
@@ -427,7 +400,7 @@ public final class DtScenarioService {
                     },()->{
                         verifyContinuationBinding(request,receipt);
                         requireCurrentImport(request,receipt);
-                        requirePostRestoreTrace(receipt);
+
                         synchronized(LOCK) {dispatch(receipt,"post_restore_full_dispatched");}
                         fullMayHaveStarted.set(true);
                     });
@@ -446,36 +419,10 @@ public final class DtScenarioService {
                 write(receipt);
             }
             if (failure instanceof FullUpdateFailure full) throw full;
-            if (Boolean.TRUE.equals(receipt.get("post_restore_trace_credential_warning"))
-                    || traceWarningAccepted(receipt))
-                throw new IllegalStateException(fullMayHaveStarted.get()
-                        ? "First FULL did not confirm synchronization. Inspect the original job in EDT."
-                        : "Post-restore access verification failed or FULL could not start. Inspect the original job in EDT.");
-            throw failure;
+            throw new IllegalStateException(com.codepilot1c.core.logging.LogSanitizer.redactSecrets(
+                    Objects.toString(failure.getMessage(),"EDT did not confirm the operation. Inspect the original job.")));
         }
         return status(id);
-    }
-
-    private static boolean traceWarningAccepted(Map<String,Object> receipt) {
-        // Older plans stored the warning even when tracing was confirmed inactive.
-        return Boolean.TRUE.equals(receipt.get("update_trace_credential_warning"))
-                && !NativeInfobaseGateway.PlatformTrace.INACTIVE.name().equals(receipt.get("trace"));
-    }
-
-    static boolean updateTraceAllowed(NativeInfobaseGateway.PlatformTrace trace,Map<String,Object> receipt) {
-        return trace==NativeInfobaseGateway.PlatformTrace.INACTIVE
-                || traceWarningAccepted(receipt);
-    }
-
-    static boolean postRestoreTraceAllowed(NativeInfobaseGateway.PlatformTrace trace,Map<String,Object> receipt) {
-        return updateTraceAllowed(trace,receipt)
-                || (trace==NativeInfobaseGateway.PlatformTrace.ACTIVE
-                    && Boolean.TRUE.equals(receipt.get("post_restore_trace_credential_warning")));
-    }
-
-    private void requirePostRestoreTrace(Map<String,Object> receipt) {
-        if (!postRestoreTraceAllowed(gateway.platformCommandTrace(),receipt))
-            throw new IllegalStateException("EDT command tracing state is unverified or its credential risk was not approved");
     }
 
     private static boolean hasImportMarker(Map<String,Object> receipt) {
@@ -708,16 +655,6 @@ public final class DtScenarioService {
 
     private static boolean legacyRestore(Map<String,Object> receipt) {
         return "restore_dt".equals(receipt.get("update_mode")) && !receipt.containsKey("restore_operation_sha256");
-    }
-
-    private static Map<String,Object> requireTraceReapproval(String id,Map<String,Object> receipt) {
-        var previewArgs=new LinkedHashMap<>(object(receipt.get("request")));
-        previewArgs.put("action","scenario_preview");
-        return Map.of("run_id",id,"state",receipt.get("state"),"execution_state","awaiting_edt_reapproval",
-                "reason","edt_trace_credential_confirmation_required","import_completed",hasImportMarker(receipt),
-                "repeat_restore",false,"operator_action","register_authorized_plan_on_same_run_after_preview",
-                "next_call",Map.of("tool","edt.edit","arguments",Map.of(
-                        "op","edt_infobase_provision","args",previewArgs)));
     }
 
     private static void checkPlanHash(Map<String,Object> plan,String expected) {

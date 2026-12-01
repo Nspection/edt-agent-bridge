@@ -61,8 +61,6 @@ public final class ServerInfobaseProvisionService extends InfobaseProvisionServi
         var identity=gateway.primaryIdentity(project);
         if(!uuid.equals(identity.get("uuid"))||!gateway.isRegistered(ref)||!uuid.equals(ref.getUuid().toString()))
             throw new IllegalStateException("Task access requires the exact currently registered primary UUID");
-        if(gateway.platformCommandTrace()!=NativeInfobaseGateway.PlatformTrace.INACTIVE)
-            throw new IllegalStateException("EDT platform command tracing must be verified inactive");
         TaskAccess access=readTaskAccessFile(args);
         var authorized=new LinkedHashMap<>(args);
         authorized.put("login",access.user());
@@ -187,23 +185,6 @@ public final class ServerInfobaseProvisionService extends InfobaseProvisionServi
                 throw new IllegalStateException("Approved scenario binding changed");
         }
     }
-    private void requirePrivateNativeAccess(InfobaseWorkflow flow, String stage, boolean importCompleted) {
-        var trace = gateway.platformCommandTrace();
-        if (trace == NativeInfobaseGateway.PlatformTrace.INACTIVE) return;
-        boolean active = trace == NativeInfobaseGateway.PlatformTrace.ACTIVE;
-        String code = active ? "edt_command_tracing_active" : "edt_command_tracing_unverified";
-        String message = (active
-            ? "EDT command tracing can log 1C credentials. "
-            : "Bridge could not verify EDT command tracing settings. ")
-            + "Leave EDT settings unchanged and report the block to the operator."
-            + (importCompleted ? " The DT import already completed. Do not repeat it." : "");
-        flow.finishRestore(code);
-        flow.signal(Map.of("stage", "restore_blocked_by_trace", "blocked_before_stage", stage,
-            "error_code", code, "message", message, "operator_action", "keep_edt_tracing_unchanged",
-            "import_completed", importCompleted, "retry_safe", false));
-        throw new IllegalStateException(message);
-    }
-
     @FunctionalInterface
     private interface NativeRead<T> {
         T execute(int attempt) throws Exception;
@@ -213,15 +194,9 @@ public final class ServerInfobaseProvisionService extends InfobaseProvisionServi
 
     private <T> AccessRead<T> readWithAccess(InfobaseReference ref, InfobaseWorkflow flow,
             String stage, RuntimeExecutionArguments args, String failed, NativeRead<T> action) {
-        return readWithAccess(ref,flow,stage,args,failed,false,action);
-    }
-
-    private <T> AccessRead<T> readWithAccess(InfobaseReference ref,InfobaseWorkflow flow,
-            String stage,RuntimeExecutionArguments args,String failed,boolean traceApproved,NativeRead<T> action) {
         boolean secure = false;
         boolean persist = false;
         for (int attempt = 1; attempt <= 3; attempt++) {
-            if (!traceApproved) requirePrivateNativeAccess(flow, stage, stage.equals("verify_restored_access"));
             flow.stage(stage);
             try (var prompt = new ServerRestoreAccessPrompt(ref, flow, stage, callerSession)) {
                 try {
@@ -318,19 +293,17 @@ public final class ServerInfobaseProvisionService extends InfobaseProvisionServi
     }
 
     @Override public Map<String,Object> run(Map<String,Object> a,Consumer<Map<String,Object>> progress) throws Exception {
-        return runApprovedScenario(a,progress,false,false,true,false,path->{});
+        return runApprovedScenario(a,progress,false,true,false,path->{});
     }
 
     Map<String,Object> runApprovedScenario(Map<String,Object> a,Consumer<Map<String,Object>> progress,
-            boolean allowPasswordlessTrace,boolean approveCredentialTrace,boolean backupBeforeRestore,boolean deferPostRestore,
+            boolean allowPasswordlessTrace,boolean backupBeforeRestore,boolean deferPostRestore,
             Consumer<Path> journalReserved)throws Exception {
         if(operation(a).equals("create") && !a.containsKey("creation_id"))throw new IllegalArgumentException("Apply must preserve creation_id from preview");
         if(flag(a,"disposable_test_base",false))throw new IllegalArgumentException("Disposable cleanup leases currently support new file bases only; server bases require explicit administration");
         String project=required(a,"project"),op=operation(a);var target=target(a,creationId(a));var ref=gateway.serverReference(target);
         try(var flow=new InfobaseWorkflow(InfobaseWorkflow.resourceKeys(project,ref),progress)) {
             boolean restore = op.equals("restore");
-            boolean traceApproved=restore && approveCredentialTrace && deferPostRestore
-                    && a.get("scenario_binding_sha256") instanceof String && a.get("scenario_dt_sha256") instanceof String;
             boolean tracePasswordless=restore && allowPasswordlessTrace
                     && a.get("scenario_binding_sha256") instanceof String
                     && a.get("scenario_dt_sha256") instanceof String;
@@ -347,7 +320,6 @@ public final class ServerInfobaseProvisionService extends InfobaseProvisionServi
                 requireScenarioBinding(a,project,ref);
                 if (tracePasswordless) NativeInfobaseGateway.requirePasswordlessAccess(
                         gateway.existingServerArguments(ref,null,null,new NullProgressMonitor(),null));
-                else if (!traceApproved) requirePrivateNativeAccess(flow, "preflight", false);
             }
             if (restore && Files.exists(importClaim(target), LinkOption.NOFOLLOW_LINKS))
                 throw new IllegalStateException("A previous import for this server base is unresolved; inspect its original operation");
@@ -381,7 +353,7 @@ public final class ServerInfobaseProvisionService extends InfobaseProvisionServi
                     existingAccess=backupAccess;
                 } else {
                     var backup = readWithAccess(ref, flow, "backup_existing", backupAccess,
-                        "Native backup did not complete; DT import was not dispatched", traceApproved, attempt -> {
+                        "Native backup did not complete; DT import was not dispatched", attempt -> {
                             verifyRestoreTarget(op, target, ref, plan, project);
                             Path destination = operation.resolve(attempt == 1 ? "before-restore.dt"
                                 : "before-restore-" + attempt + ".dt");
@@ -410,7 +382,6 @@ public final class ServerInfobaseProvisionService extends InfobaseProvisionServi
                     ? gateway.arguments(null, null, monitor, operation.resolve("restore.log")) : existingAccess;
                 if (restore) {
                     requireScenarioBinding(a,project,ref);
-                    if(!tracePasswordless && !traceApproved)requirePrivateNativeAccess(flow, "restore_dt", false);
                 }
                 flow.stage("restore_dt");
                 if (op.equals("restore")) {
@@ -535,7 +506,7 @@ public final class ServerInfobaseProvisionService extends InfobaseProvisionServi
                 boolean taskAccess=a.containsKey("task_access_path");
                 if(taskAccess){
                     requireScenarioBinding(a,project,ref);
-                    requirePrivateNativeAccess(flow,"verify_server_access",false);
+
                 }
                 boolean disconnectedForVerification=false;
                 if ("bind".equals(op) && login != null && !login.isBlank() && gateway.bound(project,ref)) {
@@ -576,13 +547,11 @@ public final class ServerInfobaseProvisionService extends InfobaseProvisionServi
             if(op.equals("bind")){
                 if(a.containsKey("task_access_path")){
                     requireScenarioBinding(a,project,ref);
-                    requirePrivateNativeAccess(flow,"bind_application",false);
+
                 }
                 flow.stage("disconnect_application");gateway.disconnectBeforeRestore(project,ref);
             }
-            if (restore) requirePrivateNativeAccess(flow, "bind_application", true);
             gateway.selectRuntimeForApplication(project,ref,required(a,"runtime_version"));
-            if (restore) requirePrivateNativeAccess(flow, "bind_application", true);
             // EDT's native access requestor may update the arguments during a successful export.
             boolean passwordAccess = verifyAccess.getAccess() == InfobaseAccess.INFOBASE;
             try {
@@ -599,11 +568,10 @@ public final class ServerInfobaseProvisionService extends InfobaseProvisionServi
             if (flag(a,"update_from_project",!op.equals("bind"))) {
                 if(a.containsKey("task_access_path")){
                     requireScenarioBinding(a,project,ref);
-                    requirePrivateNativeAccess(flow,"full_reload",false);
+
                 }
                 flow.stage("full_reload");
                 if (op.equals("restore")) {
-                    requirePrivateNativeAccess(flow, "full_reload", true);
                     try (var prompt = new ServerRestoreAccessPrompt(ref, flow, "full_reload", callerSession)) {
                         result.putAll(gateway.update(project,ref,monitor));
                     } catch (Exception | LinkageError failure) {

@@ -182,9 +182,6 @@ public class NativeInfobaseGateway extends EdtInfobaseConnectService {
             if (login == null || login.isBlank()) {
                 throw new IllegalStateException("Saved EDT access requires a user name");
             }
-            if (platformCommandTrace() != PlatformTrace.INACTIVE) {
-                throw new IllegalStateException("EDT platform tracing must not log saved access credentials");
-            }
             password = saved.getPassword();
         }
         dump(designerRuntime(runtime.resolveThickClientInfo(ref)), ref, target,
@@ -214,8 +211,6 @@ public class NativeInfobaseGateway extends EdtInfobaseConnectService {
         Process process;
         try{
             requirePasswordlessAccess(args);
-            if(platformCommandTrace()!=PlatformTrace.ACTIVE)
-                throw new DesignerNotStarted();
             var builder=new RuntimeExecutionCommandBuilder(info.component().getFile(),
                     RuntimeExecutionCommandBuilder.ThickClientMode.DESIGNER);
             builder.forInfobase(ref.getConnectionString(),false);
@@ -250,8 +245,8 @@ public class NativeInfobaseGateway extends EdtInfobaseConnectService {
 
     Path exportWithExplicitTaskAccess(ThickClientInfo info,InfobaseReference ref,Path destination,
             RuntimeExecutionArguments args)throws Exception {
-        if(platformCommandTrace()!=PlatformTrace.INACTIVE || args.getAccess()!=InfobaseAccess.INFOBASE)
-            throw new IllegalStateException("Explicit task access requires verified inactive tracing");
+        if(args.getAccess()!=InfobaseAccess.INFOBASE)
+            throw new IllegalStateException("Explicit task access requires infobase authentication");
         Files.createDirectory(destination);
         var builder=new RuntimeExecutionCommandBuilder(info.component().getFile(),
                 RuntimeExecutionCommandBuilder.ThickClientMode.DESIGNER);
@@ -338,18 +333,12 @@ public class NativeInfobaseGateway extends EdtInfobaseConnectService {
         return true;
     }
 
-    void reconnectAfterFailedAccessVerification(String name,InfobaseReference ref)throws Exception {
-        reconnectAfterFailedAccessVerification(name,ref,false);
-    }
-
-    boolean reconnectAfterFailedAccessVerification(String name,InfobaseReference ref,boolean traceApproved)throws Exception {
+    boolean reconnectAfterFailedAccessVerification(String name,InfobaseReference ref)throws Exception {
         if(!bound(name,ref)||ownerProjects(ref).stream().anyMatch(owner->!owner.equals(name)))
             throw new IllegalStateException("Original infobase association changed");
         var manager=(IInfobaseSynchronizationManager)gateway.getInfobaseSynchronizationManager();
         var project=project(name);
         if(!manager.isConnected(project,ref)) {
-            if(!traceApproved && platformCommandTrace()!=PlatformTrace.INACTIVE)
-                throw new IllegalStateException("EDT command tracing must remain inactive before reconnecting saved access");
             manager.connectInfobase(project,ref,new NullProgressMonitor());
         }
         return manager.isConnected(project,ref);

@@ -5,7 +5,6 @@ import java.nio.file.*;
 import java.util.*;
 import org.junit.*;
 import org.junit.rules.TemporaryFolder;
-import com.codepilot1c.core.edt.development.AgentBrief;
 import com.google.gson.JsonParser;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.IProgressMonitor;
@@ -115,41 +114,33 @@ public class ServerInfobaseProvisionTest {
   assertEquals(1,Collections.frequency(gateway.calls,"backup"));
   assertEquals(1,Collections.frequency(gateway.calls,"restore"));
  }
- @Test public void activeOrUnverifiedTraceReportsSafeBlockBeforeNativeMutation() throws Exception {
-  configureRestore();
-  for (var trace : List.of(NativeInfobaseGateway.PlatformTrace.ACTIVE,
-      NativeInfobaseGateway.PlatformTrace.UNVERIFIED)) {
-   gateway.trace = trace;
-   var progress = new ArrayList<Map<String,Object>>();
-   var error = assertThrows(IllegalStateException.class, () -> service.run(args, progress::add));
-   var status = progress.get(progress.size()-1);
-   assertTrue(error.getMessage().contains("Leave EDT settings unchanged"));
-   assertEquals("restore_blocked_by_trace", status.get("stage"));
-   assertEquals("preflight", status.get("blocked_before_stage"));
-   assertEquals(false, status.get("import_completed"));
-   assertEquals(false, status.get("retry_safe"));
-   assertEquals("keep_edt_tracing_unchanged", status.get("operator_action"));
-   var compact = (Map<?,?>) AgentBrief.operation(Map.of("progress", status)).get("progress");
-   assertEquals(status.get("error_code"), compact.get("error_code"));
-   assertEquals(status.get("restore_journal"), compact.get("restore_journal"));
-   assertTrue(Files.readString(Path.of(status.get("restore_journal").toString())).contains(status.get("error_code").toString()));
-   assertEquals(0, gateway.disconnects);
-   assertTrue(gateway.calls.isEmpty());
-  }
+ @Test public void activeTraceAllowsNativeRestore() throws Exception {
+  assertRestoreWithTrace(NativeInfobaseGateway.PlatformTrace.ACTIVE);
  }
 
- @Test public void traceDetectedAfterImportReportsConfirmedImportWithoutReplaying() throws Exception {
+ @Test public void unverifiedTraceAllowsNativeRestore() throws Exception {
+  assertRestoreWithTrace(NativeInfobaseGateway.PlatformTrace.UNVERIFIED);
+ }
+
+ private void assertRestoreWithTrace(NativeInfobaseGateway.PlatformTrace trace) throws Exception {
+  configureRestore();
+  gateway.trace = trace;
+  var progress = new ArrayList<Map<String,Object>>();
+  var result = service.run(args, progress::add);
+  assertEquals(true, result.get("restore_verified"));
+  assertEquals(List.of("backup","full-required","restore","full-required","verify","bind","full-update"), gateway.calls);
+  assertFalse(progress.stream().anyMatch(p -> "restore_blocked_by_trace".equals(p.get("stage"))));
+  assertEquals(trace, gateway.trace);
+ }
+
+ @Test public void traceEnabledAfterImportStillCompletesWithoutReplaying() throws Exception {
   configureRestore();
   gateway.traceAfterImport = true;
-  var progress = new ArrayList<Map<String,Object>>();
-  var error = assertThrows(IllegalStateException.class, () -> service.run(args, progress::add));
-  var status = progress.get(progress.size()-1);
-  assertEquals("verify_restored_access", status.get("blocked_before_stage"));
-  assertEquals(true, status.get("import_completed"));
-  assertEquals(false, status.get("retry_safe"));
-  assertTrue(error.getMessage().contains("Do not repeat it"));
+  var result = service.run(args, p->{});
+  assertEquals(true, result.get("restore_verified"));
   assertEquals(1, Collections.frequency(gateway.calls,"restore"));
-  assertFalse(gateway.calls.contains("verify"));
+  assertTrue(gateway.calls.contains("verify"));
+  assertTrue(gateway.calls.contains("full-update"));
  }
 
  @Test public void confirmationWriteFailureKeepsTheImportClaimAndReportsKnownCompletion() throws Exception {
