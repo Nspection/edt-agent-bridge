@@ -468,6 +468,67 @@ public final class DtScenarioService {
                 && DirectClientStartReservation.CAPACITY_BLOCKED_MESSAGE.equals(status.getError());
     }
 
+    public Map<String,Object> recoverClient(String id) throws Exception {
+        synchronized (LOCK) {
+            var receipt=read(id);
+            if (!"testclient_requires_inspection".equals(receipt.get("state"))) return status(id);
+            requireUnexpired(receipt);
+            var request=object(receipt.get("request"));
+            if (!Boolean.TRUE.equals(request.get("start_testclient")))
+                throw new IllegalStateException("TestClient was not approved");
+            String project=(String)request.get("project"), uuid=(String)request.get("base_uuid");
+            verifyContinuationBinding(request,receipt);
+            if (!clientRetryVerified(id,receipt,project,uuid))
+                return recoveryBlocked(id,"original_start_or_cleanup_unverified");
+            var state=new com.codepilot1c.core.edt.runtime.EdtRuntimeService().synchronizationState(project);
+            if (!recoveryTargetReady(uuid,state))
+                return recoveryBlocked(id,"native_EQUAL_required");
+            verifyContinuationBinding(request,receipt);
+            write(recoveredClientReceipt(receipt));
+            var reply=new LinkedHashMap<>(status(id));
+            reply.put("recovery_state","scenario_recovered");
+            reply.put("client_started",false);
+            reply.put("configuration_updated",false);
+            reply.put("capacity_checked",false);
+            if ("restored".equals(reply.get("state"))) reply.put("next_call",scenarioClientRetryCall(id));
+            return reply;
+        }
+    }
+
+    static Map<String,Object> recoveredClientReceipt(Map<String,Object> receipt) {
+        requireUnexpired(receipt);
+        var recovered=new LinkedHashMap<>(receipt);
+        recovered.remove("client_id");
+        recovered.remove("testclient_preflight");
+        recovered.remove("reason");
+        recovered.put("state","restored");
+        return recovered;
+    }
+
+    static boolean recoveryTargetReady(String uuid,Map<String,Object> state) {
+        return uuid.equals(state.get("uuid")) && "EQUAL".equals(state.get("equality"))
+                && Boolean.TRUE.equals(state.get("configuration_synchronized"));
+    }
+
+    private static Map<String,Object> recoveryBlocked(String id,String reason) {
+        return Map.of("run_id",id,"state","testclient_requires_inspection","recovery_state","blocked",
+                "reason",reason,"client_started",false,"configuration_updated",false);
+    }
+
+    private static Map<String,Object> scenarioClientRetryCall(String id) {
+        return Map.of("tool","edt.edit","arguments",Map.of("op","edt_infobase_provision",
+                "args",Map.of("action","scenario_start_testclient","run_id",id)));
+    }
+
+    private static boolean clientRetryVerified(String id,Map<String,Object> receipt,String project,String uuid)
+            throws Exception {
+        String oldClient=(String)receipt.get("client_id");
+        if (oldClient==null && !(receipt.get("job_id") instanceof String jobId
+                && BackgroundJobRegistry.getInstance().getStatus(jobId)
+                        .filter(DtScenarioService::legacyCapacityBlocked).isPresent())) return false;
+        return new DirectTestClientService().scenarioClientCleared(id,oldClient,project,uuid);
+    }
+
     public Map<String,Object> startClient(String id) throws Exception {
         Map<String,Object> receipt;
         Map<String,Object> args;
@@ -483,13 +544,7 @@ public final class DtScenarioService {
             if (!Objects.equals(receipt.get("binding_sha256"),TaskSessionService.fingerprint(binding)))
                 throw new IllegalStateException("Approved project binding changed");
             if (inspect) {
-                String oldClient=(String)receipt.get("client_id");
-                if (oldClient==null && !(receipt.get("job_id") instanceof String jobId
-                        && BackgroundJobRegistry.getInstance().getStatus(jobId)
-                                .filter(DtScenarioService::legacyCapacityBlocked).isPresent()))
-                    return status(id);
-                if (!new DirectTestClientService().scenarioClientCleared(id,oldClient,project,uuid))
-                    return status(id);
+                if (!clientRetryVerified(id,receipt,project,uuid)) return status(id);
                 receipt.remove("client_id");
             }
             args = Map.of("project",project,"base_uuid",uuid,"client_kind","thin");
@@ -528,8 +583,7 @@ public final class DtScenarioService {
             var answer = new LinkedHashMap<>(status(id));
             answer.put("client_started",false);
             if (details.containsKey("next_call")) answer.put("next_call",details.get("next_call"));
-            answer.put("retry_call",Map.of("tool","edt.edit","arguments",Map.of("op","edt_infobase_provision",
-                    "args",Map.of("action","scenario_start_testclient","run_id",id))));
+            answer.put("retry_call",scenarioClientRetryCall(id));
             return answer;
         } catch (Exception failure) {
             synchronized (LOCK) {

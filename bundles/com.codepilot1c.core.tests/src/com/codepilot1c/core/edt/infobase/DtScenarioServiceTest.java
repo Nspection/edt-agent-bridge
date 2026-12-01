@@ -7,6 +7,33 @@ import com.codepilot1c.core.tools.workspace.BackgroundJobRegistry;
 import org.junit.Test;
 
 public class DtScenarioServiceTest {
+    @Test public void recoveryKeepsImportEvidenceAndRejectsAnExpiredTransition() {
+        var receipt=new java.util.LinkedHashMap<String,Object>(Map.of(
+                "run_id","run","job_id","old-job","restore_journal","journal",
+                "state","testclient_requires_inspection","client_id","old-client",
+                "expires_at_ms",Long.MAX_VALUE));
+        var recovered=DtScenarioService.recoveredClientReceipt(receipt);
+        assertEquals("restored",recovered.get("state"));
+        assertEquals("journal",recovered.get("restore_journal"));
+        assertEquals("old-job",recovered.get("job_id"));
+        assertEquals("run",recovered.get("run_id"));
+        assertFalse(recovered.containsKey("client_id"));
+        assertEquals("testclient_requires_inspection",receipt.get("state"));
+        receipt.put("expires_at_ms",0L);
+        assertThrows(IllegalStateException.class,()->DtScenarioService.recoveredClientReceipt(receipt));
+        assertEquals("old-client",receipt.get("client_id"));
+    }
+
+    @Test public void recoveryRequiresNativeEqualOnTheSameBase() {
+        assertTrue(DtScenarioService.recoveryTargetReady("base",Map.of(
+                "uuid","base","equality","EQUAL","configuration_synchronized",true)));
+        assertFalse(DtScenarioService.recoveryTargetReady("base",Map.of(
+                "uuid","other","equality","EQUAL","configuration_synchronized",true)));
+        assertFalse(DtScenarioService.recoveryTargetReady("base",Map.of(
+                "uuid","base","equality","NOT_EQUAL","configuration_synchronized",false)));
+        assertFalse(DtScenarioService.recoveryTargetReady("base",Map.of("uuid","base","equality","EQUAL")));
+    }
+
     @Test public void legacyRetryRequiresTheExactTerminalCapacityFailure() throws Exception {
         var registry=BackgroundJobRegistry.createForTest();
         try {
