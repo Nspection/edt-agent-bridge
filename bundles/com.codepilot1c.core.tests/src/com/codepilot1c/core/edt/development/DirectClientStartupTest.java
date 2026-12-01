@@ -2,6 +2,25 @@
 package com.codepilot1c.core.edt.development;
 import org.junit.Test;import static org.junit.Assert.*;import java.util.*;import java.util.concurrent.atomic.*;
 public class DirectClientStartupTest {
+    @org.junit.Test public void developerLicenseFailureIsRecognizedWithoutExposingTheLog() throws Exception {
+        var log=java.nio.file.Files.createTempFile("owned-testclient-", ".log");
+        try {
+            String error="Превышено ограничение лицензии для разработчиков на количество клиентов информационной базы. Запуск приложения Тонкий клиент запрещен";
+            for(var charset:java.util.List.of(java.nio.charset.StandardCharsets.UTF_8,java.nio.charset.StandardCharsets.UTF_16LE,
+                    java.nio.charset.Charset.forName("windows-1251"))) {
+                java.nio.file.Files.writeString(log,"synthetic-private-data\n"+error,charset);
+                var result=DirectTestClientService.developerLicenseDiagnostic(log);
+                org.junit.Assert.assertEquals("developer_license_client_limit",result.get("reason"));
+                org.junit.Assert.assertEquals(false,result.get("other_processes_stopped"));
+                org.junit.Assert.assertFalse(result.toString().contains("synthetic-private-data"));
+            }
+            java.nio.file.Files.writeString(log,"Unrelated startup failure");
+            org.junit.Assert.assertTrue(DirectTestClientService.developerLicenseDiagnostic(log).isEmpty());
+        } finally {
+            java.nio.file.Files.deleteIfExists(log);
+        }
+    }
+
     @org.junit.Test public void startRequiresEqualityFromTheExactResolvedBase() {
         var other=DirectTestClientService.startBlock("Project","target",java.util.Map.of(
                 "uuid","other","equality","EQUAL","configuration_synchronized",true));
