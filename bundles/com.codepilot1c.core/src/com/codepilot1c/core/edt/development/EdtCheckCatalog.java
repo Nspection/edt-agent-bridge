@@ -25,7 +25,7 @@ public final class EdtCheckCatalog {
         if(nativeProject==null) throw new IllegalArgumentException("EDT project model is not ready");
         var repository=plugin.getCheckRepository();
         var checks=new ArrayList<>(repository.getChecksWithDescriptions().entrySet());
-        var applicable=repository.getCheckUids(nativeProject);
+        var applicable=repository.getCheckUids().getOrDefault(nativeProject,java.util.Set.of());
         checks.removeIf(check->!applicable.contains(check.getKey()));
         checks.sort(Map.Entry.comparingByKey(Comparator.comparing(CheckUid::getContributorId,
                 Comparator.nullsFirst(Comparator.naturalOrder())).thenComparing(CheckUid::getCheckId)));
