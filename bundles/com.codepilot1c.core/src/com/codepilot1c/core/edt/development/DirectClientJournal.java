@@ -71,6 +71,18 @@ public final class DirectClientJournal {
                 "action_dispatched",false,"outcome_unknown",false));
         write((String)completed.get("operation_id"),completed);
     }
+    synchronized boolean anyOperation(java.util.function.Predicate<Map<String,Object>> predicate)throws Exception {
+        try(var files=Files.list(root)){
+            var records=files.filter(path->path.toString().endsWith(".json")).limit(JOURNAL_LIMIT+1L).toList();
+            if(records.size()>JOURNAL_LIMIT)throw new IllegalStateException("Operation journal limit exceeded");
+            for(Path record:records){
+                String name=record.getFileName().toString();
+                if(predicate.test(read(name.substring(0,name.length()-5))))return true;
+            }
+        }
+        return false;
+    }
+
     public synchronized Optional<String> blockingOperation()throws Exception {
         try(var files=Files.list(root)){for(Path file:files.filter(p->p.toString().endsWith(".json")).limit(JOURNAL_LIMIT).toList()){
             String id=file.getFileName().toString().replace(".json","");var record=read(id);if("outcome_unknown".equals(record.get("state"))||!(record.get("result") instanceof Map<?,?>))return Optional.of(id);

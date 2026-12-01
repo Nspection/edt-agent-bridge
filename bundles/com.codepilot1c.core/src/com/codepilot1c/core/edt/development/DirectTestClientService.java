@@ -691,7 +691,9 @@ public final class DirectTestClientService {
         var state=load(id);if(Boolean.TRUE.equals(state.get("cleaned")))return status(id);
         var journal=journal(id);
         var barrier=journal.blockingOperation();
-        if(barrier.isPresent() && (!"stopped".equals(state.get("state")) || activeJob(journal.read(barrier.get()))!=null))
+        if(journal.anyOperation(record->activeJob(record)!=null))
+            throw new IllegalStateException("Wait for active TestClient operations before cleanup");
+        if(barrier.isPresent() && !"stopped".equals(state.get("state")))
             throw new IllegalStateException("Inspect the original TestClient operation before cleanup: "+barrier.get());
         stop(id);state=load(id);Path folder=dir(id);List<Path> paths;try(var files=Files.walk(folder)){paths=files.limit(300).toList();}if(paths.size()>=300)throw new IllegalStateException("Unexpected client storage; preserve for review");
         for(Path file:paths){
