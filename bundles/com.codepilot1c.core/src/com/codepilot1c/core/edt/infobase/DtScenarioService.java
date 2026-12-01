@@ -609,15 +609,15 @@ public final class DtScenarioService {
     private static final String LICENSE_FORM =
             "Обработка.ЛегальностьПолученияОбновлений.Форма.ПроверкаЛегальностиПолученияОбновления";
 
-    public Map<String,Object> confirmUpdates(String id) throws Exception {
+    public Map<String,Object> confirmUpdates(String id, boolean acceptLegalUpdates) throws Exception {
         RuntimeConsentPolicy.assertToolAllowed("edt_test_client");
         RuntimeConsentPolicy.assertToolAllowed("edt_form_action");
         synchronized (LOCK) {
             var receipt=read(id);
             requireUnexpired(receipt);
-            if (!"testclient_started".equals(receipt.get("state"))
-                    || !Boolean.TRUE.equals(object(receipt.get("request")).get("accept_legal_updates"))) {
-                throw new IllegalStateException("License confirmation was not included in this scenario");
+            if (!"testclient_started".equals(receipt.get("state"))) {
+                return Map.of("run_id",id,"state","scenario_testclient_not_started",
+                        "warning","The scenario has no started TestClient","action_dispatched",false);
             }
             String client=(String)receipt.get("client_id");
             var service=new DirectTestClientService();
@@ -626,6 +626,7 @@ public final class DtScenarioService {
                     || !Objects.equals(before.get("base_uuid"),object(receipt.get("request")).get("base_uuid"))) {
                 throw new IllegalStateException("Original scenario TestClient binding is not verified");
             }
+            boolean planned=Boolean.TRUE.equals(object(receipt.get("request")).get("accept_legal_updates"));
             String stage=Objects.toString(receipt.get("license_stage"),"privacy");
             if (receipt.get("license_operation_id") instanceof String operationId) {
                 var result=service.result(client,operationId);
@@ -647,7 +648,11 @@ public final class DtScenarioService {
             var report=service.observe(Map.of("client_id",client,"view","elements"));
             var window=object(report.get("window"));
             if (!Boolean.TRUE.equals(report.get("success")) || window==null || !LICENSE_FORM.equals(window.get("form_name"))) {
-                return Map.of("run_id",id,"state","no_matching_license_form","client_id",client);
+                return Map.of("run_id",id,"state","no_matching_license_form","client_id",client,
+                        "warning","The expected license form is not visible on this client","action_dispatched",false);
+            }
+            if (!planned && !acceptLegalUpdates) {
+                return unplannedLicenseWarning(id,client);
             }
             String action=switch(stage){case "privacy"->"uncheck";case "check"->"check";case "continue"->"command";default->throw new IllegalStateException("Invalid license stage");};
             String element=switch(stage){case "privacy"->"РазрешитьОтправкуСтатистики";case "check"->"ПодтверждениеБулево";default->"ФормаПродолжить";};
@@ -660,9 +665,20 @@ public final class DtScenarioService {
             var result=new LinkedHashMap<>(submitted);
             result.put("run_id",id);
             result.put("license_stage",stage);
+            if (!planned) result.put("warning","License confirmation was added after scenario approval");
             return result;
         }
     }
+
+    static Map<String,Object> unplannedLicenseWarning(String runId,String clientId) {
+        return Map.of("run_id",runId,"client_id",clientId,"state","awaiting_license_decision",
+                "warning","License confirmation was not planned. The workflow turns off statistics sharing before accepting the license statement. Ask the user to confirm both before continuing on this TestClient.",
+                "action_dispatched",false,
+                "next_call_after_user_confirmation",Map.of("tool","edt.edit","arguments",Map.of(
+                        "op","edt_infobase_provision","args",Map.of("action","scenario_confirm_updates",
+                                "run_id",runId,"accept_legal_updates",true))));
+    }
+
     static boolean verifiedLicenseStep(String stage,Map<String,Object> result) {
         if(!Boolean.TRUE.equals(result.get("success"))||Boolean.TRUE.equals(result.get("outcome_unknown")))return false;
         if("continue".equals(stage)) {

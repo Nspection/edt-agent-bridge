@@ -6,6 +6,17 @@ import java.util.Map;
 import org.junit.Test;
 
 public class DtScenarioServiceTest {
+    @Test public void unplannedLicenseStepWarnsAndOffersContinuationOnSameRun() {
+        var result=DtScenarioService.unplannedLicenseWarning("run-1","client-1");
+        assertEquals("awaiting_license_decision",result.get("state"));
+        assertEquals(false,result.get("action_dispatched"));
+        assertEquals("client-1",result.get("client_id"));
+        assertTrue(result.get("warning").toString().contains("turns off statistics sharing"));
+        assertEquals(Map.of("tool","edt.edit","arguments",Map.of("op","edt_infobase_provision",
+                "args",Map.of("action","scenario_confirm_updates","run_id","run-1","accept_legal_updates",true))),
+                result.get("next_call_after_user_confirmation"));
+    }
+
     @Test public void licenseContinueRequiresAProvenDifferentForm() {
         assertFalse(DtScenarioService.verifiedLicenseStep("continue",Map.of("success",true)));
         assertFalse(DtScenarioService.verifiedLicenseStep("continue",Map.of(
