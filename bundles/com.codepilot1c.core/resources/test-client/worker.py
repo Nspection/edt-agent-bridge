@@ -77,6 +77,10 @@ class BoundedSocket:
     def __init__(self, socket):
         self.socket = socket
         self.received = 0
+        self.completed_sends = 0
+    def sendall(self, *args, **kwargs):
+        self.socket.sendall(*args, **kwargs)
+        self.completed_sends += 1
     def recv(self, size):
         data = self.socket.recv(min(size, 65536))
         self.received += len(data)
@@ -154,9 +158,21 @@ class Worker:
         probe = getattr(self, "first_rpc_timeout_s", None)
         capped = bool(probe and self.rpc_count == 1 and not self.dispatched and kind in {"read", "read818"}
                       and guid == getattr(self.guids, "GET_ACTIVE_WINDOW", None))
+        deadline = previous_deadline
+        source = "operation_deadline"
         if capped:
-            self.client._io_deadline = min(started + probe, previous_deadline if previous_deadline is not None else self.deadline)
+            base_deadline = previous_deadline if previous_deadline is not None else self.deadline
+            deadline = min(started + probe, base_deadline)
+            if started + probe < base_deadline:
+                source = "first_rpc_timeout"
+            self.client._io_deadline = deadline
             self.last_rpc["first_reply_timeout_s"] = probe
+        if deadline is not None:
+            self.last_rpc["budget_ms"] = max(0, int((deadline-started)*1000))
+            self.last_rpc["budget_source"] = source
+        socket = getattr(self.client, "s", None)
+        before_received = getattr(socket, "received", None)
+        before_sent = getattr(socket, "completed_sends", None)
         try:
             result = self.client.send_cmd(guid, key, kind=kind, middle=middle, handle=handle, pad=pad)
         except Exception as error:
@@ -169,6 +185,12 @@ class Worker:
                 self.last_rpc["phase"] = "incomplete_exchange"
             raise
         finally:
+            after_sent = getattr(socket, "completed_sends", None)
+            if type(before_sent) is int and type(after_sent) is int:
+                self.last_rpc["socket_send_completed"] = after_sent > before_sent
+            after_received = getattr(socket, "received", None)
+            if type(before_received) is int and type(after_received) is int and after_received >= before_received:
+                self.last_rpc["bytes_received"] = after_received-before_received
             if capped:
                 self.client._io_deadline = previous_deadline
         self.last_rpc["phase"] = "reply_complete"
@@ -191,6 +213,10 @@ class Worker:
                 "receive_timeout_s": getattr(client, "RECV_TIMEOUT", None),
                 "rpc_count": getattr(self, "rpc_count", 0),
                 "last_rpc_kind": rpc.get("kind"), "last_rpc_phase": rpc.get("phase"), "last_rpc_method": rpc.get("method"),
+                "last_rpc_budget_ms": rpc.get("budget_ms"),
+                "last_rpc_budget_source": rpc.get("budget_source"),
+                "last_rpc_socket_send_completed": rpc.get("socket_send_completed"),
+                "last_rpc_bytes_received": rpc.get("bytes_received"),
                 "last_rpc_elapsed_ms": max(0, int((time.monotonic()-rpc.get("started",time.monotonic()))*1000)),
                 "bytes_received": getattr(socket, "received", None),
                 "buffered_bytes": len(client._buf) if socket is not None and hasattr(client, "_buf") else None,

@@ -6,6 +6,7 @@ import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.Instant;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import com.google.gson.*;
@@ -37,8 +38,72 @@ public final class DirectTestClientService {
     static String reserveDirectory(Path root)throws Exception {return DirectClientStartReservation.reserve(root).id();}
     private void save(String id,Map<String,Object> state)throws Exception{
         synchronized(lock(id)){
-        Path file=dir(id).resolve("client.json"),tmp=dir(id).resolve("client.tmp");if(Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))DirectClientLifecycle.beforeSave(loadState(dir(id)),state);if(!Boolean.TRUE.equals(state.get("cleaned"))&&!state.containsKey("last_failure")&&Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS)){var current=loadState(dir(id));if(current.containsKey("last_failure"))state.put("last_failure",current.get("last_failure"));}if(Files.isSymbolicLink(file)||Files.isSymbolicLink(tmp))throw new IllegalStateException("Client storage changed");Files.writeString(tmp,JSON.toJson(state),StandardCharsets.UTF_8);Files.move(tmp,file,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+            Path file=dir(id).resolve("client.json"),tmp=dir(id).resolve("client.tmp");
+            if(Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS)){
+                var current=loadState(dir(id));
+                DirectClientLifecycle.beforeSave(current,state);
+                if(!Boolean.TRUE.equals(state.get("cleaned")))preserveEvidence(current,state);
+            }
+            if(Files.isSymbolicLink(file)||Files.isSymbolicLink(tmp))throw new IllegalStateException("Client storage changed");
+            Files.write(tmp,serializeClientState(state));
+            Files.move(tmp,file,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+    private static final List<String> OBSERVATION_EVIDENCE=List.of("last_form_read","last_screenshot");
+    static void preserveEvidence(Map<String,Object> current,Map<String,Object> incoming) {
+        for(String key:List.of("last_failure","last_form_read","last_screenshot")){
+            if(current.get(key) instanceof Map<?,?> old
+                    && (!(incoming.get(key) instanceof Map<?,?> next)
+                        || evidenceTime(old).isAfter(evidenceTime(next))))incoming.put(key,old);
+        }
+    }
+    static byte[] serializeClientState(Map<String,Object> state) {
+        byte[] data=JSON.toJson(state).getBytes(StandardCharsets.UTF_8);
+        if(data.length<=32768)return data;
+        var compact=new LinkedHashMap<>(state);
+        OBSERVATION_EVIDENCE.forEach(compact::remove);
+        data=JSON.toJson(compact).getBytes(StandardCharsets.UTF_8);
+        if(data.length<=32768)return data;
+        compact.remove("last_failure");
+        data=JSON.toJson(compact).getBytes(StandardCharsets.UTF_8);
+        if(data.length>32768)throw new IllegalStateException("Client storage exceeds its size limit");
+        return data;
+    }
+    private static Instant evidenceTime(Map<?,?> evidence) {
+        Object value=evidence.containsKey("recorded_at")?evidence.get("recorded_at"):evidence.get("completed_at");
+        try{return value instanceof String timestamp?Instant.parse(timestamp):Instant.MIN;}
+        catch(java.time.format.DateTimeParseException invalid){return Instant.MIN;}
+    }
+    static Map<String,Object> priorEvidence(Map<String,Object> state,Instant began) {
+        var evidence=new LinkedHashMap<String,Object>();
+        evidence.put("form_read_started_at",began.toString());
+        for(String key:OBSERVATION_EVIDENCE){
+            if(state.get(key) instanceof Map<?,?> event){
+                Instant completed=evidenceTime(event);
+                if(!completed.equals(Instant.MIN)&&!completed.isAfter(began)){
+                    var row=new LinkedHashMap<String,Object>();
+                    row.put("completed_at",completed.toString());
+                    row.put("duration_ms",event.get("duration_ms"));
+                    row.put("gap_to_failed_read_ms",Duration.between(completed,began).toMillis());
+                    evidence.put(key,row);
+                }
+            }
+        }
+        return evidence;
+    }
+    private void noteObservation(String id,String key,long started,Instant ended) {
+        long duration=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started);
+        try{
+            synchronized(lock(id)){
+                var fresh=load(id);
+                if(Boolean.TRUE.equals(fresh.get("cleaned")))return;
+                fresh.put(key,Map.of("completed_at",ended.toString(),"duration_ms",duration));
+                saveDiagnostic(id,fresh);
+            }
+        }catch(Exception unavailable){/* Diagnostics must not change the observed outcome. */}
+    }
+    private void saveDiagnostic(String id,Map<String,Object> state)throws Exception {
+        if(JSON.toJson(state).getBytes(StandardCharsets.UTF_8).length<=32768)save(id,state);
     }
     private static String required(Map<String,Object> a,String key){return RuntimeExecutionPlan.required(a,key);}
     private static String baseHash(String connection){return ClientBindingVerifier.targetHash(connection);}
@@ -303,11 +368,30 @@ public final class DirectTestClientService {
     }
     public Map<String,Object> observe(Map<String,Object> args)throws Exception {
         String id=required(args,"client_id");var state=load(id);if(!"running".equals(state.get("state")))throw new IllegalStateException("Direct client is not running");verifyTarget(state);
-        var payload=new LinkedHashMap<>(args);payload.remove("transport");payload.remove("client_id");if(!Set.of("view","fields","snapshot_id","table","columns","wait_timeout_ms","operation_timeout_s","first_rpc_timeout_s").containsAll(payload.keySet()))throw new IllegalArgumentException("Direct observation accepts only view/fields/snapshot_id/table/columns/wait_timeout_ms/operation_timeout_s; max_depth/group/only_visible/endpoint/delta/pagination are Vanessa options");if("table".equals(payload.get("view"))){required(payload,"table");if(payload.containsKey("columns"))validateColumns(payload.get("columns"));}else if(payload.containsKey("table")||payload.containsKey("columns"))throw new IllegalArgumentException("table/columns require view=table");DirectClientTiming.validate(payload);if(payload.containsKey("wait_timeout_ms")||payload.containsKey("first_rpc_timeout_s")){if(payload.containsKey("snapshot_id"))throw new IllegalArgumentException("Saved details do not wait");}payload.put("operation",payload.containsKey("snapshot_id")?"details":"observe");DirectClientTransport.validatePayload(payload);Map<String,Object> result;try{result=pipe(id).call(payload);}catch(Exception unavailable){result=DirectClientTransport.failure(unavailable,false);}try{noteFailure(id,result,null);}catch(Exception diagnosticUnavailable){/* The actual observation remains authoritative. */}result.put("client_id",id);result.put("live_client_binding_verified",true);return result;
+        var payload=new LinkedHashMap<>(args);payload.remove("transport");payload.remove("client_id");if(!Set.of("view","fields","snapshot_id","table","columns","wait_timeout_ms","operation_timeout_s","first_rpc_timeout_s").containsAll(payload.keySet()))throw new IllegalArgumentException("Direct observation accepts only view/fields/snapshot_id/table/columns/wait_timeout_ms/operation_timeout_s; max_depth/group/only_visible/endpoint/delta/pagination are Vanessa options");if("table".equals(payload.get("view"))){required(payload,"table");if(payload.containsKey("columns"))validateColumns(payload.get("columns"));}else if(payload.containsKey("table")||payload.containsKey("columns"))throw new IllegalArgumentException("table/columns require view=table");DirectClientTiming.validate(payload);if(payload.containsKey("wait_timeout_ms")||payload.containsKey("first_rpc_timeout_s")){if(payload.containsKey("snapshot_id"))throw new IllegalArgumentException("Saved details do not wait");}payload.put("operation",payload.containsKey("snapshot_id")?"details":"observe");DirectClientTransport.validatePayload(payload);
+        boolean live="observe".equals(payload.get("operation"));
+        Map<String,Object> evidence;
+        var began=Instant.now();
+        try{synchronized(lock(id)){evidence=priorEvidence(load(id),began);}}
+        catch(Exception unavailable){evidence=priorEvidence(Map.of(),began);}
+        long started=System.nanoTime();
+        Map<String,Object> result;
+        try{result=pipe(id).call(payload);}catch(Exception unavailable){result=DirectClientTransport.failure(unavailable,false);}
+        if(live && Boolean.TRUE.equals(result.get("success")))noteObservation(id,"last_form_read",started,Instant.now());
+        if(live && DirectClientTransport.activeWindowWithoutReply(result)){
+            evidence.put("failure","active_window_wire_timeout_no_reply_bytes");
+            evidence.put("application_cause","unknown");
+            evidence.put("scope","prior_events_from_direct_testclient_calls_on_this_client");
+            result.put("observation_evidence",evidence);
+            DirectClientTransport.describeRecovery(result,id);
+            result.put("message","No response bytes arrived for the GET_ACTIVE_WINDOW read before its deadline. Application-side cause is not established. Inspect client status before restarting the owned client.");
+        }
+        try{noteFailure(id,result,null);}catch(Exception diagnosticUnavailable){/* The actual observation remains authoritative. */}
+        result.put("client_id",id);result.put("live_client_binding_verified",true);return result;
     }
     private void noteFailure(String id,Map<String,Object> result,String operation)throws Exception {
         if(Boolean.TRUE.equals(result.get("success"))||!result.containsKey("diagnostics"))return;
-        synchronized(lock(id)){var fresh=load(id);if(Boolean.TRUE.equals(fresh.get("cleaned")))return;var failure=new LinkedHashMap<String,Object>();for(String key:List.of("state","reason","stage","failed_step_index","transport_state","execution_state","action_dispatched","outcome_unknown","diagnostics"))if(result.containsKey(key))failure.put(key,result.get(key));failure.put("recorded_at",Instant.now().toString());failure.put("historical",true);if(operation!=null)failure.put("operation_id",operation);fresh.put("last_failure",failure);save(id,fresh);}
+        synchronized(lock(id)){var fresh=load(id);if(Boolean.TRUE.equals(fresh.get("cleaned")))return;var failure=new LinkedHashMap<String,Object>();for(String key:List.of("state","reason","stage","failed_step_index","transport_state","execution_state","action_dispatched","outcome_unknown","diagnostics","observation_evidence","next_call"))if(result.containsKey(key))failure.put(key,result.get(key));failure.put("recorded_at",Instant.now().toString());failure.put("historical",true);if(operation!=null)failure.put("operation_id",operation);fresh.put("last_failure",failure);saveDiagnostic(id,fresh);}
     }
     private Pipe pipe(String id){var pipe=PIPES.get(id);if(pipe==null||!pipe.available())throw new DirectClientTransport.WorkerFailure(false,Map.of("failure_kind","worker_unavailable_before_request","pipe_request_state","not_sent","worker_alive",pipe!=null&&pipe.process.isAlive()),null);return pipe;}
     Map<String,Object> recorderIdentity(String id, String sessionId, String baseUuid) throws Exception {
@@ -684,9 +768,11 @@ public final class DirectTestClientService {
                 throw new IllegalStateException("TestClient changed during window observation");
             }
         };
+        long captureStarted=System.nanoTime();
         var result=ProcessWindowCapture.execute(windowId==null?"list":"snapshot",
                 process.pid(),started,windowId,false,false,fingerprint,verifyClient);
         if(windowId==null) verifyClient.verify();
+        else if(Boolean.TRUE.equals(result.get("success")))noteObservation(id,"last_screenshot",captureStarted,Instant.now());
         var response=new LinkedHashMap<>(result);
         response.put("client_id",id);
         response.put("observation_only",true);

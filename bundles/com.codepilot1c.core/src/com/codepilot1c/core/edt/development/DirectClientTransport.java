@@ -23,6 +23,14 @@ public final class DirectClientTransport {
    result.put("message","The TestClient connection broke before the UI action was sent. Check status, clean up the owned client, start a new client on the same base, and observe the form again before retrying. The original result is terminal.");
   }
  }
+ static boolean activeWindowWithoutReply(Map<String,Object> outcome){
+  if(!"broken".equals(outcome.get("transport_state")) || !(outcome.get("diagnostics") instanceof Map<?,?> data))return false;
+  Object bytes=data.get("last_rpc_bytes_received");
+  return "wire_timeout".equals(data.get("failure_kind")) && "GET_ACTIVE_WINDOW".equals(data.get("last_rpc_method"))
+   && "incomplete_exchange".equals(data.get("last_rpc_phase"))
+   && Boolean.TRUE.equals(data.get("last_rpc_socket_send_completed"))
+   && bytes instanceof Number count && count.doubleValue()==0;
+ }
  static Map<String,Object> failure(Exception error,boolean mutation){
   boolean mayHaveReached=!(error instanceof WorkerFailure f)||f.mayHaveReachedWorker;boolean unknown=mutation&&mayHaveReached;var out=new LinkedHashMap<String,Object>();out.put("success",false);out.put("state",unknown?"outcome_unknown":"transport_failed");out.put("outcome_unknown",unknown);if(!unknown)out.put("action_dispatched",false);out.put("execution_state",unknown?"not_proven":"not_dispatched");out.put("action_dispatch_state",unknown?"not_proven":"not_dispatched");out.put("transport_state","broken");out.put("retry_safe",false);out.put("message","Inspect original operation and diagnostics; no action was automatically replayed");out.put("diagnostics",error instanceof WorkerFailure f?f.diagnostics:Map.of("failure_kind","worker_call_failed","error_type",error.getClass().getSimpleName()));return out;
  }

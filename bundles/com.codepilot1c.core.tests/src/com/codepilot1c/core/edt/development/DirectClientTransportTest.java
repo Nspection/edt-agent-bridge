@@ -23,4 +23,38 @@ public class DirectClientTransportTest {
   DirectClientTransport.describeRecovery(known,"client");
   assertFalse(known.containsKey("recovery"));
  }
+ @Test public void distinguishesZeroByteActiveWindowTimeoutFromOtherFailures(){
+  var data=new java.util.LinkedHashMap<String,Object>(Map.of("failure_kind","wire_timeout",
+      "last_rpc_method","GET_ACTIVE_WINDOW","last_rpc_phase","incomplete_exchange","last_rpc_bytes_received",0,"last_rpc_socket_send_completed",true));
+  var outcome=Map.<String,Object>of("transport_state","broken","diagnostics",data);
+  assertTrue(DirectClientTransport.activeWindowWithoutReply(outcome));
+  data.put("last_rpc_bytes_received",5);
+  assertFalse(DirectClientTransport.activeWindowWithoutReply(outcome));
+  data.remove("last_rpc_bytes_received");
+  assertFalse(DirectClientTransport.activeWindowWithoutReply(outcome));
+  data.put("last_rpc_bytes_received",0);
+  data.put("failure_kind","worker_reply_timeout");
+  assertFalse(DirectClientTransport.activeWindowWithoutReply(outcome));
+ }
+ @Test public void snapshotsOnlyPriorEventsAndPreservesNewerEvidenceAcrossSaves(){
+  var earlier=Map.of("completed_at","2026-12-02T00:00:01Z","duration_ms",25,"hidden","omit");
+  var later=Map.of("completed_at","2026-12-02T00:00:03Z","duration_ms",50);
+  var state=new java.util.LinkedHashMap<String,Object>(Map.of("last_form_read",earlier,"last_screenshot",later));
+  var evidence=DirectTestClientService.priorEvidence(state,java.time.Instant.parse("2026-12-02T00:00:02Z"));
+  assertFalse(evidence.containsKey("last_screenshot"));
+  assertEquals(1000L,((Map<?,?>)evidence.get("last_form_read")).get("gap_to_failed_read_ms"));
+  assertFalse(((Map<?,?>)evidence.get("last_form_read")).containsKey("hidden"));
+  var stale=new java.util.LinkedHashMap<String,Object>(Map.of("last_screenshot",earlier));
+  DirectTestClientService.preserveEvidence(state,stale);
+  assertEquals(later,stale.get("last_screenshot"));
+ }
+ @Test public void largeLifecycleSaveEvictsEvidenceBeforeWritingUnreadableState(){
+  var state=Map.<String,Object>of("lifecycle","f".repeat(32630),"last_screenshot",
+      Map.of("completed_at","2026-12-02T00:00:03Z","duration_ms",50,"extra","e".repeat(512)));
+  var data=DirectTestClientService.serializeClientState(state);
+  var json=new String(data,java.nio.charset.StandardCharsets.UTF_8);
+  assertTrue(data.length<=32768);
+  assertTrue(json.contains("lifecycle"));
+  assertFalse(json.contains("last_screenshot"));
+ }
 }
