@@ -4,7 +4,7 @@
 
 ## Сборка Windows / PowerShell 7
 
-Нужны Python 3.10+, установленная EDT 2026.1 и JDK 17. Для тестов дополнительно JUnit 4.13.2 и Hamcrest 2.2: задайте `JUNIT_JAR` и `HAMCREST_JAR`, если их нет в стандартных кешах p2/Maven текущего пользователя.
+Нужны Python 3.10+, установленная EDT 2026.1, JDK 17, MSVC x64 с поддержкой C++20 и Windows SDK с C++/WinRT. Для тестов дополнительно JUnit 4.13.2 и Hamcrest 2.2: задайте `JUNIT_JAR` и `HAMCREST_JAR`, если их нет в стандартных кешах p2/Maven текущего пользователя.
 
 ```powershell
 $env:CODEPILOT_EDT_HOME = 'C:\Tools\1C_EDT\1cedt'

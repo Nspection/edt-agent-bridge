@@ -9,6 +9,8 @@ The optional `testclient` transport drives a Bridge-owned Windows thin client di
 - Windows thin client on the selected 1C platform. The verified platform is **8.5.1.1522**, using `/i85`; other platform versions have not received this runtime acceptance.
 - Managed forms and ordinary controls. First-stage actions are `open`, `input`, `command`, `close`, and a batch of up to 16 such actions. Table row selection, arbitrary BSL, coordinates, keyboard automation and attaching to existing user clients are outside this stage.
 
+Direct TestClient window screenshots use Windows Graphics Capture on Windows 10 version 2004 or later. The window must be visible and unminimized. An unavailable capture returns an error.
+
 The protocol client contains three pinned AGPL-3.0 files from ROCTUP/1c-testpilot v1.9.2; see `THIRD_PARTY_NOTICES.md` and the packaged `vendor/SOURCE.json`. Only the protocol is reused. The worker is private stdio, with no extra MCP listener.
 
 ## Short workflow
