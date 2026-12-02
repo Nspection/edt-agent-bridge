@@ -6,6 +6,7 @@ com.codepilot1c.core.edt.development.ProcessWindowCaptureTest
 com.codepilot1c.core.edt.development.WindowPrintPixelsTest
 com.codepilot1c.core.edt.development.ProcessCaptureScopeTest
 com.codepilot1c.core.edt.development.ProcessCaptureLeaseTest
+com.codepilot1c.core.edt.development.WindowsGraphicsCaptureTest
 com.codepilot1c.core.edt.runtime.EdtInfobaseConnectionIdentityTest
 com.codepilot1c.core.edt.runtime.EdtInfobaseContextTest
 com.codepilot1c.core.edt.runtime.EdtInfobasePersistenceTest

@@ -7,6 +7,7 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 from pathlib import Path
 from agent_runs import runs_root, initialize, artifact_path, external, fixture_root, guard, writable_path, writable_root, output_path, run_lease, filesystem_path
 from bridge_provenance import source_snapshot, artifacts_snapshot
+from build_testclient_capture import build_capture_helper
 import argparse,subprocess,re,json,zipfile,os,urllib.parse,urllib.request,sys,uuid
 if sys.flags.optimize:raise RuntimeError("Release verification requires Python without -O/PYTHONOPTIMIZE")
 parser=argparse.ArgumentParser()
@@ -50,6 +51,7 @@ with run_lease(root,out):
   result=subprocess.run([str(java/'bin/javac.exe'),'@'+str(argfile)],stdout=log,stderr=subprocess.STDOUT)
  if result.returncode:
   print((out/'compile.log').read_text(encoding='utf-8')[-24000:]);raise SystemExit(result.returncode)
+ capture_helper=build_capture_helper(root/'native/testclient-capture/WindowCapture.cpp',out)
  artifacts=[]
  for short in ['core','ui']:
   bundle='com.codepilot1c.'+short;base=root/'bundles'/bundle
@@ -78,6 +80,7 @@ with run_lease(root,out):
       if p.is_file() and "__pycache__" not in p.parts and p.suffix.lower() not in {".pyc", ".pyo"}:z.write(p,p.relative_to(base).as_posix())
    z.write(base/'plugin.xml','plugin.xml')
    if short=='core':
+    z.write(capture_helper,'resources/test-client/'+capture_helper.name)
     for script in ('run-vanessa-debug.ps1','managed-vanessa-core.ps1'):z.write(root/'tools'/script,'scripts/'+script)
    for p in (base/'src').rglob('*.properties'):z.write(p,p.relative_to(base/'src').as_posix())
    if short=='core':

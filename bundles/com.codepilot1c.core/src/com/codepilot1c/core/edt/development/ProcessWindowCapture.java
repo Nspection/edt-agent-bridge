@@ -24,26 +24,38 @@ public final class ProcessWindowCapture {
     static void dimensions(int width,int height){if(width<1 || height<1 || width>6000 || height>6000 || (long)width*height>16000000)throw new IllegalArgumentException("Unsupported window dimensions");}
     public static Map<String,Object> execute(String action,Long pid,String started,String windowId)throws Exception{return execute(action,pid,started,windowId,true,false);}
     public static Map<String,Object> execute(String action,Long pid,String started,String windowId,boolean includePopups,boolean expectPopup)throws Exception {
-        return execute(action,pid,started,windowId,includePopups,expectPopup,null,()->{});
+        return execute(action,pid,started,windowId,includePopups,expectPopup,null,()->{},Backend.PRINT_WINDOW);
+    }
+
+    private enum Backend {
+        PRINT_WINDOW("win32-print-window"), GRAPHICS_CAPTURE("windows-graphics-capture");
+
+        final String method;
+        Backend(String method) { this.method = method; }
     }
 
     @FunctionalInterface
     interface BeforePublication { void verify() throws Exception; }
 
-    static Map<String,Object> execute(String action,Long pid,String started,String windowId,boolean includePopups,
-            boolean expectPopup,String expectedFingerprint,BeforePublication beforePublication)throws Exception {
+    static Map<String,Object> testClient(String action,long pid,String started,String windowId,boolean includePopups,
+            String expectedFingerprint,BeforePublication beforePublication)throws Exception {
+        return execute(action,pid,started,windowId,includePopups,false,expectedFingerprint,beforePublication,Backend.GRAPHICS_CAPTURE);
+    }
+
+    private static Map<String,Object> execute(String action,Long pid,String started,String windowId,boolean includePopups,
+            boolean expectPopup,String expectedFingerprint,BeforePublication beforePublication,Backend backend)throws Exception {
         if(!"win32".equals(SWT.getPlatform()))throw new IllegalStateException("Native process-window capture requires Windows");
         if(expectPopup&&!includePopups)throw new IllegalArgumentException("expect_popup requires include_popups=true");
         if("list".equals(action)) {
             List<Map<String,Object>> rows=new ArrayList<>();
             if(pid!=null)rows.add(row(requireProcess(pid)));
             else try(var processes=ProcessHandle.allProcesses()){processes.forEach(process->{try{rows.add(row(requireProcess(process.pid())));}catch(Exception inaccessible){/* Return only verified accessible 1C/EDT processes. */}});}
-            return Map.of("processes",rows,"capture_method","win32-print-window","foreground_changed",false);
+            return Map.of("processes",rows,"capture_method",backend.method,"foreground_changed",false);
         }
         if(!"snapshot".equals(action)||pid==null||started==null||windowId==null)throw new IllegalArgumentException("snapshot requires process_id, process_started_at and window_id from list");
         ProcessInfo process=requireProcess(pid);if(!process.started.equals(Instant.parse(started)))throw new IllegalArgumentException("Process identity changed; list windows again");
         long handle=Long.parseUnsignedLong(windowId.startsWith("0x")?windowId.substring(2):windowId,16);
-        return onWorker(process, lease -> capture(process,new Pointer(handle),includePopups,expectPopup,expectedFingerprint,lease),beforePublication);
+        return onWorker(process, lease -> capture(process,new Pointer(handle),includePopups,expectPopup,expectedFingerprint,lease,backend),beforePublication);
     }
 
     record VideoFrame(int width,int height,byte[] jpeg) {}
@@ -115,15 +127,14 @@ public final class ProcessWindowCapture {
         user.getFunction("EnumWindows").invokeInt(new Object[]{visitor,Pointer.NULL});if(failure[0]!=null)throw new IllegalStateException("Process window inventory changed or exceeded its bound",failure[0]);return result;
     }
     private static void unchanged(ProcessInfo process,ProcessCaptureScope.Window before,ProcessCaptureLease lease){lease.check();if(!requireProcess(process.pid).started.equals(process.started)||!before.equals(window(process,new Pointer(before.handle()))))throw new IllegalStateException("Process/window identity or geometry changed during capture");}
-    private static Map<String,Object> capture(ProcessInfo process,Pointer target,boolean includePopups,boolean expectPopup,String expectedFingerprint,ProcessCaptureLease lease)throws Exception {
+    private static Map<String,Object> capture(ProcessInfo process,Pointer target,boolean includePopups,boolean expectPopup,String expectedFingerprint,ProcessCaptureLease lease,Backend backend)throws Exception {
         try(var dpi=new DpiContext()) {
             lease.check();var root=window(process,target);
-            if(expectedFingerprint!=null) {
-                if(!root.visible()||root.minimized())throw new IllegalStateException("Selected window is not visible");
-                verifyFingerprint(expectedFingerprint,describeWindow(root));
-            }
-            var selected=ProcessCaptureScope.select(root,windows(process),includePopups);var result=print(process,root,lease);var images=new ArrayList<Map<String,Object>>();boolean complete=true;
-            for(int i=1;i<selected.size();i++) {var popup=selected.get(i);var row=new LinkedHashMap<String,Object>(describeWindow(popup));try{var image=print(process,popup,lease);row.putAll(image);boolean informative=Boolean.TRUE.equals(image.get("content_informative"));row.put("render_success",true);row.put("content_informative",informative);if(!informative)row.put("reason","uniform_or_transparent_popup_surface");}catch(CancellationException cancelled){throw cancelled;}catch(Exception failed){row.put("render_success",false);row.put("reason","popup_print_failed");row.put("error",String.valueOf(failed.getMessage()));complete=false;}images.add(row);}
+            if((backend==Backend.GRAPHICS_CAPTURE||expectedFingerprint!=null)&&(!root.visible()||root.minimized()))
+                throw new IllegalStateException("Selected window is not visible");
+            if(expectedFingerprint!=null)verifyFingerprint(expectedFingerprint,describeWindow(root));
+            var selected=ProcessCaptureScope.select(root,windows(process),includePopups);var result=frame(process,root,lease,backend);var images=new ArrayList<Map<String,Object>>();boolean complete=true;
+            for(int i=1;i<selected.size();i++) {var popup=selected.get(i);var row=new LinkedHashMap<String,Object>(describeWindow(popup));try{var image=frame(process,popup,lease,backend);row.putAll(image);boolean informative=Boolean.TRUE.equals(image.get("content_informative"));row.put("render_success",true);row.put("content_informative",informative);if(!informative)row.put("reason","uniform_or_transparent_popup_surface");}catch(CancellationException cancelled){throw cancelled;}catch(Exception failed){row.put("render_success",false);row.put("reason",backend==Backend.PRINT_WINDOW?"popup_print_failed":"popup_capture_failed");row.put("error",String.valueOf(failed.getMessage()));complete=false;}images.add(row);}
             unchanged(process,root,lease);
             if(expectedFingerprint!=null)verifyFingerprint(expectedFingerprint,describeWindow(root));
             boolean stable;
@@ -138,13 +149,32 @@ public final class ProcessWindowCapture {
             throw new IllegalArgumentException("Selected window changed; list the TestClient windows again");
     }
 
-    private static Map<String,Object> print(ProcessInfo process,ProcessCaptureScope.Window window,ProcessCaptureLease lease)throws Exception {
-        int width=window.width(),height=window.height();
-        var surface=surface(process,window,lease);
-        int[] black=surface.pixels();boolean reconstructed=surface.reconstructed();
+    private static Map<String,Object> frame(ProcessInfo process,ProcessCaptureScope.Window window,
+            ProcessCaptureLease lease,Backend backend)throws Exception {
+        if(backend==Backend.GRAPHICS_CAPTURE) {
+            unchanged(process,window,lease);
+            var hwnd=new Pointer(window.handle());
+            ownChildren(process,hwnd);
+            var frame=WindowsGraphicsCapture.capture(process.pid,window.handle(),process.started,snapshotFolder(),lease);
+            ownChildren(process,hwnd);
+            unchanged(process,window,lease);
+            return saveImage(process,window,frame.width(),frame.height(),frame.argb(),false,lease,backend);
+        }
+        var print=surface(process,window,lease);
+        return saveImage(process,window,window.width(),window.height(),print.pixels(),print.reconstructed(),lease,backend);
+    }
+
+    private static Path snapshotFolder()throws java.io.IOException {
+        Path folder=ResourcesPlugin.getWorkspace().getRoot().getLocation().toFile().toPath()
+                .resolve(".metadata/.plugins/com.codepilot1c.core/runtime-snapshots");
+        return Files.createDirectories(folder);
+    }
+
+    private static Map<String,Object> saveImage(ProcessInfo process,ProcessCaptureScope.Window window,int width,int height,
+            int[] pixels,boolean reconstructed,ProcessCaptureLease lease,Backend backend)throws Exception {
         ImageData image=new ImageData(width,height,24,new PaletteData(0xff0000,0xff00,0xff));image.alphaData=new byte[width*height];int[] row=new int[width];boolean allBlack=true,allWhite=true;
-        for(int y=0;y<height;y++){for(int x=0;x<width;x++){int at=y*width+x,pixel=WindowPrintPixels.straight(black[at]);row[x]=pixel&0xffffff;image.alphaData[at]=(byte)(pixel>>>24);allBlack&=(pixel&0xffffff)==0;allWhite&=(pixel&0xffffff)==0xffffff;}image.setPixels(0,y,width,row,0);}
-        Path folder=ResourcesPlugin.getWorkspace().getRoot().getLocation().toFile().toPath().resolve(".metadata/.plugins/com.codepilot1c.core/runtime-snapshots");Files.createDirectories(folder);Path file=folder.resolve(UUID.randomUUID()+".png"),pending=file.resolveSibling(file.getFileName()+".pending");Files.createFile(pending);lease.owns(pending,file);try{ImageLoader loader=new ImageLoader();loader.data=new ImageData[]{image};loader.save(pending.toString(),SWT.IMAGE_PNG);lease.check();}catch(Exception failed){lease.discard(pending);throw failed;}var result=new LinkedHashMap<String,Object>(describeWindow(window));result.put("image_path",file.toString());result.put("mime_type","image/png");result.put("process_id",process.pid);result.put("process_started_at",process.started.toString());result.put("blank",allBlack||allWhite);result.put("foreground_changed",false);result.put("capture_method","win32-print-window-matte");result.put("transparency_reconstructed",reconstructed);result.put("printed_inconclusive",!reconstructed);result.put("content_informative",reconstructed&&WindowPrintPixels.informative(black));result.put("window_shape_equivalence_verified",false);byte[] pixels=new byte[black.length*4];for(int i=0;i<black.length;i++)for(int shift=0;shift<32;shift+=8)pixels[i*4+shift/8]=(byte)(black[i]>>>shift);var quality=CaptureQuality.assess(pixels,width,height);result.put("quality",quality);result.put("low_information",Boolean.TRUE.equals(quality.get("low_information")));return result;
+        for(int y=0;y<height;y++){for(int x=0;x<width;x++){int at=y*width+x,pixel=WindowPrintPixels.straight(pixels[at]);row[x]=pixel&0xffffff;image.alphaData[at]=(byte)(pixel>>>24);allBlack&=(pixel&0xffffff)==0;allWhite&=(pixel&0xffffff)==0xffffff;}image.setPixels(0,y,width,row,0);}
+        Path file=snapshotFolder().resolve(UUID.randomUUID()+".png"),pending=file.resolveSibling(file.getFileName()+".pending");Files.createFile(pending);lease.owns(pending,file);try{ImageLoader loader=new ImageLoader();loader.data=new ImageData[]{image};loader.save(pending.toString(),SWT.IMAGE_PNG);lease.check();}catch(Exception failed){lease.discard(pending);throw failed;}var result=new LinkedHashMap<String,Object>(describeWindow(window));result.put("image_path",file.toString());result.put("mime_type","image/png");result.put("process_id",process.pid);result.put("process_started_at",process.started.toString());result.put("blank",allBlack||allWhite);result.put("foreground_changed",false);result.put("capture_method",backend==Backend.PRINT_WINDOW?"win32-print-window-matte":backend.method);result.put("transparency_reconstructed",reconstructed);result.put("printed_inconclusive",backend==Backend.PRINT_WINDOW&&!reconstructed);result.put("content_informative",(backend==Backend.GRAPHICS_CAPTURE||reconstructed)&&WindowPrintPixels.informative(pixels));if(backend==Backend.GRAPHICS_CAPTURE){result.put("image_width",width);result.put("image_height",height);}result.put("window_shape_equivalence_verified",false);byte[] bgra=new byte[pixels.length*4];for(int i=0;i<pixels.length;i++)for(int shift=0;shift<32;shift+=8)bgra[i*4+shift/8]=(byte)(pixels[i]>>>shift);var quality=CaptureQuality.assess(bgra,width,height);result.put("quality",quality);result.put("low_information",Boolean.TRUE.equals(quality.get("low_information")));return result;
     }
     private record Surface(int[] pixels,boolean reconstructed){}
     private static Surface surface(ProcessInfo process,ProcessCaptureScope.Window window,ProcessCaptureLease lease){

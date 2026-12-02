@@ -9,7 +9,7 @@ public final class NativeUiCapture {
     @FunctionalInterface public interface Capturer { Map<String,Object> capture(long pid,String started,String window) throws Exception; }
     private NativeUiCapture() {}
     public static Map<String,Object> observe(Map<String,Object> client,Map<String,Object> action,Callable<Map<String,Object>> reread) {
-        return observe(client,action,reread,(pid,started,window)->ProcessWindowCapture.execute("snapshot",pid,started,window,false,false));
+        return observe(client,action,reread,(pid,started,window)->ProcessWindowCapture.testClient("snapshot",pid,started,window,false,null,()->{}));
     }
     public static Map<String,Object> observe(Map<String,Object> client,Map<String,Object> action,Callable<Map<String,Object>> reread,Capturer capturer) {
         var proof=new LinkedHashMap<String,Object>();proof.put("success",false);proof.put("observation_only",true);

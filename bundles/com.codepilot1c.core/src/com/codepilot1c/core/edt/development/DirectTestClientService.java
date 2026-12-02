@@ -769,8 +769,8 @@ public final class DirectTestClientService {
             }
         };
         long captureStarted=System.nanoTime();
-        var result=ProcessWindowCapture.execute(windowId==null?"list":"snapshot",
-                process.pid(),started,windowId,false,false,fingerprint,verifyClient);
+        var result=ProcessWindowCapture.testClient(windowId==null?"list":"snapshot",
+                process.pid(),started,windowId,false,fingerprint,verifyClient);
         if(windowId==null) verifyClient.verify();
         else if(Boolean.TRUE.equals(result.get("success")))noteObservation(id,"last_screenshot",captureStarted,Instant.now());
         var response=new LinkedHashMap<>(result);

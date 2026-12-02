@@ -18,7 +18,7 @@ def sha256(path):
 
 def source_snapshot(root):
     root = Path(root).resolve()
-    folders = [root / "tools"]
+    folders = [root / "tools", root / "native/testclient-capture"]
     for bundle in ("com.codepilot1c.core", "com.codepilot1c.ui", "com.codepilot1c.core.tests"):
         base = root / "bundles" / bundle
         folders += [base / name for name in ("src", "resources", "scripts", "META-INF", "OSGI-INF", "schema")]

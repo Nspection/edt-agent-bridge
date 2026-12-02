@@ -63,6 +63,9 @@ with run_lease(root,build), VerificationRun(root,build,meta) as verification:
      for script in ('run-vanessa-debug.ps1','managed-vanessa-core.ps1'):
       assert 'scripts/'+script in names
       assert z.read('scripts/'+script)==(root/'tools'/script).read_bytes()==(root/'bundles/com.codepilot1c.core/scripts'/script).read_bytes(), 'Managed controller copies must match the distributable'
+     capture=z.read('resources/test-client/testclient-capture-wgc.exe')
+     pe=int.from_bytes(capture[0x3c:0x40], 'little')
+     assert capture[:2]==b'MZ' and capture[pe:pe+6]==b'PE\x00\x00\x64\x86', 'Windows x64 capture helper must be shipped'
      catalog=json.loads(z.read('com/codepilot1c/core/qa/steps_catalog.json'))
      assert catalog, 'QA steps catalog must be shipped'
     manifest=z.read('META-INF/MANIFEST.MF').decode();assert 'EDT Agent Bridge' in manifest
