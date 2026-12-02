@@ -39,8 +39,9 @@ def build_capture_helper(source, output):
     libraries = kits / "Lib" / sdk.name
     target = output / HELPER
 
+    mode = ["/std:c++17", "/await", "/D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS"] if int(sdk.name.split(".")[2]) <= 19041 else ["/std:c++20"]
     command = [
-        str(compiler), "/nologo", "/std:c++20", "/O2", "/MT", "/EHsc", "/utf-8", "/DNOMINMAX",
+        str(compiler), "/nologo", *mode, "/O2", "/MT", "/EHsc", "/utf-8", "/DNOMINMAX",
         "/I" + str(msvc / "include"),
         *("/I" + str(sdk / folder) for folder in ("ucrt", "shared", "um", "winrt", "cppwinrt")),
         str(source), "/Fo" + str(output / "testclient-capture-wgc.obj"), "/Fe" + str(target),
