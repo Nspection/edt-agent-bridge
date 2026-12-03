@@ -360,6 +360,24 @@ class Stability(unittest.TestCase):
         for marker,expected in [(0x81,'present'),(0x88,'absent'),(0x89,'unknown')]:
             frame=bytes([marker,0,0,0])+b'\x20\xa1\xa3'+wire.TR
             self.assertEqual(wire.decode_target_state(frame),expected)
+    def test_verified_empty_choice_popup_is_a_known_dispatched_ui_action(self):
+        w = Fake()
+        def reject(_request):
+            w.dispatched = True
+            error = module.Rejected("No selectable items")
+            error.choice_list_unavailable = True
+            error.choice_popup_verified = True
+            raise error
+        w.dispatch = reject
+        result = w.handle({"operation": "action", "action": "open_choices"})
+        self.assertFalse(result["success"])
+        self.assertEqual("choice_list_unavailable", result["reason"])
+        self.assertTrue(result["action_dispatched"])
+        self.assertFalse(result["outcome_unknown"])
+        self.assertFalse(result["retry_safe"])
+        self.assertFalse(result["mutation_blocked"])
+        self.assertEqual("usable", result["transport_state"])
+
     def test_real_protocol_rejection_preserves_safe_status_and_keeps_unknown_barrier(self):
         import protocol_diagnostics as tc1c
         for status,code in [(9,'target_not_interactive'),(13,'client_operation_rejected'),(0xffffffff,'client_operation_rejected')]:

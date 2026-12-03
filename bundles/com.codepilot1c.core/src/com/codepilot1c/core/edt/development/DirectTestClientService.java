@@ -650,7 +650,17 @@ public final class DirectTestClientService {
         if(action.equals("batch")){
             if(!Set.of("action","expected_window","expected_form","snapshot_id","steps","response_mode","operation_timeout_s","first_rpc_timeout_s").containsAll(args.keySet()))throw new IllegalArgumentException("Batch-level fields do not execute actions; use explicit steps");
             if(!(args.get("steps") instanceof List<?> steps)||steps.isEmpty()||steps.size()>16)throw new IllegalArgumentException("Batch requires 1..16 steps");
-            for(Object item:steps){if(!(item instanceof Map<?,?> map))throw new IllegalArgumentException("Invalid batch step");var step=new LinkedHashMap<String,Object>();map.forEach((k,v)->step.put(String.valueOf(k),v));if(step.containsKey("operation_timeout_s")||step.containsKey("first_rpc_timeout_s")||step.containsKey("snapshot_id")||step.containsKey("response_mode")||step.containsKey("steps")||"batch".equals(step.get("action")))throw new IllegalArgumentException("Unsupported direct batch step");if(VIEWPORT_ACTIONS.contains(String.valueOf(step.get("action")))||Set.of("menu_open","menu_close","system_dialog_close","field_help_open").contains(String.valueOf(step.get("action"))))throw new IllegalArgumentException("Native UI actions require standalone snapshots");step.put("snapshot_id",args.get("snapshot_id"));step.put("operation_timeout_s",DirectClientTiming.seconds(args));validateAction(step);}return;
+            for(Object item:steps){if(!(item instanceof Map<?,?> map))throw new IllegalArgumentException("Invalid batch step");var step=new LinkedHashMap<String,Object>();map.forEach((k,v)->step.put(String.valueOf(k),v));if(step.containsKey("operation_timeout_s")||step.containsKey("first_rpc_timeout_s")||step.containsKey("snapshot_id")||step.containsKey("response_mode")||step.containsKey("steps")||"batch".equals(step.get("action")))throw new IllegalArgumentException("Unsupported direct batch step");if(VIEWPORT_ACTIONS.contains(String.valueOf(step.get("action")))||Set.of("menu_open","menu_close","system_dialog_close","field_help_open","open_choice_form").contains(String.valueOf(step.get("action"))))throw new IllegalArgumentException("Native UI actions require standalone snapshots");step.put("snapshot_id",args.get("snapshot_id"));step.put("operation_timeout_s",DirectClientTiming.seconds(args));validateAction(step);}return;
+        }
+        if(action.equals("open_choice_form")){
+            if(!Set.of("action","expected_window","expected_form","target_form","snapshot_id","element",
+                    "wait_timeout_ms","operation_timeout_s","first_rpc_timeout_s","response_mode").containsAll(args.keySet()))
+                throw new IllegalArgumentException("Unexpected choice form argument");
+            String source=required(args,"expected_form"),target=required(args,"target_form");
+            if(source.equals(target)||source.length()>1024||target.length()>1024)
+                throw new IllegalArgumentException("Distinct exact source and choice form names are required");
+            required(args,"element");
+            return;
         }
         if(action.equals("field_help_open")){
             if(!Set.of("action","expected_window","expected_form","snapshot_id","element","operation_timeout_s",

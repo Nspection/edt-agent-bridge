@@ -8,7 +8,7 @@ from decimal import Decimal
 import re
 import time
 
-ACTIONS = frozenset({"check", "uncheck", "tab", "activate", "choose_value", "expand", "collapse", "increase", "decrease", "set_position", "set_date", "open_choices"})
+ACTIONS = frozenset({"check", "uncheck", "tab", "activate", "choose_value", "expand", "collapse", "increase", "decrease", "set_position", "set_date", "open_choices", "open_choice_form"})
 
 
 def potential_actions(item):
@@ -19,7 +19,7 @@ def potential_actions(item):
     if cls == "Group":
         return ["tab", "activate"] if kind == "Page" else ["expand", "collapse"] if kind == "UsualGroup" else []
     if cls != "EditField": return []
-    return {"InputField": ["input", "open_choices", "choose_value", "activate", "increase", "decrease"],
+    return {"InputField": ["input", "open_choices", "open_choice_form", "choose_value", "activate", "increase", "decrease"],
             "CheckBoxField": ["check", "uncheck", "activate"],
             "RadioButtonField": ["open_choices", "choose_value", "activate"],
             "CalendarField": ["set_date", "activate"],
@@ -94,9 +94,52 @@ class ControlEngine:
         # This is an observational wire variant, not an action or commit.
         raw = self.w.send(self.w.guids.GET_CHOICE_LIST, item["key"], kind="read818", middle=b"\xe2\xcb\x55", handle=item["handle"])
         values, status = self.w.wire.decode_choice_items(raw)
-        if status != "ok" or not values or len(values) > 256 or len(json.dumps(values, ensure_ascii=False).encode("utf8")) > 65536:
-            raise self.Rejected("Choice list is absent, unknown or exceeds 256 items")
+        if status != "ok" or not values:
+            error = self.Rejected("No selectable list items were verified. For a reference field, use open_choice_form with its exact target_form.")
+            error.choice_list_unavailable = True
+            raise error
+        if len(values) > 256 or len(json.dumps(values, ensure_ascii=False).encode("utf8")) > 65536:
+            error = self.Rejected("Choice list exceeds 256 items or 64 KiB")
+            error.choice_list_unavailable = True
+            raise error
         return values
+
+    def input_choices(self, item, signature, mutate, reopen=False):
+        had_effect = self.w.dispatched
+        if reopen or self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is not True:
+            mutate(self.w.guids.OPEN_DROP_LIST, item["key"], handle=item["handle"])
+            if self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is not True:
+                raise self.Rejected("Drop-down did not open")
+        try:
+            return self.choices(item)
+        except self.Rejected as error:
+            # The only possible dispatched effect here was opening the popup.
+            # A verified open popup on the same field/form is a known UI outcome.
+            if not had_effect and getattr(error, "choice_list_unavailable", False):
+                self.guard(signature)
+                if self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is True:
+                    self.guard(signature)
+                    error.choice_popup_verified = True
+            raise
+
+    def start_choice_form(self, item, form, signature, mutate):
+        is_open = self.flag(self.w.guids.DROP_LIST_IS_OPEN, item)
+        if is_open is not False:
+            if is_open is not True:
+                raise self.Rejected("The input field's drop-down state could not be verified")
+            mutate(self.w.guids.CLOSE_DROP_LIST, item["key"], handle=item["handle"])
+            if self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is not False:
+                raise self.Rejected("The input field's drop-down did not close")
+
+        def current_field():
+            current = self.objects(self.w.guids.FORM_GET_CURRENT_ITEM, form)
+            return len(current) == 1 and (current[0].get("key"), current[0].get("handle")) == (item["key"], item["handle"])
+        if not current_field():
+            mutate(self.w.guids.ACTIVATE, item["key"], handle=item["handle"])
+            if not current_field():
+                raise self.Rejected("The expected reference field did not become current")
+        self.guard(signature)
+        mutate(self.w.guids.START_CHOOSING, item["key"], handle=item["handle"])
 
     def wait_value(self, probe, predicate, request, signature):
         seconds = request.get("wait_timeout_ms", 10000) / 1000
@@ -179,11 +222,11 @@ class ControlEngine:
             mutate(guid, item["key"], handle=item["handle"])
             result.update(changed=None, verification="ack_only_requires_explicit_expect")
         elif action == "open_choices":
-            if kind == "InputField" and self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is not True:
-                mutate(self.w.guids.OPEN_DROP_LIST, item["key"], handle=item["handle"])
-                if self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is not True:
-                    raise self.Rejected("Drop-down did not open")
-            result.update(choices=self.choices(item), state_verified=True, verification="choice_list_only_no_value_selected")
+            choices = self.input_choices(item, signature, mutate) if kind == "InputField" else self.choices(item)
+            result.update(choices=choices, state_verified=True, verification="choice_list_only_no_value_selected")
+        elif action == "open_choice_form":
+            self.start_choice_form(item, form, signature, mutate)
+            return result
         elif action == "set_date":
             mutate(self.w.guids.GOTO_DATE, item["key"], self.w.wire.mk_date(target_date.year, target_date.month, target_date.day), item["handle"])
             result.update(value_before=None, value_after=None, changed=None, date=request["date"], verification="date_command_ack_only_requires_explicit_expect")
@@ -197,10 +240,7 @@ class ControlEngine:
                     result.update(value_before=before, value_after=before, state_verified=True, verification="exact_display_text_not_reference_identity")
                     self.guard(signature)
                     return result
-                if kind == "InputField":
-                    mutate(self.w.guids.OPEN_DROP_LIST, item["key"], handle=item["handle"])
-                    if self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is not True: raise self.Rejected("Drop-down did not open")
-                choices = self.choices(item)
+                choices = self.input_choices(item, signature, mutate, reopen=True) if kind == "InputField" else self.choices(item)
                 matching = [x for x in choices if x.get("text") == value]
                 if len(matching) != 1: raise self.Rejected("Exact choice text is absent or ambiguous")
                 if self.choices(item) != choices: raise self.Rejected("Choices changed; selection was not sent")

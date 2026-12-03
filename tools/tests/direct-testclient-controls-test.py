@@ -8,8 +8,8 @@ from controls import ControlEngine, checked, potential_actions
 class Reject(ValueError):pass
 class Fake:
  def __init__(self,kind='CheckBoxField',state='No'):
-  self.item=dict(key='field',handle='field-h',name='Control',type=kind,**{'class':'EditField'});self.text=state;self.effects=[];self.enabled=True;self.readonly=False;self.lost=False;self.drift=False;self.switch=False;self.deadline=float('inf')
-  names='CURRENT_VISIBLE CURRENT_ENABLE CURRENT_READONLY SET_CHECK GET_CURRENT_PAGE ACTIVATE FORM_GET_CURRENT_ITEM GET_CHOICE_LIST OPEN_DROP_LIST DROP_LIST_IS_OPEN SELECT_OPTION CHOOSE_FROM_DROP_LIST INCREASE_VALUE DECREASE_VALUE GOTO_DATE GOTO_VALUE EXPAND_GROUP COLLAPSE_GROUP CLICK_DECORATION CLICK_FIELD'.split();self.guids=types.SimpleNamespace(**{n:n for n in names});self.wire=types.SimpleNamespace(decode_bool=lambda x:x,decode_collection=lambda x,k:x,decode_choice_items=lambda x:(x,'ok'),mk_choice=lambda x:x,mk_date=lambda *x:x,mk_goto_value=lambda x:x)
+  self.item=dict(key='field',handle='field-h',name='Control',type=kind,**{'class':'EditField'});self.text=state;self.effects=[];self.enabled=True;self.readonly=False;self.lost=False;self.drift=False;self.switch=False;self.deadline=float('inf');self.dispatched=False
+  names='CURRENT_VISIBLE CURRENT_ENABLE CURRENT_READONLY SET_CHECK GET_CURRENT_PAGE ACTIVATE FORM_GET_CURRENT_ITEM GET_CHOICE_LIST OPEN_DROP_LIST CLOSE_DROP_LIST START_CHOOSING DROP_LIST_IS_OPEN SELECT_OPTION CHOOSE_FROM_DROP_LIST INCREASE_VALUE DECREASE_VALUE GOTO_DATE GOTO_VALUE EXPAND_GROUP COLLAPSE_GROUP CLICK_DECORATION CLICK_FIELD'.split();self.guids=types.SimpleNamespace(**{n:n for n in names});self.wire=types.SimpleNamespace(decode_bool=lambda x:x,decode_collection=lambda x,k:x,decode_choice_items=lambda x:(x,'ok'),mk_choice=lambda x:x,mk_date=lambda *x:x,mk_goto_value=lambda x:x)
  def form(self):return {'key':'other' if self.switch else 'window'},{'key':'form','handle':'form-h'},{}
  def one(self,items,name):
   found=[x for x in items if x['name']==name]
@@ -26,6 +26,7 @@ class Fake:
   raise AssertionError(g)
  def mutate(self,g,key,middle=b'',handle=None):
   self.effects.append(g)
+  self.dispatched=True
   if self.lost:raise TimeoutError('lost reply')
   if g=='SET_CHECK':self.text='No' if checked(self.text) else 'Yes'
   elif g=='CHOOSE_FROM_DROP_LIST' or g=='SELECT_OPTION':self.text=middle
@@ -105,6 +106,23 @@ class Controls(unittest.TestCase):
   w=Fake('InputField','One');base=w.send
   w.send=lambda g,*a,**k: bool(w.effects) if g=='DROP_LIST_IS_OPEN' else base(g,*a,**k)
   r=w.run('open_choices');self.assertTrue(r['state_verified']);self.assertEqual(w.effects,['OPEN_DROP_LIST']);self.assertEqual(w.text,'One')
+ def test_unavailable_choices_on_verified_popup_have_known_ui_outcome(self):
+  w=Fake('InputField','One');base=w.send
+  w.send=lambda g,*a,**k: bool(w.effects) if g=='DROP_LIST_IS_OPEN' else [] if g=='GET_CHOICE_LIST' else base(g,*a,**k)
+  with self.assertRaises(Reject) as refused:w.run('open_choices')
+  self.assertTrue(refused.exception.choice_popup_verified)
+  self.assertEqual(w.effects,['OPEN_DROP_LIST'])
+  self.assertEqual(w.text,'One')
+ def test_disappearing_popup_does_not_prove_completed_choice_observation(self):
+  w=Fake('InputField','One');base=w.send;flags=iter((False,True,False))
+  w.send=lambda g,*a,**k: next(flags) if g=='DROP_LIST_IS_OPEN' else [] if g=='GET_CHOICE_LIST' else base(g,*a,**k)
+  with self.assertRaises(Reject) as refused:w.run('open_choices')
+  self.assertFalse(getattr(refused.exception,'choice_popup_verified',False))
+ def test_choice_form_uses_native_start_choosing_after_confirmed_close(self):
+  w=Fake('InputField','One');base=w.send
+  w.send=lambda g,*a,**k: 'CLOSE_DROP_LIST' not in w.effects if g=='DROP_LIST_IS_OPEN' else [w.item] if g=='FORM_GET_CURRENT_ITEM' else base(g,*a,**k)
+  w.run('open_choice_form')
+  self.assertEqual(w.effects,['CLOSE_DROP_LIST','START_CHOOSING'])
  def test_calendar_command_does_not_probe_an_unsupported_scalar_getter(self):
   w=Fake('CalendarField')
   w.value=lambda item: (_ for _ in ()).throw(AssertionError('No calendar scalar read is supported'))

@@ -444,6 +444,25 @@ class Worker:
             raise Rejected("Active form differs from expected_form")
         action = request.get("action")
         self.stage = "dispatch"
+        if action == "open_choice_form":
+            target_form = request.get("target_form")
+            source_form = public.get("form_name")
+            if (batch or not form or not source_form or request.get("expected_form") != source_form
+                    or not isinstance(target_form, str) or not target_form.strip()
+                    or len(target_form) > 1024 or target_form == source_form):
+                raise Rejected("Choice form requires standalone exact source and distinct target form names")
+            control = ControlEngine(self, Rejected).run(request, form, self.elements(form), snapshot)
+            self.stage = "control.open_choice_form.postcondition"
+            observed = self.wait_capture({"view": "elements"}, {},
+                                         request.get("wait_timeout_ms", 10000), target_form)
+            target = self.snapshots.get(observed.get("snapshot_id"), {}).get("signature")
+            if (not observed.get("success") or not target or target[:2] == (window["key"], form["handle"])
+                    or observed.get("window", {}).get("form_name") != target_form):
+                raise Rejected("Choice request was acknowledged but the expected choice form was not verified; inspect before any retry")
+            control.update(state_verified=True, verification="exact_changed_choice_form")
+            observed.update(action=action, action_dispatched=self.dispatched,
+                            control=control, postcondition_verified=True)
+            return observed
         if action == "field_help_open":
             if batch or not form or not public.get("form_name") or request.get("expected_form") != public["form_name"]:
                 raise Rejected("Inline help requires a standalone action on the exact managed form")
@@ -744,7 +763,8 @@ class Worker:
             local_expiry = isinstance(error, getattr(getattr(self, "wire", None), "CommandNotSentTimeout", ()))
             protocol_rejection = isinstance(error, getattr(getattr(self, "wire", None), "OperationError", ()))
             logical = isinstance(error, (Rejected, ConditionPending, ReadNotReady))
-            unknown = self.dispatched
+            popup_verified = logical and getattr(error, "choice_popup_verified", False)
+            unknown = self.dispatched and not popup_verified
             broken = (self.broken or (self.client is not None and hasattr(self.client, "s") and self.client.s is None)
                       or not (local_expiry or protocol_rejection or logical))
             failure_kind = ("local_budget_expired" if local_expiry else "protocol_rejected" if protocol_rejection
@@ -775,7 +795,7 @@ class Worker:
                         if not isinstance(capture_error, (Rejected, ConditionPending, ReadNotReady, getattr(self.wire, "OperationError", Rejected), getattr(self.wire, "CommandNotSentTimeout", Rejected))):
                             broken = self.broken = True
                             self.client.close()
-            any_action = unknown or any(r.get("action_dispatched") for r in self.partial)
+            any_action = self.dispatched or any(r.get("action_dispatched") for r in self.partial)
             state = ("outcome_unknown" if unknown else "operation_timeout" if local_expiry
                      else "operation_rejected" if protocol_rejection else "rejected" if logical else "transport_failed")
             return {"success": False, "outcome_unknown": unknown, "action_dispatched": any_action,
@@ -783,7 +803,8 @@ class Worker:
                     "transport_state": "broken" if broken else "usable", "retry_safe": not any_action and not broken and not self.mutations_blocked,
                     "mutation_blocked": self.mutations_blocked,
                     "dialog_available": bool(getattr(self, "blocked_dialog", None)) and not self.blocked_dialog.get("answer_attempted", False) and not broken,
-                    "state": state, "reason": type(error).__name__, "diagnostics": diagnostics,
+                    "state": state, "reason": "choice_list_unavailable" if getattr(error, "choice_list_unavailable", False) else type(error).__name__,
+                    "diagnostics": diagnostics,
                     "results": self.partial, "stage": self.stage, "failed_step_index": self.step_index,
                     "message": str(error)[:400] if logical else "Inspect original operation and diagnostics; no action was automatically replayed"}
 
