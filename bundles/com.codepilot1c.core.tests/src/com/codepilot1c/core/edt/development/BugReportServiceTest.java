@@ -9,6 +9,7 @@ import org.junit.Test;
 public class BugReportServiceTest {
  @org.junit.Rule public org.junit.rules.TemporaryFolder temporary=new org.junit.rules.TemporaryFolder();
  static final class Backend implements BugReportService.Backend {
+  String issueState="closed";int comments,reopens;String lastBody;
   String account="42";int posts,httpStatus;boolean drop,authFails;Optional<BugReportGitHub.Receipt> found=Optional.empty();CountDownLatch entered,release,postEntered,postRelease;
   public BugReportGitHub.Account account()throws Exception{if(entered!=null){entered.countDown();if(!release.await(3,TimeUnit.SECONDS))throw new TimeoutException();}return new BugReportGitHub.Account(account,"tester");}
   public BugReportGitHub.Receipt post(String account,String title,String body)throws Exception{posts++;if(postEntered!=null){postEntered.countDown();if(!postRelease.await(3,TimeUnit.SECONDS))throw new TimeoutException();}if(httpStatus>0)throw new BugReportGitHub.HttpFailure(httpStatus);if(drop)throw new java.io.IOException("SECRET-SHOULD-NEVER-APPEAR");return new BugReportGitHub.Receipt(123,"https://github.com/Nspection/edt-agent-bridge/issues/123");}
@@ -16,6 +17,13 @@ public class BugReportServiceTest {
   public void login(String login){}
   public BugReportGitHub.Session authenticate(String login)throws Exception{if(authFails)throw new java.io.IOException("AUTH_SENTINEL");var bound=account();return new BugReportGitHub.Session(){
    public BugReportGitHub.Account account(){return bound;}
+   public String issueState(long issue){return issueState;}
+   public BugReportGitHub.Receipt followUp(long issue,String body,boolean reopen)throws Exception{
+    if(reopen){reopens++;issueState="open";}else{comments++;lastBody=body;}
+    if(drop)throw new java.io.IOException();
+    return new BugReportGitHub.Receipt(issue,"https://github.com/Nspection/edt-agent-bridge/issues/"+issue+(reopen?"":"#issuecomment-456"));
+   }
+   public Optional<BugReportGitHub.Receipt> findComment(long issue,String body,String created){return body.equals(lastBody)?Optional.of(new BugReportGitHub.Receipt(issue,"https://github.com/Nspection/edt-agent-bridge/issues/"+issue+"#issuecomment-456")):Optional.empty();}
    public BugReportGitHub.Receipt post(String title,String body)throws Exception{return Backend.this.post(bound.id(),title,body);}
    public Optional<BugReportGitHub.Receipt> find(String marker,String body){return Backend.this.find(marker,body,bound.id());}
   };}
@@ -26,6 +34,38 @@ public class BugReportServiceTest {
   Map<String,Object> prepare()throws Exception{return service.prepare("testclient",Map.of("failure_kind","wire_timeout","pending_replies",1,"outcome_unknown",true),false);}
   void connect(String policy)throws Exception{service.connectFromUserInterface();service.policyFromUserInterface(policy);}
   Map<String,Object> submit(Map<String,Object> draft)throws Exception{return service.submit((String)draft.get("report_id"),(String)draft.get("payload_sha256"));}
+ }
+ @Test public void anonymousPreparationRequiresLoginBeforeCreatingDraft()throws Exception{
+  var f=new Fixture();
+  var refused=assertThrows(BugReportService.UserActionRequired.class,()->f.service.followUp("prepare_comment","123","","details",Map.of(),"anon"));
+  assertEquals("login_required",refused.reason());assertEquals("no_pending_draft",f.service.findDraft(DirectClientJournal.hash("anon")).get("state"));
+ }
+ @Test public void followUpSurvivesRestartAndReconcilesLostCommentResponse()throws Exception{
+  var f=new Fixture();f.connect("auto_sanitized");
+  var original=f.submit(f.prepare());String parent=(String)original.get("report_id");
+  assertEquals("closed",f.service.followUp("issue_status","",parent,"",Map.of(),"read").get("issue_state"));
+  var draft=f.service.followUp("prepare_comment","",parent,"Reproduction details",Map.of("elapsed_ms",12),"comment-key");
+  String id=(String)draft.get("report_id"),hash=(String)draft.get("payload_sha256");
+  var restarted=new BugReportService(f.root,f.backend,f.checks::incrementAndGet,"1.4.0.test");
+  assertEquals(id,restarted.findDraft(DirectClientJournal.hash("comment-key")).get("report_id"));
+  assertThrows(BugReportService.UserActionRequired.class,()->restarted.submit(id,hash));
+  restarted.approveFromUserInterface(id,hash);f.backend.drop=true;
+  assertEquals("delivery_unknown",restarted.submit(id,hash).get("state"));assertEquals("delivery_unknown",restarted.submit(id,hash).get("state"));
+  assertEquals(draft.get("body"),f.backend.lastBody);assertEquals(1,f.backend.comments);assertEquals(0,f.backend.reopens);
+  assertEquals("https://github.com/Nspection/edt-agent-bridge/issues/123#issuecomment-456",restarted.reconcile(id).get("issue_url"));
+  assertEquals("submitted",restarted.result(id).get("state"));
+ }
+ @Test public void staleReopenApprovalRejectedAndSecondReopenGetsFreshIdentity()throws Exception{
+  var f=new Fixture();f.connect("ask");
+  var draft=f.service.followUp("prepare_reopen","123","","",Map.of(),"first");
+  String id=(String)draft.get("report_id"),hash=(String)draft.get("payload_sha256");
+  f.service.policyFromUserInterface("auto_sanitized");
+  var fresh=f.service.followUp("prepare_reopen","123","","",Map.of(),"first");
+  assertThrows(BugReportService.UserActionRequired.class,()->f.service.approveFromUserInterface(id,hash));
+  f.service.approveFromUserInterface(id,(String)fresh.get("payload_sha256"));assertEquals("submitted",f.submit(fresh).get("state"));
+  assertEquals(1,f.backend.reopens);assertEquals(0,f.backend.comments);
+  assertThrows(BugReportService.UserActionRequired.class,()->f.service.followUp("prepare_reopen","123","","",Map.of(),"second"));
+  f.backend.issueState="closed";var second=f.service.followUp("prepare_reopen","123","","",Map.of(),"second");assertNotEquals(id,second.get("report_id"));
  }
  @Test public void rawSecretsPathsStacksAndUnknownStringsNeverEnterPublicText()throws Exception{
   var value=BugReportEnvelope.collect("testclient","1.4.0.test",Map.of("message","SECRET C:/private/base","stack","PASSWORD","failure_kind","SECRET","diagnostics",Map.of("last_rpc_phase","reply_rejected","last_rpc_kind","action","pending_replies",1,"url","https://secret")),false);

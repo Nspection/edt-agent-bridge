@@ -48,7 +48,7 @@ public final class BridgeBugReportUi implements BugReportInteraction {
  public CompletableFuture<Map<String,Object>> review(String id,String hash){
   return open("review:"+id+":"+hash,(shell,result)->{
    if(BugReportGitHub.credentialManagerAvailable())show(new ReportDialog(shell,result,id,hash));
-   else openIssueForm(result);
+   else try{var draft=BugReportService.workspace().result(id);if(draft.containsKey("follow_up"))result.complete(Map.of("state","not_submitted","reason","credential_manager_required","target_issue",draft.get("target_issue")));else openIssueForm(result);}catch(Exception failure){result.complete(Map.of("state","not_submitted","reason","draft_unavailable"));}
   });
  }
  private synchronized void openIssueForm(CompletableFuture<Map<String,Object>> result){

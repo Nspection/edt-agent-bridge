@@ -27,6 +27,9 @@ public final class BugReportService {
   return new BugReportService(ResourcesPlugin.getWorkspace().getRoot().getLocation().toFile().toPath().resolve(".metadata/.plugins/com.codepilot1c.core/bug-reports"),new Backend(){
    public BugReportGitHub.Session authenticate(String login)throws Exception{return authenticate(login,"");}
    public BugReportGitHub.Session authenticate(String login,String generation)throws Exception{var session=github.authenticate(login,generation);return new BugReportGitHub.Session(){
+    public String issueState(long number)throws Exception{return session.issueState(number);}
+    public BugReportGitHub.Receipt followUp(long number,String body,boolean reopen)throws Exception{RuntimeProcessLifecycle.global().require(epoch);return session.followUp(number,body,reopen);}
+    public Optional<BugReportGitHub.Receipt> findComment(long number,String body,String createdAt)throws Exception{return session.findComment(number,body,createdAt);}
     public BugReportGitHub.Account account(){return session.account();}
     public BugReportGitHub.Receipt post(String title,String body)throws Exception{RuntimeProcessLifecycle.global().require(epoch);return session.post(title,body);}
     public Optional<BugReportGitHub.Receipt> find(String marker,String body)throws Exception{return session.find(marker,body);}
@@ -76,7 +79,44 @@ public final class BugReportService {
  public Map<String,Object> prepareDescription(String component,Map<String,Object> diagnostics,boolean verified,String title,String description)throws Exception{var config=outbox.locked(this::config);return outbox.prepare(BugReportEnvelope.describe(BugReportEnvelope.collect(component,version,diagnostics,verified),title,description),BugReportOutbox.text(config,"account_id"),BugReportOutbox.text(config,"revision"));}
  public Map<String,Object> prepareDescription(String component,Map<String,Object> diagnostics,boolean verified,String title,String description,String type)throws Exception{var config=outbox.locked(this::config);return outbox.prepare(BugReportEnvelope.describe(BugReportEnvelope.collect(component,version,diagnostics,verified),title,description,type),BugReportOutbox.text(config,"account_id"),BugReportOutbox.text(config,"revision"));}
  public Map<String,Object> prepare(String component,Map<String,Object> diagnostics,boolean verified)throws Exception{var config=outbox.locked(this::config);String account=BugReportOutbox.text(config,"account_id");return outbox.prepare(BugReportEnvelope.collect(component,version,diagnostics,verified),account,BugReportOutbox.text(config,"revision"));}
+ public Map<String,Object> followUp(String action,String number,String reportId,String description,Map<String,Object> diagnostics,String key)throws Exception{
+  if(number.isEmpty()==reportId.isEmpty())throw new IllegalArgumentException("Specify one issue number or report ID");
+  if(!reportId.isEmpty()){
+   var prior=result(reportId);
+   if(!"submitted".equals(prior.get("state")))throw new UserActionRequired("submitted_report_required");
+   number=Long.toString(((Number)prior.get("issue_number")).longValue());
+  }
+  if(!number.matches("[1-9][0-9]{0,9}"))throw new IllegalArgumentException("Invalid issue number");
+  var binding=outbox.locked(this::config);
+  String accountId=BugReportOutbox.text(binding,"account_id");String state;
+  if(accountId.isEmpty()){
+   if(!action.equals("issue_status"))throw new UserActionRequired("login_required");
+   state=BugReportGitHub.readIssueState(Long.parseLong(number),null);
+  }else{
+  var session=backend.authenticate(BugReportOutbox.text(binding,"login"),BugReportOutbox.text(binding,"credential_generation"));
+  if(!session.account().id().equals(binding.get("account_id")))throw new UserActionRequired("account_changed");
+  state=session.issueState(Long.parseLong(number));
+  }
+  if(action.equals("issue_status"))return Map.of("issue_number",number,"issue_state",state,"issue_url","https://github.com/Nspection/edt-agent-bridge/issues/"+number);
+  boolean reopen=action.equals("prepare_reopen");
+  if(reopen&&!"closed".equals(state))throw new UserActionRequired("issue_already_open");
+  var envelope=new TreeMap<>(BugReportEnvelope.describe(BugReportEnvelope.collect("mcp",version,diagnostics,false),
+    reopen?"Reopen issue":"Follow-up",reopen?"Reopen issue #"+number:description));
+  envelope.put("target_issue",number);envelope.put("follow_up",reopen?"reopen":"comment");envelope.put("request_key",DirectClientJournal.hash(key));
+  return outbox.prepare(envelope,accountId,BugReportOutbox.text(binding,"revision"));
+ }
  public Map<String,Object> result(String id)throws Exception{return outbox.status(id);}
+ public Map<String,Object> findDraft(String requestId)throws Exception{
+  if(!requestId.matches("[a-f0-9]{64}"))throw new IllegalArgumentException("Invalid request ID");
+  return outbox.locked(()->{try(var paths=Files.list(root.resolve("outbox"))){
+   for(var entry:paths.filter(p->p.getFileName().toString().matches("[a-f0-9]{64}\\.json")).toList()){
+    try{var row=outbox.read(entry.getFileName().toString().substring(0,64));
+     if(requestId.equals(((Map<?,?>)row.get("envelope")).get("request_key")))return BugReportOutbox.view(row);
+    }catch(BugReportRecordStore.Unavailable unavailable){/* Other drafts remain available. */}
+   }
+   return Map.of("state","no_pending_draft");
+  }});
+ }
  public Map<String,Object> latestPrepared()throws Exception{return outbox.locked(()->{try(var paths=Files.list(root.resolve("outbox"))){var candidates=paths.filter(p->p.getFileName().toString().matches("[a-f0-9]{64}\\.json")).sorted(Comparator.comparingLong((Path p)->p.toFile().lastModified()).reversed()).limit(200).toList();for(Path path:candidates){try{var row=outbox.read(path.getFileName().toString().substring(0,64));if("prepared".equals(row.get("state")))return BugReportOutbox.view(row);}catch(BugReportRecordStore.Unavailable unavailable){/* Preserve one damaged ID without hiding other drafts. */}}return Map.of("state","no_prepared_report");}});}
  public Map<String,Object> previewFromUserInterface(String id,String hash)throws Exception{return outbox.locked(()->{var row=outbox.read(id);var config=config();if(BugReportOutbox.text(config,"account_id").isEmpty())throw new UserActionRequired("login_required");if("off".equals(config.get("mode")))throw new UserActionRequired("reporting_disabled");requireBinding(row,config,hash);if(!"prepared".equals(row.get("state")))throw new UserActionRequired("report_already_handled");return BugReportOutbox.view(row);});}
  public void approveFromUserInterface(String id,String hash)throws Exception{outbox.locked(()->{var row=outbox.read(id);var config=config();requireBinding(row,config,hash);if("off".equals(config.get("mode"))||!"prepared".equals(row.get("state")))throw new IllegalStateException("Report cannot be approved in current policy/state");row.put("approved_sha256",hash);outbox.write(row);return null;});}
@@ -112,7 +152,10 @@ public final class BugReportService {
   if(!Boolean.TRUE.equals(claimed.get("claimed")))return BugReportOutbox.view(row);
   // The durable sending claim marks an in-flight operation. Revocation blocks all later claims.
   BugReportGitHub.Receipt receipt;
-  try{receipt=session.post(BugReportOutbox.text(row,"title"),BugReportOutbox.text(row,"body"));}
+  try{
+   var envelope=(Map<?,?>)row.get("envelope");String body=BugReportOutbox.text(row,"body");
+   receipt=envelope.containsKey("target_issue")?session.followUp(Long.parseLong((String)envelope.get("target_issue")),body,"reopen".equals(envelope.get("follow_up"))):session.post(BugReportOutbox.text(row,"title"),body);
+  }
   catch(BugReportGitHub.HttpFailure failure){if(Set.of(401,403,404,422).contains(failure.status()))return outbox.locked(()->finishRejected(row,failure.status()));return outbox.locked(()->finishNetwork(row,null));}
   catch(Exception failure){return outbox.locked(()->finishNetwork(row,null));}
   return outbox.locked(()->finishNetwork(row,receipt));
@@ -147,7 +190,11 @@ public final class BugReportService {
  public Map<String,Object> reconcile(String id)throws Exception{
   var row=outbox.locked(()->outbox.read(id));if(!Set.of("sending","delivery_unknown").contains(row.get("state")))return BugReportOutbox.view(row);
   var connection=outbox.locked(this::config);var session=backend.authenticate(BugReportOutbox.text(connection,"login"),BugReportOutbox.text(connection,"credential_generation"));var account=session.account();if(!account.id().equals(row.get("account_id")))throw new IllegalStateException("Reconnect original GitHub account to reconcile this report");
-  var found=session.find(BugReportOutbox.text(row,"marker"),BugReportOutbox.text(row,"body"));
+  var envelope=(Map<?,?>)row.get("envelope");
+  if("reopen".equals(envelope.get("follow_up"))){
+   var result=new LinkedHashMap<>(BugReportOutbox.view(row));result.put("issue_state",session.issueState(Long.parseLong((String)envelope.get("target_issue"))));return result;
+  }
+  var found="comment".equals(envelope.get("follow_up"))?session.findComment(Long.parseLong((String)envelope.get("target_issue")),BugReportOutbox.text(row,"body"),BugReportOutbox.text(row,"created_at")):session.find(BugReportOutbox.text(row,"marker"),BugReportOutbox.text(row,"body"));
   return outbox.locked(()->found.isPresent()?finishNetwork(row,found.get()):BugReportOutbox.view(outbox.read(id)));
  }
 }

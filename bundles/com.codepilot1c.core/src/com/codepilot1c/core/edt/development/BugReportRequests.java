@@ -80,7 +80,7 @@ public final class BugReportRequests {
             if(Files.exists(file(id))||Files.exists(history.resolve(id+".json"))){var prior=read(id);if(records.blocked(id))return view(prior);if(!digest.equals(prior.get("payload_sha256").getAsString()))throw new IllegalArgumentException("Request key has another payload");return view(recover(id,prior));}
             try(var files=Files.list(root)){if(files.filter(p->p.getFileName().toString().endsWith(".json")).limit(65).count()>=64)throw new IllegalStateException("Too many active report requests");}
             var row=new JsonObject();row.addProperty("request_id",id);row.addProperty("payload_sha256",digest);row.addProperty("kind",kind);row.addProperty("owner",owner);row.addProperty("state","queued");row.addProperty("phase",kind.equals("auth")||kind.equals("review")?"awaiting_user":"local_or_network_work");row.addProperty("created_at",java.time.Instant.now().toString());
-            if(payload.containsKey("report_id"))row.addProperty("report_id",Objects.toString(payload.get("report_id")));write(id,row);
+            if(payload.containsKey("report_id")&&!Set.of("prepare_comment","prepare_reopen","issue_status").contains(kind))row.addProperty("report_id",Objects.toString(payload.get("report_id")));write(id,row);
             try{dispatch.run(factory.create(id));}catch(RuntimeException busy){row.addProperty("state","failed");row.addProperty("reason","request_queue_busy_not_started");write(id,row);}
             return view(read(id));
         }}finally{reservation.unlock();}
@@ -97,7 +97,7 @@ public final class BugReportRequests {
         if(result==null&&failure==null)failure=new IllegalStateException("Empty report response");
         try{synchronized(lock(id)){var row=read(id);if(!"running".equals(row.get("state").getAsString())||!owner.equals(row.get("owner").getAsString()))return;
             if(failure==null){row.addProperty("state",Set.of("cancelled","declined").contains(Objects.toString(result.get("state")))?"cancelled":"completed");row.add("result",AgentResponses.JSON.toJsonTree(result));}
-            else{row.addProperty("state",failure instanceof CancellationException||failure instanceof InterruptedException?"cancelled":"failed");row.addProperty("reason","report_action_failed");row.addProperty("error_type",failure.getClass().getSimpleName());}
+            else{row.addProperty("state",failure instanceof CancellationException||failure instanceof InterruptedException?"cancelled":"failed");row.addProperty("reason",failure instanceof BugReportService.UserActionRequired action?action.reason():"report_action_failed");row.addProperty("error_type",failure.getClass().getSimpleName());}
             write(id,row);
         }}catch(Exception persistence){try{synchronized(lock(id)){var row=read(id);if(!terminal(row)){row.remove("result");row.addProperty("state","failed");row.addProperty("reason","result_persistence_failed");write(id,row);}}}catch(Exception unavailable){/* Preserve the last durable phase; no implicit replay. */}}
         if(failure instanceof InterruptedException)Thread.currentThread().interrupt();
@@ -107,7 +107,7 @@ public final class BugReportRequests {
     public Map<String,Object> status(String id)throws Exception{synchronized(lock(id)){if(!records.blocked(id)&&!Files.exists(file(id),LinkOption.NOFOLLOW_LINKS)&&!Files.exists(history.resolve(id+".json"),LinkOption.NOFOLLOW_LINKS))return Map.of("request_id",id,"state","not_found","terminal",true,"reason","request_not_found","automatic_replay",false);return view(recover(id,read(id)));}}
     private static Map<String,Object> view(JsonObject row){
         var out=new LinkedHashMap<String,Object>();for(String key:List.of("request_id","report_id","kind","state","phase","reason","error_type","created_at"))if(row.has(key))out.put(key,row.get(key).getAsString());out.put("terminal",terminal(row));out.put("automatic_replay",false);if(row.has("requires_manual_recovery"))out.put("requires_manual_recovery",row.get("requires_manual_recovery").getAsBoolean());if(row.has("result"))out.put("result",AgentResponses.JSON.fromJson(row.get("result"),Map.class));
-        if(!terminal(row))out.put("next_call",call(Map.of("action","request_status","request_id",row.get("request_id").getAsString())));else if(row.has("report_id")&&!row.has("result"))out.put("next_call",call(Map.of("action","status","report_id",row.get("report_id").getAsString())));return out;
+        if(row.has("kind")&&!row.has("result")&&terminal(row)&&Set.of("prepare_comment","prepare_reopen").contains(row.get("kind").getAsString()))out.put("next_call",call(Map.of("action","find_draft","request_id",row.get("request_id").getAsString())));if(!terminal(row))out.put("next_call",call(Map.of("action","request_status","request_id",row.get("request_id").getAsString())));else if(row.has("report_id")&&!row.has("result"))out.put("next_call",call(Map.of("action","status","report_id",row.get("report_id").getAsString())));return out;
     }
     public static Map<String,Object> call(Map<String,Object> args){return Map.of("tool","edt.edit","arguments",Map.of("op","edt_bug_report","args",args));}
     public static CompletableFuture<Map<String,Object>> interact(String kind,String method,String id,String hash){
