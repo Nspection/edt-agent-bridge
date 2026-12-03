@@ -483,7 +483,8 @@ class Worker:
                 raise Rejected("A unique visible input field title is required for inline help")
             engine.guard((window["key"], form["handle"]))
             self.identity()
-            text = WindowEngine(self, Rejected).open_field_help(public, title)
+            signature = (window["key"], form["handle"], public["title"], public["form_name"])
+            text = WindowEngine(self, Rejected).open_field_help(public, title, signature)
             return dict(success=True, action=action, action_dispatched=self.dispatched,
                         postcondition_verified=True, window=public, element=request["element"], help_text=text)
         if action in WINDOW_ACTIONS:

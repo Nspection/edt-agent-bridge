@@ -164,10 +164,22 @@ class WindowEngine:
             raise self.reject("Native UI reference is unavailable")
         return reply
 
-    def open_field_help(self, public, field_title):
-        reply = self.invoke("field_help", public, public, mode="open", table_options={"field_title":field_title})
+    def open_field_help(self, public, field_title, signature):
+        def verify_source():
+            window, form, current = self.w.form()
+            if (window["key"], (form or {}).get("handle"), current["title"], current["form_name"]) != signature:
+                raise self.reject("Active form changed during inline field help")
+
+        options = {"field_title": field_title}
+        probe = self.invoke("field_help", public, public, table_options=options)
+        if probe.get("foreground_changed"):
+            raise self.reject("Active window changed during inline help discovery")
+        verify_source()
+        reply = self.invoke("field_help", public, public, mode="open", reference=probe["reference"], table_options=options)
+        verify_source()
         text = reply.get("help_text")
-        if not isinstance(text, str) or not text.strip() or len(text) > 4096 or reply.get("foreground_changed"):
+        if (not isinstance(text, str) or not text.strip() or len(text) > 4096
+                or reply.get("foreground_changed") or reply["reference"] != probe["reference"]):
             raise self.reject("Inline field help was not proven")
         return text
 
