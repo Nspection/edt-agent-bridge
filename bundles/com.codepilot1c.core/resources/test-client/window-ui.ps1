@@ -17,7 +17,7 @@ function Element($h){$e=[System.Windows.Automation.AutomationElement]::FromHandl
 function Handles($v){return [IntPtr]::new([Convert]::ToInt64($v.Substring(2),16))}
 function Name-Condition([string]$name){return [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$name)}
 function Type-Condition($type){return [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$type)}
-function Frame {
+function Frame([bool]$allowMissing=$false) {
  $found=@()
  foreach($w in [BridgeWindowUi]::Windows([uint32]$request.pid)){
   Deadline
@@ -41,6 +41,7 @@ function Frame {
    $found+=,@{reference=$ref;root=$root;container=$container;header=$header;handle=$h}
   }
  }
+ if($allowMissing -and !$found.Count){return $null}
  if($found.Count -ne 1){Fail 'source_header_absent_or_ambiguous'}
  return $found[0]
 }
@@ -66,39 +67,143 @@ function Field-Help($frame){
  if($buttons.Count -ne 1){Fail 'help_button_absent_or_ambiguous'}
  return [ordered]@{frame=$frame.reference;field=(Rid $edit);group=(Rid $group);button=(Rid $buttons[0].node);bounds=$buttons[0].bounds;text=$help}
 }
-function Help-Panes($frame,$reference){
+function Active-HelpFrame {
+ $roots=@([BridgeWindowUi]::Windows([uint32]$request.pid)|Where-Object {
+  $_.Owner -eq '0x0' -and $_.Class -cmatch '^(V8Window.*|V8TopLevelFrameSDI)$' -and
+   $_.Enabled -and !$_.Popup -and !$_.Minimized -and [BridgeWindowUi]::Active($_.Thread) -ceq $_.Handle
+ })
+ if($roots.Count -ne 1){Fail 'help_source_window_absent_or_ambiguous'}
+ $window=$roots[0];$handle=Handles $window.Handle;$root=Element $handle
+ return @{reference=[ordered]@{window=$window;root_rid=(Rid $root)};root=$root;container=$root;handle=$handle}
+}
+
+function Label-Help($frame,$hasHeader,$afterInput){
+ $type=[System.Windows.Automation.ControlType]
+ $names=[System.Windows.Automation.OrCondition]::new((Name-Condition $request.field_title),(Name-Condition ($request.field_title+':')))
+ $matches=$frame.container.FindAll([System.Windows.Automation.TreeScope]::Descendants,$names)
+ if($matches.Count -gt 16){Fail 'help_field_absent_or_ambiguous'}
+ $visible=@($matches|Where-Object {$_.Current.ProcessId -eq [int]$request.pid -and !$_.Current.IsOffscreen -and !$_.Current.BoundingRectangle.IsEmpty})
+ $combos=@($visible|Where-Object {$_.Current.ControlType -eq $type::ComboBox})
+ if(!$combos.Count){return $null}
+ $labels=@($visible|Where-Object {$_.Current.ControlType -eq $type::Text})
+ if($combos.Count -ne 1 -or $labels.Count -ne 1 -or !$combos[0].Current.IsEnabled){Fail 'help_field_absent_or_ambiguous'}
+
+ $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+ $combo=$combos[0];$label=$labels[0];$holder=$walker.GetParent($combo);$group=$walker.GetParent($label)
+ if(!$holder -or !$group -or $group.Current.ProcessId -ne [int]$request.pid){Fail 'help_field_group_unavailable'}
+ $comboGroup=$walker.GetParent($holder)
+ if(!$comboGroup -or (Rid $comboGroup) -cne (Rid $group)){Fail 'help_field_group_unavailable'}
+ $box=Rect $combo;$line=Rect $label
+ $gap=$box[1]-($line[1]+$line[3])
+ if($line[3] -le 2 -or $gap -lt 0 -or $gap -gt $line[3] -or [Math]::Abs($box[0]-$line[0]) -gt $line[3]){Fail 'help_label_layout_unproven'}
+
+ $buttons=@()
+ foreach($item in $group.FindAll([System.Windows.Automation.TreeScope]::Children,(Type-Condition ($type::Button)))){
+  Deadline
+  $c=$item.Current
+  if($c.ProcessId -ne [int]$request.pid -or $c.IsOffscreen -or !$c.IsEnabled -or $c.Name -or $c.BoundingRectangle.IsEmpty){continue}
+  $rect=Rect $item;$gap=$rect[0]-($line[0]+$line[2])
+  if($gap -lt 0 -or $gap -gt $line[3] -or [Math]::Abs($rect[1]-$line[1]) -gt 2 -or
+     $rect[2] -le 2 -or $rect[2] -gt $line[3] -or $rect[3] -le 2 -or $rect[3] -gt $line[3]){continue}
+  $pattern=$null
+  if($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)){$buttons+=,@{node=$item;bounds=$rect}}
+ }
+ if($buttons.Count -ne 1){Fail 'help_button_absent_or_ambiguous'}
+ $reference=[ordered]@{frame=$frame.reference;field=(Rid $combo);label=(Rid $label);group=(Rid $group);button=(Rid $buttons[0].node);bounds=$buttons[0].bounds;layout='label_above';text=[string]$combo.Current.HelpText}
+ # Keep popup discovery in the local form layout, including its wrapping panes.
+ $hosts=@()
+ for($node=$group;$node -and $hosts.Count -lt 3;$node=$walker.GetParent($node)){
+  if((Rid $node) -ceq (Rid $frame.root)){break}
+  $hosts+=Rid $node
+ }
+ $reference.popup_hosts=$hosts
+ if(!$hasHeader){
+  # The active HWND also contains application sidebars. Bind this group to the
+  # current managed input via its independently reported native keyboard focus.
+  $inputTypes=[System.Windows.Automation.OrCondition]::new((Type-Condition $type::ComboBox),(Type-Condition $type::Edit))
+  $focus=@($group.FindAll([System.Windows.Automation.TreeScope]::Descendants,$inputTypes)|Where-Object {
+   $c=$_.Current
+   $c.ProcessId -eq [int]$request.pid -and !$c.IsOffscreen -and $c.Name -and
+    $(if($afterInput){(Rid $_) -ceq $request.reference.focus_rid}else{$c.HasKeyboardFocus})
+  })
+  if($focus.Count -ne 1){Fail 'help_form_focus_unproven'}
+  $reference.focus_rid=Rid $focus[0]
+  $reference.focus_title=$focus[0].Current.Name
+ }
+ return $reference
+}
+
+function Resolve-Help([bool]$afterInput=$false) {
+ $frame=Frame $true
+ $hasHeader=$null -ne $frame
+ if($hasHeader){
+  # Preserve legacy Edit layouts, including an Edit inside a named ComboBox.
+  try {return @{frame=$frame;reference=(Field-Help $frame)}}
+  catch [InvalidOperationException] {
+   if($_.Exception.Message -cnotin @('help_field_absent_or_ambiguous','help_field_group_unavailable','help_button_absent_or_ambiguous','field_help_text_unavailable','help_field_parent_unavailable')){throw}
+   $legacyReason=$_.Exception.Message
+  }
+ }else{$frame=Active-HelpFrame}
+ $reference=Label-Help $frame $hasHeader $afterInput
+ if(!$reference){
+  if($hasHeader){Fail $legacyReason}
+  Fail 'source_header_absent_or_ambiguous'
+ }
+ return @{frame=$frame;reference=$reference}
+}
+
+function Help-Panes($frame,$reference,[bool]$baseline=$false){
  $b=$reference.bounds;$scale=[Math]::Max($b[3],10)
  $filter=Type-Condition ([System.Windows.Automation.ControlType]::Pane)
  return @($frame.container.FindAll([System.Windows.Automation.TreeScope]::Descendants,$filter)|Where-Object{
-  if($_.Current.ProcessId -ne [int]$request.pid -or $_.Current.IsOffscreen -or $_.Current.BoundingRectangle.IsEmpty){return $false}
+  if($_.Current.ProcessId -ne [int]$request.pid){return $false}
+  if($reference.layout -ceq 'label_above'){
+   $parent=[System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($_)
+   if(!$parent -or (Rid $parent) -cnotin $reference.popup_hosts){return $false}
+   if($baseline){return !$_.Current.IsOffscreen -and !$_.Current.BoundingRectangle.IsEmpty}
+  }
+  if($_.Current.IsOffscreen -or $_.Current.BoundingRectangle.IsEmpty){return $false}
   $r=Rect $_
+  if($reference.layout -ceq 'label_above'){
+   # The popup can be horizontally centred or edge-aligned with the button.
+   $middle=$b[0]+$b[2]/2
+   $below=$r[1]-($b[1]+$b[3]);$above=$b[1]-($r[1]+$r[3])
+   return $r[2] -gt $b[2] -and $r[3] -gt $b[3] -and $r[3] -lt 18*$scale -and
+    $r[0] -le $middle -and $middle -le $r[0]+$r[2] -and
+    (($below -ge 0 -and $below -le 2*$scale) -or ($above -ge 0 -and $above -le 2*$scale))
+  }
   return $r[2] -gt $b[2] -and $r[3] -gt $b[3] -and $r[3] -lt 18*$scale -and
    [Math]::Abs($r[0]+$r[2]-($b[0]+$b[2])) -le $scale -and
    $r[1] -ge ($b[1]+$b[3]-$scale/2) -and $r[1] -le ($b[1]+$b[3]+$scale)
  })
 }
 function Visible-HelpText($frame,$reference,$previous){
- $filter=[System.Windows.Automation.AndCondition]::new((Name-Condition $reference.text),(Type-Condition ([System.Windows.Automation.ControlType]::Text)))
+ $filter=Type-Condition ([System.Windows.Automation.ControlType]::Text)
+ if($reference.text){$filter=[System.Windows.Automation.AndCondition]::new((Name-Condition $reference.text),$filter)}
  $found=@{}
  foreach($pane in (Help-Panes $frame $reference)){
   if((Rid $pane) -in $previous){continue}
-  foreach($node in $pane.FindAll([System.Windows.Automation.TreeScope]::Descendants,$filter)){
-   if($node.Current.ProcessId -eq [int]$request.pid -and !$node.Current.IsOffscreen -and !$node.Current.BoundingRectangle.IsEmpty){$found[(Rid $node)]=$node}
+  $nodes=$pane.FindAll([System.Windows.Automation.TreeScope]::Descendants,$filter)
+  if($reference.layout -ceq 'label_above' -and $nodes.Count -ne 1){continue}
+  foreach($node in $nodes){
+   if($node.Current.Name -and $node.Current.Name.Trim() -and $node.Current.Name.Length -le 4096 -and $node.Current.ProcessId -eq [int]$request.pid -and !$node.Current.IsOffscreen -and !$node.Current.BoundingRectangle.IsEmpty){$found[(Rid $node)]=$node}
   }
  }
  return @($found.Values)
 }
 function Open-FieldHelp {
  $script:phase='probe';Check-Process
- $frame=Frame;$before=Field-Help $frame
+ $source=Resolve-Help;$frame=$source.frame;$before=$source.reference
  if(@(Visible-HelpText $frame $before @()).Count){Fail 'field_help_already_visible'}
  if(!$frame.reference.window.Enabled -or [BridgeWindowUi]::Active($frame.reference.window.Thread) -cne $frame.reference.window.Handle){Fail 'source_frame_not_active_or_enabled'}
+ if($request.mode -ceq 'probe'){return @{reference=$before}}
+ if(!$request.reference -or !(Same $before $request.reference)){Fail 'field_help_changed_before_input'}
  $rect=$before.bounds;$point=[BridgeWindowUi+POINT]::new()
  $point.X=$rect[0]+[int]($rect[2]/2);$point.Y=$rect[1]+[int]($rect[3]/2)
  if([BridgeWindowUi]::CoveredChild($frame.handle,$point.X,$point.Y) -or ![BridgeWindowUi]::ScreenToClient($frame.handle,[ref]$point) -or ![BridgeWindowUi]::ValidPoint($frame.handle,$point.X,$point.Y)){Fail 'help_button_point_unproven'}
- $fresh=Frame
- if(!(Same (Field-Help $fresh) $before) -or @(Visible-HelpText $fresh $before @()).Count){Fail 'field_help_changed_before_input'}
- $previous=@(Help-Panes $fresh $before|ForEach-Object {Rid $_})
+ $current=Resolve-Help;$fresh=$current.frame
+ if(!(Same $current.reference $before) -or @(Visible-HelpText $fresh $before @()).Count){Fail 'field_help_changed_before_input'}
+ $previous=@(Help-Panes $fresh $before $true|ForEach-Object {Rid $_})
  $screenX=$rect[0]+[int]($rect[2]/2);$screenY=$rect[1]+[int]($rect[3]/2)
  if(Menu $fresh){Fail 'menu_blocks_field_help'}
  foreach($popup in [BridgeWindowUi]::Windows([uint32]$request.pid)){
@@ -116,10 +221,10 @@ function Open-FieldHelp {
  $script:phase='postcondition';$deadline=[Diagnostics.Stopwatch]::StartNew()
  do{
   Deadline;Check-Process
-  $fresh=Frame
-  if(!(Same (Field-Help $fresh) $before)){Fail 'source_changed_after_help_open'}
+  $current=Resolve-Help $true;$fresh=$current.frame
+  if(!(Same $current.reference $before)){Fail 'source_changed_after_help_open'}
   $visible=@(Visible-HelpText $fresh $before $previous)
-  if($visible.Count -eq 1){return @{frame=$fresh.reference;text=$before.text}}
+  if($visible.Count -eq 1){return @{reference=$before;text=$visible[0].Current.Name}}
   if($visible.Count -gt 1){Fail 'field_help_text_ambiguous'}
   Start-Sleep -Milliseconds 40
  }while($deadline.ElapsedMilliseconds -lt 1200)
@@ -314,7 +419,7 @@ try {
  $raw=[Console]::In.ReadToEnd();if([Text.Encoding]::UTF8.GetByteCount($raw) -gt 65536){Fail 'request_limit'}
  $request=$raw | ConvertFrom-Json;$nonce=[string]$request.nonce
  if($nonce -cnotmatch '^[a-f0-9]{32}$' -or $request.op -cnotin @('menu','dialog','table','field_help') -or $request.mode -cnotin @('probe','open','close','scroll') -or !$request.source_title -or $request.source_title.Length -gt 1024 -or !$request.started -or $request.pid -le 0){Fail 'invalid_request'}
- if($request.op -ceq 'field_help' -and ($request.mode -cne 'open' -or $request.field_title -isnot [string] -or !$request.field_title.Trim() -or $request.field_title.Length -gt 256)){Fail 'invalid_help_target'}
+ if($request.op -ceq 'field_help' -and ($request.mode -cnotin @('probe','open') -or $request.field_title -isnot [string] -or !$request.field_title.Trim() -or $request.field_title.Length -gt 256)){Fail 'invalid_help_target'}
  if($request.op -ceq 'dialog' -and $request.mode -ceq 'open'){Fail 'dialog_open_not_supported'}
  if(($request.op -ceq 'table') -ne ($request.mode -ceq 'scroll')){Fail 'invalid_table_mode'}
  if($request.op -ceq 'table'){
@@ -427,7 +532,7 @@ public class BridgeWindowUi {
  $clock=[Diagnostics.Stopwatch]::StartNew();$beforeForeground=[BridgeWindowUi]::GetForegroundWindow();$dpi=[BridgeWindowUi]::SetThreadDpiAwarenessContext([IntPtr]::new(-4));if($dpi -eq [IntPtr]::Zero){Fail 'dpi_context_unavailable'}
  if($request.op -ceq 'field_help'){
   $help=Open-FieldHelp
-  $reply=[ordered]@{nonce=$nonce;op=$request.op;mode=$request.mode;backend='windows_header_ui';success=$true;phase=$phase;action_dispatched=$sent;reference=@{frame=$help.frame};help_text=$help.text;foreground_changed=([BridgeWindowUi]::GetForegroundWindow() -ne $beforeForeground)}
+  $reply=[ordered]@{nonce=$nonce;op=$request.op;mode=$request.mode;backend='windows_header_ui';success=$true;phase=$phase;action_dispatched=$sent;reference=$help.reference;help_text=$help.text;foreground_changed=([BridgeWindowUi]::GetForegroundWindow() -ne $beforeForeground)}
  }elseif($request.op -ceq 'table'){
   $phase='probe';Check-Process;$frame=Frame
   if(Menu $frame){Fail 'menu_blocks_table_scroll'}
