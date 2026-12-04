@@ -128,4 +128,42 @@ class Contract(unittest.TestCase):
         with self.assertRaises(Rejected):e.capture({"view":"menu"},*w.form())
         self.assertEqual([],h.calls);self.assertFalse(w.dispatched)
 
+class FieldHelpContract(unittest.TestCase):
+    def scenario(self, change_at=None):
+        worker = Worker()
+        calls = []
+        reply_reference = dict(frame=reference()["frame"], field="combo", label="label", button="hint")
+
+        def helper(request, timeout):
+            mode = request["mode"]
+            calls.append(mode)
+            if mode == change_at:
+                worker.active[1]["handle"] = "different-form"
+            response = dict(success=True, action_dispatched=mode == "open", reference=reply_reference,
+                            foreground_changed=False)
+            if mode == "open":
+                self.assertEqual(reply_reference, request["reference"])
+                response["help_text"] = "Visible help"
+            return response
+
+        return worker, WindowEngine(worker, Rejected, helper), calls
+
+    def test_inline_help_binds_probe_to_open_and_returns_visible_text(self):
+        worker, engine, calls = self.scenario()
+        text = engine.open_field_help(worker.original[2], "Field", ("source-key", "source-form", "Own form", "Catalog.Own.Form.Main"))
+        self.assertEqual("Visible help", text)
+        self.assertEqual(["probe", "open"], calls)
+        self.assertTrue(worker.dispatched)
+
+    def test_inline_help_with_a_changed_source_is_never_replayed(self):
+        for change_at, expected_calls in (("probe", ["probe"]), ("open", ["probe", "open"])):
+            with self.subTest(change_at=change_at):
+                worker, engine, calls = self.scenario(change_at)
+                with self.assertRaisesRegex(Rejected, "Active form changed"):
+                    engine.open_field_help(worker.original[2], "Field",
+                                           ("source-key", "source-form", "Own form", "Catalog.Own.Form.Main"))
+                self.assertEqual(expected_calls, calls)
+                self.assertEqual(change_at == "open", worker.dispatched)
+
+
 if __name__=="__main__":unittest.main()
