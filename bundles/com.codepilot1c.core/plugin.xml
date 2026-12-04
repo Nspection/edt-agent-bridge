@@ -89,4 +89,7 @@
         <tool class="com.codepilot1c.core.tools.development.EdtTaskCleanupTool"/>
         <tool class="com.codepilot1c.core.tools.development.EdtInfobaseCleanupTool"/>
     </extension>
+   <extension point="com.e1c.g5.v8.dt.check.checks">
+      <category id="bridge.dynamic" title="EDT Agent Bridge" description="Workspace-defined checks"/>
+   </extension>
 </plugin>

@@ -9,10 +9,14 @@ import com.codepilot1c.core.edt.development.*;
 
 @ToolMeta(name="edt_check",category="qa",mutating=true,tags={"workspace","edt"})
 public final class EdtCheckTool extends AbstractTool {
-    public String getDescription(){return "action=catalog lists registered EDT checks, including plugin contributions, with effective project settings and parameters. Pages use offset and limit; no checks run and no settings change. Inspect changes without database writes: baseline captures current markers; changes returns changed Git files (or explicit files), objects, current errors and diagnostic delta if baseline_id supplied, optionally a correlated existing run_id. details pages a saved check_id. Missing Git/baseline and running builders remain explicit unknowns. These snapshots do not run tests. Individual tools remain available. Short entry to the existing update/debug/Vanessa cycle. start needs project, idempotency_key and explicit update_db; uses a saved runner profile. No base provisioning or automatic data deletion. status needs run_id, returns compact report/checkpoint and <=20 new events; reuse event_cursor. cancel stops owned run only. Full details: edt_development_run_status. Continue visual review via edt_development_run_continue using fresh checkpoint/hash. Interrupted runs are never replayed. Diagnostic pages include optional cached/background v8std standards; missing/unknown rules never mean no violation. action=standards resolves 1..100 exact namespaced bslls:/acc:/v8cs: codes with bounded read-only network/cache; no project code, paths or diagnostic messages are sent.";}
+    public String getDescription(){return "rule_create saves code, description, message, kind and value (metadata_name_prefix needs object_type, bsl_method_call matches the invoked name). rule_update and rule_delete manage saved definitions after restart. rule_status shows the saved Bridge definition and its registration status. rule_settings applies project enabled, severity and parameters. For existing rules pass code and contributor_id from catalog. action=catalog lists registered EDT checks, including plugin contributions, with effective project settings and parameters. Pages use offset and limit; no checks run and no settings change. Inspect changes without database writes: baseline captures current markers; changes returns changed Git files (or explicit files), objects, current errors and diagnostic delta if baseline_id supplied, optionally a correlated existing run_id. details pages a saved check_id. Missing Git/baseline and running builders remain explicit unknowns. These snapshots do not run tests. Individual tools remain available. Short entry to the existing update/debug/Vanessa cycle. start needs project, idempotency_key and explicit update_db; uses a saved runner profile. No base provisioning or automatic data deletion. status needs run_id, returns compact report/checkpoint and <=20 new events; reuse event_cursor. cancel stops owned run only. Full details: edt_development_run_status. Continue visual review via edt_development_run_continue using fresh checkpoint/hash. Interrupted runs are never replayed. Diagnostic pages include optional cached/background v8std standards; missing/unknown rules never mean no violation. action=standards resolves 1..100 exact namespaced bslls:/acc:/v8cs: codes with bounded read-only network/cache; no project code, paths or diagnostic messages are sent.";}
     public String getParameterSchema(){return """
         {"type":"object","additionalProperties":false,"properties":{
-          "action":{"type":"string","enum":["start","status","cancel","baseline","changes","details","receipt","standards","catalog"]},
+          "action":{"type":"string","enum":["start","status","cancel","baseline","changes","details","receipt","standards","catalog","rule_create","rule_update","rule_settings","rule_status","rule_delete"]},
+          "code":{"type":"string"},"contributor_id":{"type":"string"},"kind":{"type":"string","enum":["metadata_name_prefix","bsl_method_call"]},
+          "object_type":{"type":"string"},"value":{"type":"string"},"message":{"type":"string"},"description":{"type":"string"},
+          "enabled":{"type":"boolean"},"severity":{"type":"string","enum":["BLOCKER","CRITICAL","MAJOR","MINOR","TRIVIAL"]},
+          "parameters":{"type":"object","additionalProperties":{"type":"string"}},
           "codes":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"string","maxLength":140},"description":"standards only: exact bslls:, acc: or v8cs: diagnostic identifiers"},
           "files":{"type":"array","maxItems":2000,"items":{"type":"string"}},"baseline_id":{"type":"string"},"check_id":{"type":"string"},"section":{"type":"string","enum":["files","diagnostics","diagnostics_added","diagnostics_removed"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100},
           "project":{"type":"string"},"profile_id":{"type":"string"},
@@ -28,6 +32,13 @@ public final class EdtCheckTool extends AbstractTool {
         try {
             var a=new LinkedHashMap<>(p.getRaw());String action=p.requireString("action");
             Map<String,Object> result;
+            if(Set.of("rule_create","rule_update","rule_settings","rule_status","rule_delete").contains(action)) {
+                try {
+                    return ToolResult.success(new Gson().toJson(BridgeCheckRules.execute(action,a)));
+                } catch(Exception error) {
+                    return ToolResult.failure(action+" "+a.get("code")+": "+error.getMessage());
+                }
+            }
             if(action.equals("catalog")) {
                 if(!Set.of("action","project","offset","limit").containsAll(a.keySet()))
                     throw new IllegalArgumentException("catalog accepts only project, offset and limit");

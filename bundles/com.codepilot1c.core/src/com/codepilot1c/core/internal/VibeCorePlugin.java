@@ -138,7 +138,24 @@ public class VibeCorePlugin extends Plugin {
         topObjectFqnGeneratorTracker.open();
         markerManagerTracker = new ServiceTracker<>(context, IMarkerManager.class, null);
         markerManagerTracker.open();
-        checkRepositoryTracker = new ServiceTracker<>(context, ICheckRepository.class, null);
+        checkRepositoryTracker = new ServiceTracker<>(context, ICheckRepository.class, null) {
+            @Override public ICheckRepository addingService(org.osgi.framework.ServiceReference<ICheckRepository> reference) {
+                var repository = super.addingService(reference);
+                try {
+                    com.codepilot1c.core.edt.development.BridgeCheckRules.restore(repository);
+                } catch (Exception error) {
+                    logError("Cannot restore dynamic EDT checks", error);
+                }
+                return repository;
+            }
+            @Override public void removedService(org.osgi.framework.ServiceReference<ICheckRepository> reference, ICheckRepository repository) {
+                try {
+                    com.codepilot1c.core.edt.development.BridgeCheckRules.release(repository);
+                } finally {
+                    super.removedService(reference, repository);
+                }
+            }
+        };
         checkRepositoryTracker.open();
         applicationManagerTracker = new ServiceTracker<>(context, IApplicationManager.class, null);
         applicationManagerTracker.open();
