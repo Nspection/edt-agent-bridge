@@ -10,6 +10,8 @@ import subprocess
 import time
 import uuid
 
+from controls import ControlEngine
+
 SCRIPT = Path(__file__).with_name("window-ui.ps1")
 SCRIPT_SHA256 = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
 TABLE_VIEWPORT_ACTIONS = {"table_scroll_horizontal", "table_reveal_column"}
@@ -170,11 +172,22 @@ class WindowEngine:
             if (window["key"], (form or {}).get("handle"), current["title"], current["form_name"]) != signature:
                 raise self.reject("Active form changed during inline field help")
 
+            return form
+
         options = {"field_title": field_title}
         probe = self.invoke("field_help", public, public, table_options=options)
         if probe.get("foreground_changed"):
             raise self.reject("Active window changed during inline help discovery")
-        verify_source()
+        form = verify_source()
+        focus_title = probe["reference"].get("focus_title")
+        if focus_title:
+            title = focus_title.rstrip(":").strip()
+            matches = [item for item in self.w.elements(form) if item.get("type") == "InputField"
+                       and (item.get("title") or "").rstrip(":").strip() == title]
+            current = ControlEngine(self.w, self.reject).objects(self.w.guids.FORM_GET_CURRENT_ITEM, form)
+            if (len(matches) != 1 or len(current) != 1 or
+                    (current[0]["key"], current[0]["handle"]) != (matches[0]["key"], matches[0]["handle"])):
+                raise self.reject("Native input focus does not match the active managed form")
         reply = self.invoke("field_help", public, public, mode="open", reference=probe["reference"], table_options=options)
         verify_source()
         text = reply.get("help_text")

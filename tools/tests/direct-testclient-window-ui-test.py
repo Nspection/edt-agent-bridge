@@ -129,10 +129,13 @@ class Contract(unittest.TestCase):
         self.assertEqual([],h.calls);self.assertFalse(w.dispatched)
 
 class FieldHelpContract(unittest.TestCase):
-    def scenario(self, change_at=None):
+    def scenario(self, change_at=None, focus_title=None):
         worker = Worker()
         calls = []
         reply_reference = dict(frame=reference()["frame"], field="combo", label="label", button="hint")
+
+        if focus_title:
+            reply_reference["focus_title"] = focus_title
 
         def helper(request, timeout):
             mode = request["mode"]
@@ -154,6 +157,19 @@ class FieldHelpContract(unittest.TestCase):
         self.assertEqual("Visible help", text)
         self.assertEqual(["probe", "open"], calls)
         self.assertTrue(worker.dispatched)
+
+    def test_other_managed_focus_refuses_headerless_probe_before_dispatch(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        worker, engine, calls = self.scenario(focus_title="Current field:")
+        worker.elements = lambda form: [dict(type="InputField", title="Current field", key="a", handle=1)]
+        worker.guids = SimpleNamespace(FORM_GET_CURRENT_ITEM="current")
+        with patch("window_ui.ControlEngine.objects", return_value=[dict(key="b", handle=2)]):
+            with self.assertRaisesRegex(Rejected, "focus"):
+                engine.open_field_help(worker.original[2], "Field",
+                                       ("source-key", "source-form", "Own form", "Catalog.Own.Form.Main"))
+        self.assertEqual(["probe"], calls)
+        self.assertFalse(worker.dispatched)
 
     def test_inline_help_with_a_changed_source_is_never_replayed(self):
         for change_at, expected_calls in (("probe", ["probe"]), ("open", ["probe", "open"])):
