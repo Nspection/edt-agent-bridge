@@ -8,6 +8,9 @@ import com.google.gson.*;
 /** Durable association-only claims. An interrupted SDK change is never automatically repeated. */
 public final class InfobaseBindingService {
     public interface Gateway {
+        default int refreshRegistrations() throws Exception {
+            throw new UnsupportedOperationException("Registration refresh unavailable");
+        }
         Map<String,Object> describe(String project,String uuid)throws Exception;
         List<Map<String,Object>> list(String filter,int offset,int limit)throws Exception;
         Map<String,Object> bind(String project,String uuid,Map<String,Object> expected,boolean primary)throws Exception;
@@ -33,12 +36,18 @@ public final class InfobaseBindingService {
     static boolean newAssociationRequiresFull(Map<String,Object> binding) {
         return Boolean.FALSE.equals(binding.get("associated"));
     }
+    public Map<String,Object> refreshRegistrations() throws Exception {
+        synchronized(CLAIM_LOCK){
+            int severity=gateway.refreshRegistrations();
+            return Map.of("state","refreshed","load_severity",severity,"database_started",false,"configuration_updated",false);
+        }
+    }
     public Map<String,Object> preview(Map<String,Object>a)throws Exception{
-        var args=request(a);var state=gateway.describe((String)args.get("project"),(String)args.get("base_uuid"));validateTarget(state,args);
+        var args=request(a);Map<String,Object> state; synchronized(CLAIM_LOCK){state=gateway.describe((String)args.get("project"),(String)args.get("base_uuid"));}validateTarget(state,args);
         var plan=new LinkedHashMap<String,Object>();plan.put("request",args);plan.put("before",state);plan.put("will_require_first_full",newAssociationRequiresFull(state));plan.put("configuration_updated",false);plan.put("credentials_preserved",true);plan.put("database_started",false);plan.put("registered_base_only",true);plan.put("preview_sha256",InfobasePaths.hash(JSON.toJson(canonical(plan))));plan.put("dry_run",true);return plan;
     }
     public Map<String,Object> list(String filter,int offset,int limit)throws Exception{
-        if(filter==null||filter.length()>128||offset<0||limit<1||limit>50)throw new IllegalArgumentException("Invalid inventory pagination");var all=gateway.list(filter,offset,limit);var page=all.stream().skip(offset).limit(limit).toList();return Map.of("bases",page,"total",all.size(),"has_more",(long)offset+page.size()<all.size(),"configuration_updated",false,"database_started",false);
+        if(filter==null||filter.length()>128||offset<0||limit<1||limit>50)throw new IllegalArgumentException("Invalid inventory pagination");List<Map<String,Object>> all; synchronized(CLAIM_LOCK){all=gateway.list(filter,offset,limit);}var page=all.stream().skip(offset).limit(limit).toList();return Map.of("bases",page,"total",all.size(),"has_more",(long)offset+page.size()<all.size(),"configuration_updated",false,"database_started",false);
     }
     private Path receipt(String hash)throws Exception{if(!hash.matches("[a-f0-9]{64}"))throw new IllegalArgumentException("Invalid preview hash");Files.createDirectories(root);if(Files.isSymbolicLink(root)||!root.toRealPath().equals(root.toAbsolutePath().normalize()))throw new IllegalStateException("Binding storage changed");return root.resolve(hash+".json");}
     private static void write(Path file,Map<String,Object> record)throws Exception{Path tmp=file.resolveSibling(file.getFileName()+".tmp");if(Files.isSymbolicLink(file)||Files.isSymbolicLink(tmp))throw new IllegalStateException("Binding storage changed");Files.writeString(tmp,JSON.toJson(record),StandardCharsets.UTF_8);Files.move(tmp,file,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}

@@ -9,6 +9,17 @@ import com.codepilot1c.core.edt.runtime.EdtRuntimeGateway;
 /** Association-only access to existing EDT registrations. No filesystem path admission bypass. */
 public final class RegisteredInfobaseGateway extends NativeInfobaseGateway implements InfobaseBindingService.Gateway {
     private final EdtRuntimeGateway access=new EdtRuntimeGateway();
+    @Override public int refreshRegistrations() throws Exception {
+        var manager=access.getInfobaseManager();
+        manager.reload(new org.eclipse.core.runtime.NullProgressMonitor());
+        return requireLoaded(manager.getLoadStatus());
+    }
+    static int requireLoaded(org.eclipse.core.runtime.IStatus status) {
+        if(status==null)throw new IllegalStateException("EDT registration list load status unavailable");
+        if(status.matches(org.eclipse.core.runtime.IStatus.ERROR | org.eclipse.core.runtime.IStatus.CANCEL))
+            throw new IllegalStateException("EDT registration list reload failed (severity="+status.getSeverity()+", code="+status.getCode()+")");
+        return status.getSeverity();
+    }
     private InfobaseReference registered(String uuid){
         UUID id;try{id=UUID.fromString(uuid);}catch(Exception e){throw new IllegalArgumentException("Invalid base_uuid");}
         var ref=access.getInfobaseManager().findInfobaseByUuid(id).orElseThrow(()->new IllegalArgumentException("REGISTERED_BASE_NOT_FOUND"));

@@ -72,6 +72,8 @@
 
 `edt_infobase_bind` принимает UUID из EDT, а не произвольный путь:
 
+Если список запуска 1С изменился при открытой EDT, вызовите `edt_infobase_bind` с единственным аргументом `{"action":"refresh"}`. Дождитесь `DONE` и `result.state="refreshed"` через `edt_operation_status(job_id)`. Операция перечитывает регистрации штатной командой панели «Информационные базы». Затем:
+
 1. `action=list` — найти регистрацию (фильтр имени, страницы).
 2. `action=preview`, `project`, `base_uuid` — получить снимок и `preview_sha256`.
 3. `action=apply`, те же аргументы и `expected_preview_sha256` — применить
