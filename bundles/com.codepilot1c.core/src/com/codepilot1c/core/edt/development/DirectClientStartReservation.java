@@ -15,25 +15,65 @@ public final class DirectClientStartReservation implements AutoCloseable {
     private final Path marker;
     private final String nonce=UUID.randomUUID().toString();
     private boolean committed;
+    private static final Map<Path,Map<String,Object>> PREFLIGHT=new java.util.concurrent.ConcurrentHashMap<>();
+    private final String jobId;
+    private final java.util.function.Consumer<Map<String,Object>> progress;
 
-    private DirectClientStartReservation(Path directory)throws Exception {
+    void phase(String stage) {
+        var snapshot=snapshot(stage,false);
+        var status=new LinkedHashMap<String,Object>(snapshot);
+        status.put("state","starting");
+        status.put("can_observe",false);
+        PREFLIGHT.put(directory,Map.copyOf(status));
+        progress.accept(snapshot);
+    }
+
+    void launchPhase(String stage,Boolean processStarted) {
+        progress.accept(snapshot(stage,processStarted));
+    }
+
+    private Map<String,Object> snapshot(String stage,Boolean processStarted) {
+        var result=new LinkedHashMap<String,Object>();
+        result.put("client_id",id());
+        if(jobId!=null)result.put("job_id",jobId);
+        result.put("stage",stage);
+        result.put("startup_phase",stage);
+        result.put("phase_started_at_ms",System.currentTimeMillis());
+        result.put("process_launch_state",processStarted==null?"dispatching":processStarted?"started":"not_started");
+        if(processStarted!=null)result.put("process_started",processStarted);
+        return Map.copyOf(result);
+    }
+
+    static Map<String,Object> preflight(Path folder) {
+        return PREFLIGHT.get(folder.toAbsolutePath().normalize());
+    }
+
+
+    private DirectClientStartReservation(Path directory,String jobId,java.util.function.Consumer<Map<String,Object>> progress)throws Exception {
+        this.jobId=jobId;
+        this.progress=progress;
         this.directory=directory;
         this.fileKey=Files.readAttributes(directory,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS).fileKey();
         this.marker=directory.resolve("start-reservation");
         Files.writeString(marker,nonce,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
     }
     static DirectClientStartReservation reserve(Path root)throws Exception {
+        return reserve(root,null,ignored->{});
+    }
+    static DirectClientStartReservation reserve(Path root,String jobId,java.util.function.Consumer<Map<String,Object>> progress)throws Exception {
         root=root.toAbsolutePath().normalize();
         synchronized(GATE){
             if(Files.isSymbolicLink(root)||!root.toRealPath().equals(root))throw new IllegalStateException("Client storage moved");
             var pending=DirectClientStorage.pending(root).stream().filter(path->{try{return !DirectClientStorage.cleaned(path);}catch(Exception unreadable){return true;}}).sorted().toList();
             if(pending.size()>=LIMIT)throw new CapacityBlocked(pending);
             Path directory=Files.createDirectory(root.resolve(UUID.randomUUID().toString().replace("-","")));
-            return new DirectClientStartReservation(directory);
+            var slot=new DirectClientStartReservation(directory,jobId,progress);
+            slot.phase("checking_binding");
+            return slot;
         }
     }
     String id(){return directory.getFileName().toString();}
-    void commit()throws Exception {verify();Files.delete(marker);committed=true;}
+    void commit()throws Exception {verify();Files.delete(marker);committed=true;PREFLIGHT.remove(directory);}
     private void verify()throws Exception {
         var attributes=Files.readAttributes(directory,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
         if(!attributes.isDirectory()||Files.isSymbolicLink(directory)||!directory.toRealPath().equals(directory)||fileKey!=null&&!fileKey.equals(attributes.fileKey())
@@ -41,6 +81,7 @@ public final class DirectClientStartReservation implements AutoCloseable {
             throw new IllegalStateException("Uncommitted client reservation changed; preserved");
     }
     @Override public void close()throws Exception {
+        PREFLIGHT.remove(directory);
         if(committed)return;
         verify();Files.delete(marker);
         // Both removals target our own names; directory deletion is deliberately nonrecursive.
