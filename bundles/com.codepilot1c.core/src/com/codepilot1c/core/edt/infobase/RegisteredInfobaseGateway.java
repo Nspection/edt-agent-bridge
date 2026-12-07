@@ -9,16 +9,28 @@ import com.codepilot1c.core.edt.runtime.EdtRuntimeGateway;
 /** Association-only access to existing EDT registrations. No filesystem path admission bypass. */
 public final class RegisteredInfobaseGateway extends NativeInfobaseGateway implements InfobaseBindingService.Gateway {
     private final EdtRuntimeGateway access=new EdtRuntimeGateway();
-    @Override public int refreshRegistrations() throws Exception {
-        var manager=access.getInfobaseManager();
-        manager.reload(new org.eclipse.core.runtime.NullProgressMonitor());
-        return requireLoaded(manager.getLoadStatus());
+    @Override public void refreshRegistrations() throws Exception {
+        reloadRegistrations(access.getInfobaseManager());
     }
-    static int requireLoaded(org.eclipse.core.runtime.IStatus status) {
-        if(status==null)throw new IllegalStateException("EDT registration list load status unavailable");
-        if(status.matches(org.eclipse.core.runtime.IStatus.ERROR | org.eclipse.core.runtime.IStatus.CANCEL))
-            throw new IllegalStateException("EDT registration list reload failed (severity="+status.getSeverity()+", code="+status.getCode()+")");
-        return status.getSeverity();
+
+    static void reloadRegistrations(IInfobaseManager manager) throws org.eclipse.core.runtime.CoreException {
+        // EDT notifies synchronously on the reload caller only after installing the list.
+        // Its shared getLoadStatus() may already describe another caller's refresh.
+        Thread caller=Thread.currentThread();
+        var listener=new IInfobaseChangeListener() {
+            boolean confirmed;
+            public void infobasesReloaded(List<com._1c.g5.v8.dt.platform.services.model.Section> sections) {
+                if(Thread.currentThread()==caller)confirmed=true;
+            }
+            public void sectionAdded(com._1c.g5.v8.dt.platform.services.model.Section section) {}
+        };
+        manager.addInfobaseChangeListener(listener);
+        try {
+            manager.reload(new org.eclipse.core.runtime.NullProgressMonitor());
+            if(!listener.confirmed)throw new IllegalStateException("EDT did not confirm reloading the registered infobase list");
+        } finally {
+            manager.removeInfobaseChangeListener(listener);
+        }
     }
     private InfobaseReference registered(String uuid){
         UUID id;try{id=UUID.fromString(uuid);}catch(Exception e){throw new IllegalArgumentException("Invalid base_uuid");}

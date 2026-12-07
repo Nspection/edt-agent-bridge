@@ -8,7 +8,7 @@ import com.google.gson.*;
 /** Durable association-only claims. An interrupted SDK change is never automatically repeated. */
 public final class InfobaseBindingService {
     public interface Gateway {
-        default int refreshRegistrations() throws Exception {
+        default void refreshRegistrations() throws Exception {
             throw new UnsupportedOperationException("Registration refresh unavailable");
         }
         Map<String,Object> describe(String project,String uuid)throws Exception;
@@ -38,8 +38,8 @@ public final class InfobaseBindingService {
     }
     public Map<String,Object> refreshRegistrations() throws Exception {
         synchronized(CLAIM_LOCK){
-            int severity=gateway.refreshRegistrations();
-            return Map.of("state","refreshed","load_severity",severity,"database_started",false,"configuration_updated",false);
+            gateway.refreshRegistrations();
+            return Map.of("state","refreshed","database_started",false,"configuration_updated",false);
         }
     }
     public Map<String,Object> preview(Map<String,Object>a)throws Exception{

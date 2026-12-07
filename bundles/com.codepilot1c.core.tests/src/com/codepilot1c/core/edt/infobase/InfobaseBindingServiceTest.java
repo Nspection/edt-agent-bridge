@@ -4,6 +4,7 @@ import org.junit.*;
 import org.junit.rules.TemporaryFolder;
 import static org.junit.Assert.*;
 import java.util.*;
+import com._1c.g5.v8.dt.platform.services.core.infobases.*;
 import java.nio.file.*;
 public class InfobaseBindingServiceTest {
  @Rule public TemporaryFolder temp=new TemporaryFolder();
@@ -13,7 +14,7 @@ public class InfobaseBindingServiceTest {
   int binds;boolean fail,lie;Map<String,Object> state=new LinkedHashMap<>(Map.of("project","Project","project_path","D:/existing/project","context",List.of(List.of(true,"branch85")),"base_uuid",UUID,"base_name","Existing outside home","target_identity_sha256","target","owners",List.of(),"primary_uuid","","associated",false));
   public Map<String,Object> describe(String p,String id){if(!UUID.equals(id))throw new IllegalArgumentException("REGISTERED_BASE_NOT_FOUND");return new LinkedHashMap<>(state);}
   int refreshes;
-  public int refreshRegistrations(){refreshes++;return 0;}
+  public void refreshRegistrations(){refreshes++;}
   public List<Map<String,Object>> list(String f,int o,int l){return List.of(Map.of("base_uuid",UUID,"name","Existing"));}
   public Map<String,Object> bind(String p,String id,Map<String,Object> expected,boolean primary){binds++;state.put("associated",true);state.put("owners",List.of("Project"));if(primary)state.put("primary_uuid",UUID);if(fail)throw new IllegalStateException("simulated partial SDK failure");if(lie)state.put("context",List.of(List.of(true,"another-branch")));return new LinkedHashMap<>(state);}
  }
@@ -25,11 +26,29 @@ public class InfobaseBindingServiceTest {
   assertEquals("refreshed",result.get("state"));assertEquals(1,gateway.refreshes);assertEquals(0,gateway.binds);
   assertFalse(Files.exists(root));
  }
- @Test public void nativeLoadErrorsAndCancellationCannotReportSuccess(){
-  var status=org.eclipse.core.runtime.Status.CANCEL_STATUS;
-  assertThrows(IllegalStateException.class,()->RegisteredInfobaseGateway.requireLoaded(status));
-  assertThrows(IllegalStateException.class,()->RegisteredInfobaseGateway.requireLoaded(org.eclipse.core.runtime.Status.error("failure")));
-  assertEquals(0,RegisteredInfobaseGateway.requireLoaded(org.eclipse.core.runtime.Status.OK_STATUS));
+ @Test public void refreshRequiresOwnReloadEventAndAlwaysUnsubscribes() throws Exception {
+  for(boolean successful:List.of(false,true)){
+   var observed=new java.util.concurrent.atomic.AtomicReference<IInfobaseChangeListener>();
+   var manager=(IInfobaseManager)java.lang.reflect.Proxy.newProxyInstance(IInfobaseManager.class.getClassLoader(),
+       new Class<?>[]{IInfobaseManager.class},(proxy,method,args)->{
+        switch(method.getName()){
+         case "addInfobaseChangeListener" -> assertTrue(observed.compareAndSet(null,(IInfobaseChangeListener)args[0]));
+         case "removeInfobaseChangeListener" -> assertTrue(observed.compareAndSet((IInfobaseChangeListener)args[0],null));
+         case "reload" -> {
+          var listener=observed.get();
+          Thread other=new Thread(()->listener.infobasesReloaded(List.of()));
+          other.start();other.join();
+          listener.sectionAdded(null);
+          if(successful)listener.infobasesReloaded(List.of());
+         }
+         default -> throw new AssertionError(method);
+        }
+        return null;
+       });
+   if(successful)RegisteredInfobaseGateway.reloadRegistrations(manager);
+   else assertThrows(IllegalStateException.class,()->RegisteredInfobaseGateway.reloadRegistrations(manager));
+   assertNull(observed.get());
+  }
  }
  @Test public void previewDoesNotBindStartOrUpdate()throws Exception{var p=service.preview(args());assertEquals(0,gateway.binds);assertEquals(false,p.get("configuration_updated"));assertEquals(false,p.get("database_started"));assertEquals(true,p.get("credentials_preserved"));}
  @Test public void newAssociationRequiresFirstFullButExistingAssociationDoesNotRenewIt()throws Exception{
