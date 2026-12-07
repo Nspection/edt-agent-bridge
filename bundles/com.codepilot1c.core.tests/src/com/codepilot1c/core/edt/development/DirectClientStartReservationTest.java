@@ -39,4 +39,59 @@ public class DirectClientStartReservationTest {
  @Test public void storedFieldsCannotLeakArbitraryErrorsOrCredentials()throws Exception {
   Path root=tmp.newFolder().toPath();for(int i=0;i<4;i++){var p=stopped(root,i);Files.writeString(p.resolve("client.json"),"{\"client_id\":\""+p.getFileName()+"\",\"state\":\"SECRET_PASSWORD\",\"password\":\"SECRET_PASSWORD\"}");}var e=assertThrows(DirectClientStartReservation.CapacityBlocked.class,()->DirectClientStartReservation.reserve(root));assertFalse(PythonEnvironmentService.JSON.toJson(e.result()).contains("SECRET_PASSWORD"));
  }
+ @Test public void preflightTracksStageUntilCommitWithoutCreatingClientReceipt() throws Exception {
+  Path root=tmp.newFolder().toPath();
+  try(var slot=DirectClientStartReservation.reserve(root)){
+   Path folder=root.resolve(slot.id());
+   var first=DirectClientStartReservation.preflight(folder);
+   assertEquals("starting",first.get("state"));
+   assertEquals(slot.id(),first.get("client_id"));
+   assertEquals(false,first.get("process_started"));
+   slot.phase("selecting_python");
+   var next=DirectClientStartReservation.preflight(folder);
+   assertEquals("selecting_python",next.get("startup_phase"));
+   assertTrue((long)next.get("phase_started_at_ms")>=(long)first.get("phase_started_at_ms"));
+   assertFalse(Files.exists(folder.resolve("client.json")));
+   Files.writeString(folder.resolve("client.json"),"{}");
+   slot.commit();
+   assertNull(DirectClientStartReservation.preflight(folder));
+  }
+ }
+
+ @Test public void failedPreflightDropsLiveStatusAndReleasesSlot() throws Exception {
+  Path root=tmp.newFolder().toPath();Path folder;
+  try(var slot=DirectClientStartReservation.reserve(root)){
+   folder=root.resolve(slot.id());
+   assertNotNull(DirectClientStartReservation.preflight(folder));
+  }
+  assertNull(DirectClientStartReservation.preflight(folder));
+  assertFalse(Files.exists(folder));
+ }
+ @Test public void nestedReservationKeepsParentProgressAndJobIdPrivate() throws Exception {
+  var jobs=com.codepilot1c.core.tools.workspace.BackgroundJobRegistry.getInstance();
+  Path root=tmp.newFolder().toPath();
+  var done=new CompletableFuture<Map<String,Object>>();
+  String parent=jobs.startJob("nested-start-test",sink->{
+   sink.accept(Map.of("stage","parent_preparation"));
+   try(var slot=DirectClientStartReservation.reserve(root)){
+    slot.phase("checking_synchronization");
+    done.complete(DirectClientStartReservation.preflight(root.resolve(slot.id())));
+   }
+   return "{}";
+  });
+  assertFalse(done.get(5,TimeUnit.SECONDS).containsKey("job_id"));
+  assertEquals(Map.of("stage","parent_preparation"),jobs.getProgress(parent));
+ }
+ @Test public void terminalStopKeepsLastKnownProcessEvidence() {
+  for(String end:List.of("stopped","cleaned")){
+   var before=DirectTestClientService.terminalProgress(Map.of("stage","preparing_worker","process_started",false),end);
+   assertEquals(end,before.get("startup_phase"));
+   assertEquals("preparing_worker",before.get("last_startup_phase"));
+   assertEquals(false,before.get("process_started"));
+   var uncertain=DirectTestClientService.terminalProgress(Map.of("stage","launching_process","process_launch_state","dispatching"),end);
+   assertFalse(uncertain.containsKey("process_started"));
+   var after=DirectTestClientService.terminalProgress(Map.of("stage","waiting_for_ui","process_started",true),end);
+   assertEquals(true,after.get("process_started"));
+  }
+ }
 }
