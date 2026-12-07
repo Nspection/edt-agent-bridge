@@ -9,6 +9,29 @@ import com.codepilot1c.core.edt.runtime.EdtRuntimeGateway;
 /** Association-only access to existing EDT registrations. No filesystem path admission bypass. */
 public final class RegisteredInfobaseGateway extends NativeInfobaseGateway implements InfobaseBindingService.Gateway {
     private final EdtRuntimeGateway access=new EdtRuntimeGateway();
+    @Override public void refreshRegistrations() throws Exception {
+        reloadRegistrations(access.getInfobaseManager());
+    }
+
+    static void reloadRegistrations(IInfobaseManager manager) throws org.eclipse.core.runtime.CoreException {
+        // EDT notifies synchronously on the reload caller only after installing the list.
+        // Its shared getLoadStatus() may already describe another caller's refresh.
+        Thread caller=Thread.currentThread();
+        var listener=new IInfobaseChangeListener() {
+            boolean confirmed;
+            public void infobasesReloaded(List<com._1c.g5.v8.dt.platform.services.model.Section> sections) {
+                if(Thread.currentThread()==caller)confirmed=true;
+            }
+            public void sectionAdded(com._1c.g5.v8.dt.platform.services.model.Section section) {}
+        };
+        manager.addInfobaseChangeListener(listener);
+        try {
+            manager.reload(new org.eclipse.core.runtime.NullProgressMonitor());
+            if(!listener.confirmed)throw new IllegalStateException("EDT did not confirm reloading the registered infobase list");
+        } finally {
+            manager.removeInfobaseChangeListener(listener);
+        }
+    }
     private InfobaseReference registered(String uuid){
         UUID id;try{id=UUID.fromString(uuid);}catch(Exception e){throw new IllegalArgumentException("Invalid base_uuid");}
         var ref=access.getInfobaseManager().findInfobaseByUuid(id).orElseThrow(()->new IllegalArgumentException("REGISTERED_BASE_NOT_FOUND"));
