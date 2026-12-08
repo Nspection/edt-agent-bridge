@@ -31,7 +31,7 @@ public final class BridgeCheckRules {
     private static final Map<String,Provider> built = new LinkedHashMap<>();
     private static final Map<String,DynamicRule> rules = new LinkedHashMap<>();
     private static final Map<String,String> loadProblems = new LinkedHashMap<>();
-    private static String stateBackup;
+    private static String sessionBackup;
 
     private static final class Provider implements ICheckProvider {
         private final DynamicRule rule;
@@ -71,6 +71,7 @@ public final class BridgeCheckRules {
         rules.clear();
         built.clear();
         loadProblems.clear();
+        DynamicRuleStore.cleanupBackups(file());
         try {
             if (Files.exists(file())) {
                 var loaded = DynamicRuleStore.parse(Files.readString(file()));
@@ -80,6 +81,12 @@ public final class BridgeCheckRules {
         } catch (IOException | RuntimeException unreadable) {
             // An unreadable state file must not disable the mechanism or the management actions.
             loadProblems.put("#file", "Cannot read dynamic-checks.json: " + unreadable);
+        }
+        if (!loadProblems.isEmpty()) {
+            var detail = new StringBuilder();
+            loadProblems.forEach((code, reason) -> detail.append(code).append(": ").append(reason).append("; "));
+            VibeCorePlugin.logError("Cannot read dynamic check definitions",
+                    new IllegalStateException(detail.toString()));
         }
         problems.putAll(installIsolated(List.copyOf(rules.values()), rule -> {
             var provider = new Provider(rule, new ICheckProvider.CheckInfo(OWNER, CATEGORY, build(rule)));
@@ -152,10 +159,17 @@ public final class BridgeCheckRules {
                 new IllegalStateException("Code shared by another contributor"));
     }
 
+    /**
+     * Writes the definitions. Unreadable previous content is copied once per EDT session, and a
+     * successful write resolves the read diagnostics: {@code load_problems}/{@code state_backup} are
+     * not reported after the file is valid again (issue #143 review defect D2).
+     */
     private static Path save(Map<String,DynamicRule> next) throws IOException {
         String problem = loadProblems.isEmpty() ? null : String.join("; ", loadProblems.values());
-        Path backup = DynamicRuleStore.save(file(), next.values(), problem);
-        if (backup != null) stateBackup = backup.toString();
+        boolean copy = problem != null && sessionBackup == null;
+        Path backup = DynamicRuleStore.save(file(), next.values(), copy ? problem : null);
+        if (backup != null) sessionBackup = backup.toString();
+        loadProblems.clear();
         return backup;
     }
 
@@ -206,17 +220,22 @@ public final class BridgeCheckRules {
                 }
             }
             result.put("compiler",DynamicChecks.compilerName());
+            var compile = new LinkedHashMap<String,Object>();
+            String cacheState = DynamicChecks.cacheState(code);
+            if (cacheState != null) compile.put("cache",cacheState);
+            compile.put("loaders_created",com.codepilot1c.core.edt.development.dynamic.CheckLogicLoader.created());
+            result.put("compile",compile);
             var classpath = new LinkedHashMap<String,Object>();
             classpath.put("entries",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.entries().size());
             classpath.put("install",String.valueOf(com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.install()));
             classpath.put("install_source",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.installSource());
             classpath.put("configuration",String.valueOf(com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.configuration()));
+            classpath.put("unresolved",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.unresolved());
             if (com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.problem() != null)
                 classpath.put("problem",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.problem());
             result.put("classpath",classpath);
             result.put("spi_version",com.codepilot1c.core.edt.development.dynamic.spi.CheckLogic.SPI_VERSION);
             if (!loadProblems.isEmpty()) result.put("load_problems",new LinkedHashMap<>(loadProblems));
-            if (stateBackup != null) result.put("state_backup",stateBackup);
             boolean applicable = repo.getCheckUids().getOrDefault(dt,Set.of()).contains(uid);
             result.put("registered",running != null);
             result.put("project_applicable",applicable);
@@ -280,7 +299,7 @@ public final class BridgeCheckRules {
         if (action.equals("rule_delete")) {
             requireKeys(args,"action","project","code","contributor_id");
             next.remove(code);
-            save(next);
+            Path backup = save(next);
             var removed = built.remove(code);
             rules.clear();
             rules.putAll(next);
@@ -289,7 +308,10 @@ public final class BridgeCheckRules {
             failures.get(repo).remove(code);
             result.put("scope","workspace");
             result.put("deleted",true);
-            result.put("status","applied");
+            if (backup != null) result.put("state_backup",backup.toString());
+            // EDT keeps removed checks in running executors until restart, so deletion is not final.
+            result.put("status","restart_required");
+            result.put("reason","The definition and its source are removed; running check executors stop using it after a restart");
             return result;
         }
         Set<String> allowed = Set.of("action","project","code","contributor_id","description","message","kind",
@@ -305,7 +327,7 @@ public final class BridgeCheckRules {
         // Strict validation before persisting: a rule that does not compile is reported and not stored.
         var check = build(definition);
         next.put(code,definition);
-        save(next);
+        Path backup = save(next);
         var previous = built.remove(code);
         var installed = registered.get(repo);
         if (previous != null && installed != null) {
@@ -336,7 +358,7 @@ public final class BridgeCheckRules {
             status.put("status","restart_required");
             status.put("reason",describe(notApplied));
         }
-        if (stateBackup != null) result.put("state_backup",stateBackup);
+        if (backup != null) result.put("state_backup",backup.toString());
         result.put("definition",definition);
         result.putAll(status);
         return result;

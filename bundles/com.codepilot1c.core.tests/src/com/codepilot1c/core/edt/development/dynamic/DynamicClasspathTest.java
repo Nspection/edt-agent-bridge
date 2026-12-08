@@ -55,7 +55,9 @@ public class DynamicClasspathTest {
                 "missing,1.0.0,plugins/absent.jar,4,false");
         var entries = DynamicClasspath.entries(install, configuration);
         assertEquals(List.of(pool.toAbsolutePath().toString(), local.toAbsolutePath().toString()), entries);
-        assertNull(DynamicClasspath.problem());
+        assertNotNull("a missing descriptor entry must be visible", DynamicClasspath.problem());
+        assertTrue(DynamicClasspath.problem(), DynamicClasspath.problem().contains("1 bundle descriptor entries"));
+        assertEquals(1, DynamicClasspath.unresolved());
     }
 
     @Test
@@ -99,6 +101,22 @@ public class DynamicClasspathTest {
                 DynamicClasspath.fromLauncher("C:/other/plugins/whatever.jar" + java.io.File.pathSeparator
                         + launcher.toUri()));
         assertNull(DynamicClasspath.fromLauncher("C:/other/plugins/whatever.jar"));
+    }
+
+    @Test
+    public void mixedDescriptorReportsTheWinningBaseAndUnresolvedEntries() throws Exception {
+        Path absolute = jar("plugins/absolute_1.0.0.jar");
+        layout("absolute,1.0.0," + absolute.toUri() + ",4,false",
+                "missing,1.0.0,plugins/absent.jar,4,false",
+                "unsupported,1.0.0,platform:/base/plugins/x.jar,4,false");
+        var resolution = DynamicClasspath.resolve(install, configuration);
+        assertEquals(1, resolution.entries().size());
+        assertEquals(1, resolution.unresolved());
+        assertEquals(List.of(absolute.toAbsolutePath().toString()), resolution.entries());
+        assertEquals(1, DynamicClasspath.entries(install, configuration).size());
+        assertEquals(install.toAbsolutePath().normalize(), DynamicClasspath.install());
+        assertEquals(1, DynamicClasspath.unresolved());
+        assertTrue(DynamicClasspath.problem(), DynamicClasspath.problem().contains("not resolved"));
     }
 
     @Test

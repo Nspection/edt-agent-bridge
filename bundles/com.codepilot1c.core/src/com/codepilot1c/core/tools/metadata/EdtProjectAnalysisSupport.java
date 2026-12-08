@@ -129,9 +129,8 @@ public final class EdtProjectAnalysisSupport {
         int infos = 0;
 
         try {
-            IMarker[] markers = project.findMarkers(IMarker.PROBLEM, true, IResource.DEPTH_INFINITE);
-            for (IMarker marker : markers) {
-                int severity = marker.getAttribute(IMarker.SEVERITY, IMarker.SEVERITY_INFO);
+            for (var problem : com.codepilot1c.core.diagnostics.ProjectMarkers.readProject(project)) {
+                int severity = problem.severity();
                 if (severity == IMarker.SEVERITY_ERROR) {
                     errors++;
                 } else if (severity == IMarker.SEVERITY_WARNING) {
@@ -140,17 +139,19 @@ public final class EdtProjectAnalysisSupport {
                     infos++;
                 }
                 JsonObject item = new JsonObject();
-                item.addProperty("severity", severityName(severity)); //$NON-NLS-1$
-                item.addProperty("message", marker.getAttribute(IMarker.MESSAGE, "")); //$NON-NLS-1$ //$NON-NLS-2$
-                item.addProperty("path", marker.getResource() != null ? marker.getResource().getFullPath().toString() : ""); //$NON-NLS-1$ //$NON-NLS-2$
-                item.addProperty("line", marker.getAttribute(IMarker.LINE_NUMBER, -1)); //$NON-NLS-1$
-                item.addProperty("marker_type", marker.getType());
-                var identity=com.codepilot1c.core.diagnostics.DiagnosticStandards.markerIdentity(marker);
-                identity.forEach((key,value)->item.addProperty(key,String.valueOf(value)));
+                item.addProperty("severity", problem.severityName()); //$NON-NLS-1$
+                item.addProperty("message", problem.message()); //$NON-NLS-1$
+                item.addProperty("path", problem.fullPath()); //$NON-NLS-1$
+                item.addProperty("line", problem.line()); //$NON-NLS-1$
+                item.addProperty("marker_type", problem.markerType());
+                item.addProperty("diagnostic_source", "edt"); //$NON-NLS-1$ //$NON-NLS-2$
+                if (problem.checkId() != null && !problem.checkId().isEmpty()) item.addProperty("check_id", problem.checkId()); //$NON-NLS-1$
+                if (problem.contributorId() != null) item.addProperty("contributor_id", problem.contributorId()); //$NON-NLS-1$
+                if (problem.nativeSeverity() != null) item.addProperty("native_severity", problem.nativeSeverity()); //$NON-NLS-1$
                 if(item.has("check_id")&&edtCodes.containsKey(item.get("check_id").getAsString()))item.addProperty("diagnostic_code",edtCodes.get(item.get("check_id").getAsString())); //$NON-NLS-1$
                 problems.add(item);
             }
-        } catch (CoreException e) {
+        } catch (RuntimeException e) {
             throw new EdtToolException(EdtToolErrorCode.EDT_SERVICE_UNAVAILABLE,
                     "Failed to read project problem markers: " + e.getMessage(), e); //$NON-NLS-1$
         }

@@ -19,11 +19,15 @@ public final class CheckLogicLoader extends ClassLoader {
         registerAsParallelCapable();
     }
 
+    private static final java.util.concurrent.atomic.AtomicLong CREATED =
+            new java.util.concurrent.atomic.AtomicLong();
+
     private final Map<String, byte[]> classes;
 
     public CheckLogicLoader(Map<String, byte[]> classes, ClassLoader parent) {
         super("dynamic-check", parent);
         this.classes = Map.copyOf(classes);
+        CREATED.incrementAndGet();
     }
 
     @Override
@@ -44,6 +48,15 @@ public final class CheckLogicLoader extends ClassLoader {
             if (resolve) resolveClass(loaded);
             return loaded;
         }
+    }
+
+    /**
+     * Class loaders created since EDT started. Every rule update loads a new class into a new loader,
+     * and EDT keeps the previous check instances until restart (review defect D7): the counter makes the
+     * cost observable instead of hidden.
+     */
+    public static long created() {
+        return CREATED.get();
     }
 
     /** Verification failure of a compiled rule; the message is shown by {@code rule_status}. */

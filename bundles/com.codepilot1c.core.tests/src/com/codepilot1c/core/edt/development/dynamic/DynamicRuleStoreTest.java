@@ -92,6 +92,22 @@ public class DynamicRuleStoreTest {
         }
     }
 
+    @Test public void staleCorruptCopiesAreRemovedOnStartup() throws Exception {
+        Path target = folder.getRoot().toPath().resolve("state").resolve("dynamic-checks.json");
+        Files.createDirectories(target.getParent());
+        Files.writeString(target, "[]", StandardCharsets.UTF_8);
+        Path first = target.resolveSibling("dynamic-checks.json.corrupt-1");
+        Path second = target.resolveSibling("dynamic-checks.json.corrupt-2");
+        Path foreign = target.resolveSibling("other.json");
+        Files.writeString(first, "old", StandardCharsets.UTF_8);
+        Files.writeString(second, "older", StandardCharsets.UTF_8);
+        Files.writeString(foreign, "keep", StandardCharsets.UTF_8);
+        assertEquals(2, DynamicRuleStore.cleanupBackups(target).size());
+        assertFalse(Files.exists(first));
+        assertFalse(Files.exists(second));
+        assertTrue("unrelated files must survive", Files.exists(foreign));
+    }
+
     @Test public void unreadableContentIsBackedUpBeforeRewrite() throws Exception {
         Path target = folder.getRoot().toPath().resolve("dynamic-checks.json");
         Files.writeString(target, "[{\"code\":\"broken\",\"kind\":\"unknown\"", StandardCharsets.UTF_8);

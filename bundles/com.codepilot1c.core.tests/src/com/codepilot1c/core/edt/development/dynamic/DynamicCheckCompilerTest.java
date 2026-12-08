@@ -183,6 +183,18 @@ public class DynamicCheckCompilerTest {
         assertEquals(List.of("calls=1"), secondIssues);
     }
 
+    @Test public void compilerSelectionUsesOneDecisionTable() {
+        assertEquals(DynamicChecks.Compiler.JAVAC, DynamicChecks.select(true, true, ""));
+        assertEquals(DynamicChecks.Compiler.ECJ, DynamicChecks.select(false, true, ""));
+        assertEquals("a forced ECJ that is missing falls back to javac",
+                DynamicChecks.Compiler.JAVAC, DynamicChecks.select(true, false, "ecj"));
+        assertEquals("a forced javac without jdk.compiler still compiles through ECJ",
+                DynamicChecks.Compiler.ECJ, DynamicChecks.select(false, true, "javac"));
+        assertEquals("a forced ECJ is honoured while javac is also available",
+                DynamicChecks.Compiler.ECJ, DynamicChecks.select(true, true, "ecj"));
+        assertEquals(DynamicChecks.Compiler.NONE, DynamicChecks.select(false, false, ""));
+    }
+
     @Test public void ecjFallbackCompilesWhenJavacIsDisabled() throws Exception {
         assertTrue("ECJ batch compiler must be on the verification class path", EcjSourceCompiler.available());
         System.setProperty(DynamicChecks.COMPILER_PROPERTY, "ecj");

@@ -33,21 +33,17 @@ public class DiagnosticsResourceProvider implements IMcpResourceProvider {
         StringBuilder sb = new StringBuilder();
         sb.append("[\n"); //$NON-NLS-1$
         try {
-            IMarker[] markers = ResourcesPlugin.getWorkspace().getRoot().findMarkers(
-                IMarker.PROBLEM,
-                true,
-                IResource.DEPTH_INFINITE
-            );
-            int limit = Math.min(markers.length, 1000);
+            var problems = com.codepilot1c.core.diagnostics.ProjectMarkers.read(ResourcesPlugin.getWorkspace().getRoot());
+            int limit = Math.min(problems.size(), 1000);
             for (int i = 0; i < limit; i++) {
-                IMarker m = markers[i];
+                var problem = problems.get(i);
                 if (i > 0) {
                     sb.append(",\n"); //$NON-NLS-1$
                 }
-                String path = m.getResource() != null ? m.getResource().getFullPath().toString() : ""; //$NON-NLS-1$
-                int severity = m.getAttribute(IMarker.SEVERITY, IMarker.SEVERITY_INFO);
-                int line = m.getAttribute(IMarker.LINE_NUMBER, -1);
-                String message = escape(m.getAttribute(IMarker.MESSAGE, "")); //$NON-NLS-1$
+                String path = problem.fullPath();
+                int severity = problem.severity();
+                int line = problem.line();
+                String message = escape(problem.message());
                 sb.append("  {\"path\":\"").append(escape(path)).append("\",\"severity\":") //$NON-NLS-1$ //$NON-NLS-2$
                     .append(severity)
                     .append(",\"line\":").append(line) //$NON-NLS-1$

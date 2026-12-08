@@ -108,6 +108,28 @@ public final class DynamicRuleStore {
         return backup;
     }
 
+    /** Removes corrupt copies of the previous EDT session; returns the deleted paths. */
+    public static List<String> cleanupBackups(Path target) {
+        var deleted = new ArrayList<String>();
+        Path parent = target.toAbsolutePath().getParent();
+        if (parent == null || !Files.isDirectory(parent)) return deleted;
+        String prefix = target.getFileName().toString() + ".corrupt-";
+        try (var files = Files.list(parent)) {
+            for (Path candidate : files.toList()) {
+                if (!candidate.getFileName().toString().startsWith(prefix)) continue;
+                try {
+                    Files.deleteIfExists(candidate);
+                    deleted.add(candidate.toString());
+                } catch (IOException busy) {
+                    // A stale copy that cannot be removed must not block EDT startup.
+                }
+            }
+        } catch (IOException unreadable) {
+            return deleted;
+        }
+        return deleted;
+    }
+
     private static String shortMessage(Throwable error) {
         String message = error.getMessage();
         return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;

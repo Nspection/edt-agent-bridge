@@ -34,54 +34,89 @@ public final class DynamicClasspath {
     private static final java.util.Map<Path,String> candidateLabels = new java.util.LinkedHashMap<>();
     private static volatile String problem = "Class path was not resolved";
     private static volatile String source = "unknown";
+    private static volatile Path installBase;
+    private static volatile int unresolvedCount;
 
     private DynamicClasspath() {}
 
     /** Jars and directories of the running installation, in installation order. */
     public static List<String> entries() {
         Path configuration = configuration();
-        List<String> resolved = List.of();
         for (Path candidate : candidateInstalls(configuration)) {
-            resolved = entries(candidate, configuration);
-            if (!resolved.isEmpty()) {
-                source = describe(candidate, configuration);
-                return resolved;
+            Resolution resolution = resolve(candidate, configuration);
+            if (!resolution.entries().isEmpty()) {
+                installBase = candidate;
+                source = label(candidate);
+                unresolvedCount = resolution.unresolved();
+                problem = unresolvedCount > 0
+                        ? unresolvedCount + " bundle descriptor entries were not resolved relative to "
+                                + candidate.toAbsolutePath()
+                        : null;
+                return resolution.entries();
             }
         }
-        return resolved;
+        installBase = null;
+        source = "unknown";
+        unresolvedCount = 0;
+        return List.of();
     }
 
-    /**
-     * Testable form: resolves the descriptor of one installation/configuration pair.
-     */
+    /** Outcome of one descriptor resolution: existing class path entries and skipped descriptor lines. */
+    public record Resolution(List<String> entries, int unresolved) {}
+
+    /** Testable form: resolves the descriptor of one installation/configuration pair. */
     static List<String> entries(Path install, Path configuration) {
+        problem = null;
+        Resolution resolution = resolve(install, configuration);
+        unresolvedCount = resolution.unresolved();
+        if (resolution.entries().isEmpty()) {
+            if (problem == null) problem = "No bundle files of the EDT installation exist relative to " + install
+                    + " (descriptor " + configuration + ")";
+        } else if (resolution.unresolved() > 0) {
+            problem = resolution.unresolved() + " bundle descriptor entries were not resolved relative to " + install;
+        } else {
+            problem = null;
+        }
+        installBase = resolution.entries().isEmpty() ? null : install;
+        return resolution.entries();
+    }
+
+    /** Resolves a descriptor without side effects; never throws. */
+    public static Resolution resolve(Path install, Path configuration) {
+        problem = null;
         var entries = new ArrayList<String>();
         if (install == null || configuration == null) {
             problem = "EDT installation or configuration location is unavailable";
-            return entries;
+            return new Resolution(entries, 0);
         }
         Path descriptor = configuration.resolve(DESCRIPTOR);
         if (!Files.isRegularFile(descriptor)) {
             problem = "EDT bundles descriptor is missing: " + descriptor;
-            return entries;
+            return new Resolution(entries, 0);
         }
+        int unresolved = 0;
         try {
             for (String line : Files.readAllLines(descriptor, StandardCharsets.UTF_8)) {
-                String entry = entry(install, line);
-                if (entry != null && !entries.contains(entry)) entries.add(entry);
+                if (line == null || line.isBlank() || line.startsWith("#")) continue;
+                String[] parts = line.split(",");
+                if (parts.length < 3) continue;
+                Resolution2 location = resolveLocation(install, parts[2].trim());
+                if (location.status() == Status.MISSING) unresolved++;
+                if (location.status() == Status.RESOLVED && !entries.contains(location.path()))
+                    entries.add(location.path());
             }
         } catch (java.io.IOException | RuntimeException unreadable) {
             problem = "EDT bundles descriptor cannot be read: " + descriptor + ": " + unreadable;
-            return entries;
+            return new Resolution(entries, unresolved);
         }
-        if (entries.isEmpty()) {
-            problem = "No bundle files of the EDT installation exist relative to " + install.toAbsolutePath()
-                    + " (descriptor " + descriptor + ")";
-        } else {
-            problem = null;
-        }
-        return entries;
+        return new Resolution(entries, unresolved);
     }
+
+    private enum Status {
+        RESOLVED, MISSING, IGNORED
+    }
+
+    private record Resolution2(Status status, String path) {}
 
     /**
      * Candidate installation directories, most reliable first. Equinox keeps {@code osgi.install.area}
@@ -95,7 +130,8 @@ public final class DynamicClasspath {
         add(candidates, fileLocation(System.getProperty("osgi.install.area")), "osgi.install.area");
         try {
             var location = Platform.getInstallLocation();
-            if (location != null && location.getURL() != null) add(candidates, Path.of(location.getURL().toURI()), "install.location");
+            if (location != null && location.getURL() != null)
+                add(candidates, Path.of(location.getURL().toURI()), "install.location");
         } catch (RuntimeException | java.net.URISyntaxException | LinkageError unavailable) {
             // Next candidate.
         }
@@ -107,8 +143,8 @@ public final class DynamicClasspath {
                 if (text.startsWith("jar:")) text = text.substring("jar:".length());
                 int separator = text.indexOf("!/");
                 if (separator > 0) text = text.substring(0, separator);
-                add(candidates, fromLauncher("file:".equals(text.substring(0, Math.min(5, text.length()))) ? text
-                        : "file:" + text), "launcher.bundle");
+                if (!text.regionMatches(true, 0, "file:", 0, "file:".length())) text = "file:" + text;
+                add(candidates, fromLauncher(text), "launcher.bundle");
             }
         } catch (RuntimeException | LinkageError unavailable) {
             // Next candidate.
@@ -149,11 +185,9 @@ public final class DynamicClasspath {
         return null;
     }
 
-    private static String describe(Path install, Path configuration) {
-        for (Path candidate : candidateLabels.keySet()) {
-            if (candidate.equals(install.toAbsolutePath().normalize())) return candidateLabels.get(candidate);
-        }
-        return install.toString();
+    private static String label(Path install) {
+        String name = candidateLabels.get(install);
+        return name == null ? install.toString() : name;
     }
 
     /** Resolves one descriptor line; {@code null} when the entry is malformed or does not exist. */
@@ -165,9 +199,14 @@ public final class DynamicClasspath {
     }
 
     static String location(Path install, String value) {
-        if (value == null || value.isBlank()) return null;
+        Resolution2 resolved = resolveLocation(install, value);
+        return resolved.status() == Status.RESOLVED ? resolved.path() : null;
+    }
+
+    private static Resolution2 resolveLocation(Path install, String value) {
+        if (value == null || value.isBlank()) return new Resolution2(Status.IGNORED, null);
         if (value.startsWith(REFERENCE)) value = value.substring(REFERENCE.length()).trim();
-        if (value.isBlank() || value.startsWith("platform:")) return null;
+        if (value.isBlank() || value.startsWith("platform:")) return new Resolution2(Status.IGNORED, null);
         try {
             Path candidate;
             if (value.regionMatches(true, 0, "file:", 0, "file:".length())) {
@@ -182,9 +221,11 @@ public final class DynamicClasspath {
                 candidate = raw.isAbsolute() ? raw : install.resolve(raw);
             }
             candidate = candidate.normalize();
-            return Files.exists(candidate) ? candidate.toAbsolutePath().toString() : null;
+            return Files.exists(candidate)
+                    ? new Resolution2(Status.RESOLVED, candidate.toAbsolutePath().toString())
+                    : new Resolution2(Status.MISSING, null);
         } catch (IllegalArgumentException malformed) {
-            return null;
+            return new Resolution2(Status.MISSING, null);
         }
     }
 
@@ -192,10 +233,14 @@ public final class DynamicClasspath {
         return value.startsWith("/") || value.startsWith("\\\\") || value.matches("^[A-Za-z]:[\\\\/].*");
     }
 
-    /** Installation directory that resolves the descriptor, for diagnostics. */
+    /** Installation directory that actually resolved the descriptor, for diagnostics. */
     public static Path install() {
-        List<Path> candidates = candidateInstalls(configuration());
-        return candidates.isEmpty() ? null : candidates.get(0);
+        return installBase;
+    }
+
+    /** Descriptor entries that could not be resolved by the winning installation. */
+    public static int unresolved() {
+        return unresolvedCount;
     }
 
     /** Which source produced the resolved installation directory. */
