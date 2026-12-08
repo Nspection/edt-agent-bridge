@@ -195,7 +195,7 @@ public class DynamicCheckCompilerTest {
         assertEquals(DynamicChecks.Compiler.NONE, DynamicChecks.select(false, false, ""));
     }
 
-    @Test public void ecjFallbackCompilesWhenJavacIsDisabled() throws Exception {
+    @Test public void ecjFallbackPreservesUtf8RuleMessages() throws Exception {
         assertTrue("ECJ batch compiler must be on the verification class path", EcjSourceCompiler.available());
         System.setProperty(DynamicChecks.COMPILER_PROPERTY, "ecj");
         try {
@@ -207,7 +207,7 @@ public class DynamicCheckCompilerTest {
             module.getStatements().add(BslFactory.eINSTANCE.createGotoStatement());
             var issues = new ArrayList<String>();
             logic.evaluate(context(module, Map.of()), sink(issues));
-            assertEquals(1, issues.size());
+            assertEquals(List.of("Метка не объявлена: ссылка пуста"), issues);
         } finally {
             System.clearProperty(DynamicChecks.COMPILER_PROPERTY);
         }

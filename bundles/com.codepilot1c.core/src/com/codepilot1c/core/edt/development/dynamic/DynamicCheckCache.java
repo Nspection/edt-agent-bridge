@@ -31,6 +31,10 @@ final class DynamicCheckCache {
             var digest = MessageDigest.getInstance("SHA-256");
             String material = source + "\n|spi=" + com.codepilot1c.core.edt.development.dynamic.spi.CheckLogic.SPI_VERSION
                     + "|compiler=" + compiler;
+            if ("ecj".equals(compiler)) {
+                // Discard classes compiled before ECJ explicitly decoded its UTF-8 sources.
+                material += "|encoding=UTF-8";
+            }
             return HexFormat.of().formatHex(digest.digest(material.getBytes(StandardCharsets.UTF_8)));
         } catch (java.security.NoSuchAlgorithmException unavailable) {
             return null;

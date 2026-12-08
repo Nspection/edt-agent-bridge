@@ -70,7 +70,8 @@ final class EcjSourceCompiler {
             var compile = main.getMethod("compile", String.class, PrintWriter.class, PrintWriter.class);
             var out = new StringWriter();
             var err = new StringWriter();
-            String commandLine = "-source 17 -target 17 -proc:none -nowarn -g -d \"" + output + "\" -classpath \""
+            String commandLine = "-source 17 -target 17 -encoding " + StandardCharsets.UTF_8.name()
+                    + " -proc:none -nowarn -g -d \"" + output + "\" -classpath \""
                     + String.join(java.io.File.pathSeparator, classpath) + "\" \"" + file + "\"";
             Object ok = compile.invoke(null, commandLine, new PrintWriter(out), new PrintWriter(err));
             if (!Boolean.TRUE.equals(ok)) {

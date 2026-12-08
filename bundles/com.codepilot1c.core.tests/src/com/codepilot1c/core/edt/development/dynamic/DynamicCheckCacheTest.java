@@ -3,12 +3,16 @@ package com.codepilot1c.core.edt.development.dynamic;
 
 import static org.junit.Assert.*;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.Map;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import com.codepilot1c.core.edt.development.dynamic.spi.CheckLogic;
 
 /** Compiled-class cache used to keep EDT startup independent of the number of rules (defect D6). */
 public class DynamicCheckCacheTest {
@@ -26,6 +30,17 @@ public class DynamicCheckCacheTest {
         assertNotEquals(base, DynamicCheckCache.key("class Logic { }", "javac"));
         assertNotNull(base);
         assertEquals(64, base.length());
+    }
+
+    @Test public void utf8EncodingInvalidatesOnlyLegacyEcjKeys() throws Exception {
+        String source = "class Logic {}";
+        String legacyPrefix = source + "\n|spi=" + CheckLogic.SPI_VERSION + "|compiler=";
+        var digest = MessageDigest.getInstance("SHA-256");
+        var hex = HexFormat.of();
+        assertNotEquals(hex.formatHex(digest.digest((legacyPrefix + "ecj").getBytes(StandardCharsets.UTF_8))),
+                DynamicCheckCache.key(source, "ecj"));
+        assertEquals(hex.formatHex(digest.digest((legacyPrefix + "javac").getBytes(StandardCharsets.UTF_8))),
+                DynamicCheckCache.key(source, "javac"));
     }
 
     @Test public void storesAndLoadsCompiledClasses() throws Exception {
