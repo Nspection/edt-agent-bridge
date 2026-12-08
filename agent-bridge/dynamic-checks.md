@@ -1,19 +1,119 @@
 # Правила проверок EDT через MCP
 
-Откройте контракт операции `edt_check` через `edt.help`. Все действия принимают имя открытого проекта EDT в поле `project`. Определения правил хранятся в рабочей области EDT. Параметры, уровень и флаг включения принадлежат активному профилю конкретного проекта.
+Откройте контракт операции `edt_check` через `edt.help`. Все действия принимают имя открытого проекта EDT в поле `project`. Определения правил хранятся в рабочей области EDT (`<workspace>/.metadata/.plugins/com.codepilot1c.core/dynamic-checks.json`), параметры, уровень и флаг включения принадлежат активному профилю настроек конкретного проекта (`<project>/.settings/<profile>.cset`).
 
-Создание правила для справочников:
+Правило — это данные, а не код Agent Bridge. Добавление новой логики проверки не требует правки исходников Bridge, пересборки и нового релиза: достаточно передать исходник через MCP и перезапустить EDT.
+
+## Виды правил
+
+| `kind` | Что задаёт | Компиляция |
+|---|---|---|
+| `java_source` | `target` и `source`; логика выполняется в EDT | при старте EDT и при каждом изменении |
+| `metadata_name_prefix` | `object_type` (12 верхнеуровневых типов) и `value`; имя объекта начинается с `value` | встроенная, без компиляции |
+| `bsl_method_call` | `value`; имя вызванного метода совпадает без учёта регистра | встроенная, без компиляции |
+
+Два встроенных вида сохранены без изменений: определения, созданные предыдущими версиями Bridge, читаются и работают так же. Поле `severity` (`BLOCKER`, `CRITICAL`, `MAJOR`, `MINOR`, `TRIVIAL`, по умолчанию `MINOR`) и `issue_type` (по умолчанию `CODE_STYLE`) задают объявленные значения по умолчанию; проект переопределяет их через `rule_settings`.
+
+## Универсальное правило
 
 ```json
-{"action":"rule_create","project":"Demo","code":"custom.catalog.prefix","description":"Имена тестовых справочников","kind":"metadata_name_prefix","object_type":"Catalog","value":"Тест","message":"Проверьте имя тестового справочника"}
+{"action":"rule_create","project":"Demo","code":"custom.labels","description":"Необъявленные метки BSL","message":"Метка не объявлена в модуле","kind":"java_source","target":"bsl:Module","severity":"MAJOR","source":"package bridge.dynamic.checks;\n...полный исходник..."}
 ```
 
-Для проверки вызовов в BSL используйте `kind="bsl_method_call"` и `value="Сообщить"`, опустив `object_type`. EDT сравнивает имя вызываемого метода без учёта регистра. Строковые литералы и комментарии не являются вызовами. Для имени объекта метаданных префикс учитывает регистр. Поддерживаются Catalog, Document, DataProcessor, Report, CommonModule, Enum, InformationRegister, AccumulationRegister, AccountingRegister, CalculationRegister, BusinessProcess и Task.
+`target` выбирает объекты EDT, которые посещает проверка:
 
-Создание, изменение определения и удаление возвращают `restart_required`. Действие `rule_status` показывает сохранённое определение, необходимость перезапуска и причину ошибки регистрации при конфликте кода. Перезапустите EDT, затем запросите `action="catalog"`; при необходимости переходите по `next_offset`. В каталоге поля `id` и `contributor_id` идентифицируют проверку. Передавайте их как `code` и `contributor_id`. В `rule_update` можно изменить описание, сообщение, вид условия и его значения. `rule_delete` удаляет только сохранённое правило Bridge.
+* `bsl:<EClass>` — узлы BSL-модели; `bsl:Module` вызывается для каждого модуля, `bsl:Invocation` — для каждого вызова, `bsl:Method`, `bsl:Label`, `bsl:Statement` и другие EClass пакета `com._1c.g5.v8.dt.bsl.model`;
+* `metadata:<EClass>` — верхнеуровневые объекты метаданных; `metadata:Catalog`, `metadata:DataProcessor`, `metadata:Document`, `metadata:CommonModule` и другие EClass пакета `com._1c.g5.v8.dt.metadata.mdclass`.
+
+Неизвестный EClass в `target` — ошибка правила с понятным текстом, остальные правила продолжают работать.
+
+### Контракт SPI (версия 1)
+
+Исходник компилируется против пакета `com.codepilot1c.core.edt.development.dynamic.spi`:
+
+* `CheckLogic` — `spiVersion()`, `parameters()`, `evaluate(CheckContext, ResultSink)`;
+* `CheckContext` — `ruleCode()`, `object()` (текущий объект EDT как `org.eclipse.emf.ecore.EObject`), `parameters()`, `parameter(name)`, `isCancelled()`, `types(expression)` (вычисленные типы BSL через `TypesComputer`, пустой список при недоступности);
+* `ResultSink` — `addIssue(message)` и `addIssue(message, anchor)`; замечание попадает в панель проблем EDT как обычная проверка;
+* `CheckParameter(name, description, defaultValue)` — строковый параметр, который появляется в настройках проверки EDT.
+
+Обязательные соглашения об исходнике: ровно один пакет `bridge.dynamic.checks`, публичный класс `Logic`, публичный конструктор без аргументов. Проверки версии SPI: если класс заявляет другую версию, правило получает статус `error` с объяснением, а не `AbstractMethodError` в рантайме.
+
+Доступ к модели EDT полный: исходник компилируется против тех же бандлов, что загружает сама EDT, поэтому разрешены любые публичные API из `bundles.info` — AST BSL (`com._1c.g5.v8.dt.bsl.model`), вычисленные типы (`bsl.resource.TypesComputer`), модель запросов (`com._1c.g5.v8.dt.ql.model`), метаданные (`metadata.mdclass`), EMF (`org.eclipse.emf.ecore`), а также собственный SPI Bridge.
+
+Пример (сокращённо): перебор меток модуля и замечание для `Перейти` без объявленной метки.
+
+```java
+package bridge.dynamic.checks;
+
+import java.util.*;
+import org.eclipse.emf.ecore.*;
+import org.eclipse.emf.ecore.util.EcoreUtil;
+import com._1c.g5.v8.dt.bsl.model.*;
+import com.codepilot1c.core.edt.development.dynamic.spi.*;
+
+public final class Logic implements CheckLogic {
+    public void evaluate(CheckContext context, ResultSink sink) {
+        if (!(context.object() instanceof Module module)) return;
+        Set<String> declared = new HashSet<>();
+        for (var it = EcoreUtil.getAllContents(module, true); it.hasNext();) {
+            if (it.next() instanceof LabeledStatement labeled)
+                for (Label label : labeled.getLabels()) declared.add(label.getName());
+        }
+        for (var it = EcoreUtil.getAllContents(module, true); it.hasNext();) {
+            EObject node = it.next();
+            if (node instanceof GotoStatement goTo) {
+                Label target = goTo.getLabel();
+                String name = target == null || target.eIsProxy() ? null : target.getName();
+                if (name == null || !declared.contains(name)) sink.addIssue("Метка не объявлена: " + name, goTo);
+            }
+        }
+    }
+}
+```
+
+### Компиляция и хранение
+
+* Исходник хранится в определении правила в рабочей области EDT, рядом с ним — `code`, `description`, `message`, `severity`, `target`; в проект ничего не пишется.
+* Компиляция: системный `javax.tools.JavaCompiler` (`jdk.compiler`), режим `--release 17`, результат — в памяти. Классы EDT не входят в `java.class.path`, поэтому путь классов берётся из установки EDT (`configuration/org.eclipse.equinox.simpleconfigurator/bundles.info`) плюс сам бандл Bridge. Если `jdk.compiler` отсутствует, используется batch-компилятор ECJ из поставки EDT (резервный путь, в целевом окружении не требуется).
+* Каждое правило загружается в отдельном `ClassLoader` с родителем — загрузчиком плагина Bridge, поэтому статическое состояние правил не смешивается, а классы SPI общие.
+* Компиляция одного правила занимает несколько секунд (широкий classpath EDT); при старте EDT правила компилируются по одному, ошибка одного не мешает остальным.
+
+## Изоляция ошибок
+
+Разбор файла, компиляция, конструирование, регистрация и исполнение каждого правила обёрнуты в отдельный `try/catch`:
+
+* несовместимое или сломанное определение получает `rule_status.status=error` с текстом компилятора (`reason`), при этом само определение остаётся в файле и не теряется;
+* остальные правила остаются `applied`, каталог и действия `rule_*` продолжают работать;
+* ошибка времени исполнения (`evaluate`) логируется один раз на правило, замечания этого правила прекращаются, EDT и другие проверки не затрагиваются.
+
+Это поведение отличается от прежнего: раньше одно несовместимое определение отключало все динамические проверки и все действия управления.
+
+## Управление
+
+| Действие | Обязательные поля | Результат |
+|---|---|---|
+| `rule_create` | `project`, `code`, `description`, `message`, `kind` и поля вида | `applied`, `restart_required` или ошибка; исходник компилируется до сохранения |
+| `rule_update` | `project`, `code`, `contributor_id` и изменяемые поля | можно заменить только `source`, только `message` или весь набор |
+| `rule_delete` | `project`, `code`, `contributor_id` | удаляет определение вместе с исходником |
+| `rule_status` | `project`, `code`, `contributor_id` | определение, `status`, `reason`, `registered`, `project_applicable`, `source_sha256`, `compiler`, `spi_version`; `include_source=true` возвращает исходник |
+| `rule_settings` | `project`, `code`, `contributor_id`, `enabled`/`severity`/`parameters` | применяет настройки проекта и возвращает прочитанные значения |
+| `catalog` | `project`, `offset`, `limit` | зарегистрированные проверки EDT, включая динамические |
+
+Статусы: `applied` — определение сохранено, проверка зарегистрирована и применима к проекту; `restart_required` — определение сохранено, проверка зарегистрирована, но EDT применит новую или изменённую проверку к проекту после перезапуска; `error` — определение сохранено, но не компилируется или не регистрируется (см. `reason`); `absent` — определения нет.
 
 ```json
-{"action":"rule_settings","project":"Demo","code":"custom.catalog.prefix","contributor_id":"com.codepilot1c.core","enabled":true,"severity":"MAJOR","parameters":{"value":"Черновик"}}
+{"action":"rule_settings","project":"Demo","code":"custom.callparams","contributor_id":"com.codepilot1c.core","severity":"MAJOR","parameters":{"maxExtra":"1"}}
 ```
 
-Для встроенных и подключённых проверок берите имена и типы параметров из каталога, значения передавайте строками. Ответ `applied` содержит прочитанные обратно настройки. EDT пересчитывает замечания асинхронно. Для просмотра используйте `get_diagnostics` в области проекта.
+## Обновление EDT и Bridge
+
+* Определения и настройки лежат вне бандла Bridge, поэтому обновление Bridge их не затрагивает.
+* При обновлении EDT, которое ломает API, затронутое правило получает `error` с диагностикой компилятора, а его исходник сохраняется — правило можно исправить через `rule_update`.
+* Старый Bridge, который не знает `kind=java_source`, видит неизвестное правило и (после исправления изоляции в этой версии) не теряет файл; возврат на предыдущую версию Bridge не удаляет определения, но такие правила не исполняются до обновления Bridge или удаления правила.
+
+## Ограничения
+
+* Логика исполняется в JVM EDT с правами пользователя: изоляция ошибок не является песочницей безопасности. Создавать правила должен только доверенный пользователь.
+* Параметры проверки — строки (`String`), типы и значения разбирает сама проверка.
+* SPI версии 1 даёт объект проверки, параметры, вычисленные типы и полный доступ к публичным API EDT; отдельных фасадов для ссылок и параметров конфигурации пока нет — они доступны напрямую через API EDT.
+* Кэш скомпилированных классов не сохраняется между запусками EDT; при большом числе правил старт замедляется на несколько секунд на правило.
