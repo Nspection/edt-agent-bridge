@@ -9,8 +9,15 @@ import com.codepilot1c.core.edt.development.dynamic.spi.CheckLogic;
  * Compiles and instantiates dynamic checks. Single entry point for {@code rule_create},
  * {@code rule_update} and startup restore, so validation, compiler selection and loading never
  * diverge.
+ *
+ * <p>Compiler selection: the system Java compiler by default, the ECJ batch compiler shipped with EDT
+ * when {@code jdk.compiler} is unavailable. {@code -Dcodepilot.dynamic.checks.compiler=javac|ecj}
+ * forces one for diagnostics; {@code rule_status.compiler} always reports what actually ran.</p>
  */
 public final class DynamicChecks {
+    /** Diagnostic switch for the compiler: {@code javac}, {@code ecj} or empty for auto-detection. */
+    public static final String COMPILER_PROPERTY = "codepilot.dynamic.checks.compiler";
+
     private DynamicChecks() {}
 
     /** A rule that cannot be compiled, loaded or verified; carries compiler diagnostics. */
@@ -38,8 +45,21 @@ public final class DynamicChecks {
         }
     }
 
+    /** Requested compiler from the diagnostic property; empty means auto-detect. */
+    static String preference() {
+        try {
+            String value = System.getProperty(COMPILER_PROPERTY, "").trim().toLowerCase(java.util.Locale.ROOT);
+            return value.equals("javac") || value.equals("ecj") ? value : "";
+        } catch (RuntimeException | LinkageError unavailable) {
+            return "";
+        }
+    }
+
     /** Compiler used by this installation; reported by {@code rule_status} for diagnostics. */
     public static String compilerName() {
+        String preference = preference();
+        if (preference.equals("ecj")) return EcjSourceCompiler.available() ? "ecj" : "none";
+        if (preference.equals("javac")) return DynamicCheckCompiler.available() ? "javac" : "none";
         if (DynamicCheckCompiler.available()) return "javac";
         if (EcjSourceCompiler.available()) return "ecj";
         return "none";
@@ -48,10 +68,17 @@ public final class DynamicChecks {
     /** Compiles the rule source and instantiates its SPI implementation. */
     public static CheckLogic compile(DynamicRule rule) throws RuleException {
         rule.validate();
+        String preference = preference();
+        boolean javac = !preference.equals("ecj") && DynamicCheckCompiler.available();
+        if (DynamicClasspath.entries().isEmpty() && DynamicClasspath.ownBundle() != null) {
+            // Inside EDT an empty installation class path is a deployment problem, not a rule problem.
+            throw new RuleException("Cannot compile " + rule.code() + ": the EDT installation class path is empty"
+                    + (DynamicClasspath.problem() == null ? "" : " (" + DynamicClasspath.problem() + ")"));
+        }
         DynamicCheckCompiler.Compiled compiled;
         ClassLoader parent = DynamicChecks.class.getClassLoader();
         try {
-            if (DynamicCheckCompiler.available()) {
+            if (javac) {
                 compiled = DynamicCheckCompiler.compile(rule.source());
             } else if (EcjSourceCompiler.available()) {
                 compiled = EcjSourceCompiler.compile(rule.source(), DynamicClasspath.runtime(),

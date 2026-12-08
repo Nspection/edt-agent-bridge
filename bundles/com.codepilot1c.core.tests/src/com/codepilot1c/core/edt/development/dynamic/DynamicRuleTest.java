@@ -46,6 +46,18 @@ public class DynamicRuleTest {
                 DynamicRule.KIND_JAVA_SOURCE, null, null, null, null, "bsl:Module", wrongClass).validate());
     }
 
+    @Test public void redactedDefinitionKeepsMetadataButDropsLogic() {
+        var rule = new DynamicRule("custom.source", "d", "m", DynamicRule.KIND_JAVA_SOURCE, null, null, "MAJOR",
+                "WARNING", "bsl:Module", SOURCE);
+        var redacted = rule.redacted();
+        assertNull(redacted.source());
+        assertEquals(rule.code(), redacted.code());
+        assertEquals(rule.target(), redacted.target());
+        assertEquals("MAJOR", redacted.severity());
+        var legacy = new DynamicRule("legacy.call", "d", "m", DynamicRule.KIND_BSL_METHOD_CALL, null, "x");
+        assertSame(legacy, legacy.redacted());
+    }
+
     @Test public void splitsTargetIntoScopeAndClass() {
         var rule = new DynamicRule("custom.source", "d", "m", DynamicRule.KIND_JAVA_SOURCE, null, null, null, null,
                 "metadata:Catalog", SOURCE);

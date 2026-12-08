@@ -92,6 +92,18 @@ public class DynamicRuleStoreTest {
         }
     }
 
+    @Test public void unreadableContentIsBackedUpBeforeRewrite() throws Exception {
+        Path target = folder.getRoot().toPath().resolve("dynamic-checks.json");
+        Files.writeString(target, "[{\"code\":\"broken\",\"kind\":\"unknown\"", StandardCharsets.UTF_8);
+        var rule = new DynamicRule("legacy.call", "d", "m", DynamicRule.KIND_BSL_METHOD_CALL, null, "Сообщить");
+        Path backup = DynamicRuleStore.save(target, List.of(rule), "dynamic-checks.json is not valid JSON");
+        assertNotNull(backup);
+        assertTrue(Files.exists(backup));
+        assertTrue(Files.readString(backup, StandardCharsets.UTF_8).contains("\"broken\""));
+        assertEquals(1, DynamicRuleStore.parse(Files.readString(target, StandardCharsets.UTF_8)).rules().size());
+        assertNull(DynamicRuleStore.save(target, List.of(rule), null));
+    }
+
     static String source() {
         return """
                 package bridge.dynamic.checks;

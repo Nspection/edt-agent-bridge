@@ -78,9 +78,26 @@ public final class DynamicRuleStore {
 
     /** Atomic replacement: a reader never observes a partially written definition file. */
     public static void save(Path target, Collection<DynamicRule> rules) throws IOException {
+        save(target, rules, null);
+    }
+
+    /**
+     * Atomic replacement that keeps unreadable previous content.
+     *
+     * <p>When the current file could not be fully read ({@code previousProblem} is not empty), the file
+     * is copied to {@code dynamic-checks.json.corrupt-<millis>} before the rewrite. Definitions that
+     * could not be parsed are therefore never lost silently; the returned path is the backup or
+     * {@code null}.</p>
+     */
+    public static Path save(Path target, Collection<DynamicRule> rules, String previousProblem) throws IOException {
         Path parent = target.toAbsolutePath().getParent();
         if (parent == null) parent = Path.of(".").toAbsolutePath();
         Files.createDirectories(parent);
+        Path backup = null;
+        if (previousProblem != null && !previousProblem.isBlank() && Files.isRegularFile(target)) {
+            backup = target.resolveSibling(target.getFileName() + ".corrupt-" + System.currentTimeMillis());
+            Files.copy(target, backup);
+        }
         Path tmp = Files.createTempFile(parent, "dynamic-checks-", ".tmp");
         try {
             Files.writeString(tmp, serialize(rules), StandardCharsets.UTF_8);
@@ -88,6 +105,7 @@ public final class DynamicRuleStore {
         } finally {
             Files.deleteIfExists(tmp);
         }
+        return backup;
     }
 
     private static String shortMessage(Throwable error) {

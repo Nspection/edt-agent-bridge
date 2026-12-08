@@ -48,6 +48,12 @@ public record DynamicRule(String code, String description, String message, Strin
         return KIND_JAVA_SOURCE.equals(kind);
     }
 
+    /** Copy without the stored source, for {@code rule_status} responses that must not leak logic. */
+    public DynamicRule redacted() {
+        if (source == null) return this;
+        return new DynamicRule(code, description, message, kind, objectType, value, severity, issueType, target, null);
+    }
+
     /** Declared default severity name; {@code MINOR} when the definition does not declare one. */
     public String severityName() {
         return severity == null ? "MINOR" : severity;

@@ -40,7 +40,9 @@ public final class EdtCheckTool extends AbstractTool {
                 try {
                     return ToolResult.success(new Gson().toJson(BridgeCheckRules.execute(action,a)));
                 } catch(Exception error) {
-                    return ToolResult.failure(action+" "+a.get("code")+": "+error.getMessage());
+                    String reason = error instanceof com.codepilot1c.core.edt.development.dynamic.DynamicChecks.RuleException rule
+                            ? rule.describe() : String.valueOf(error.getMessage());
+                    return ToolResult.failure(action+" "+a.get("code")+": "+reason);
                 }
             }
             if(action.equals("catalog")) {

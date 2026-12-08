@@ -22,7 +22,8 @@ import org.eclipse.core.runtime.Platform;
  * ({@code bundles.info}), because OSGi classes are not visible on {@code java.class.path}.</p>
  *
  * <p>This path is a fallback: the target environment ships a full JDK, so normal installations use
- * {@link DynamicCheckCompiler#compile(String, ClassLoader)}.</p>
+ * {@link DynamicCheckCompiler#compile(String, List)}. {@code -Dcodepilot.dynamic.checks.compiler=ecj}
+ * forces it for diagnostics.</p>
  */
 final class EcjSourceCompiler {
     private static final String BUNDLE = "org.eclipse.jdt.core.compiler.batch";
@@ -32,9 +33,24 @@ final class EcjSourceCompiler {
 
     static boolean available() {
         try {
-            return Platform.getBundle(BUNDLE) != null;
-        } catch (RuntimeException | LinkageError unavailable) {
+            mainClass();
+            return true;
+        } catch (ClassNotFoundException | LinkageError | RuntimeException unavailable) {
             return false;
+        }
+    }
+
+    /**
+     * ECJ batch compiler class: the test/development class path first, then the installed bundle, so
+     * the fallback is exercised by tests without an OSGi runtime.
+     */
+    private static Class<?> mainClass() throws ClassNotFoundException {
+        try {
+            return Class.forName(MAIN, false, EcjSourceCompiler.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError missing) {
+            var bundle = Platform.getBundle(BUNDLE);
+            if (bundle == null) throw new ClassNotFoundException(MAIN);
+            return bundle.loadClass(MAIN);
         }
     }
 
@@ -50,9 +66,7 @@ final class EcjSourceCompiler {
             Files.createDirectories(file.getParent());
             Files.createDirectories(output);
             Files.writeString(file, source, StandardCharsets.UTF_8);
-            var bundle = Platform.getBundle(BUNDLE);
-            if (bundle == null) throw new DynamicCheckCompiler.CompileException("ECJ bundle is unavailable", List.of());
-            Class<?> main = bundle.loadClass(MAIN);
+            Class<?> main = mainClass();
             var compile = main.getMethod("compile", String.class, PrintWriter.class, PrintWriter.class);
             var out = new StringWriter();
             var err = new StringWriter();

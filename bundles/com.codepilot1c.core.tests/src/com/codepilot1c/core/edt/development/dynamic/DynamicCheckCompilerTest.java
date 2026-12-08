@@ -183,6 +183,25 @@ public class DynamicCheckCompilerTest {
         assertEquals(List.of("calls=1"), secondIssues);
     }
 
+    @Test public void ecjFallbackCompilesWhenJavacIsDisabled() throws Exception {
+        assertTrue("ECJ batch compiler must be on the verification class path", EcjSourceCompiler.available());
+        System.setProperty(DynamicChecks.COMPILER_PROPERTY, "ecj");
+        try {
+            assertEquals("ecj", DynamicChecks.compilerName());
+            var rule = new DynamicRule("probe.ecj", "ECJ", "Compiled by ECJ", DynamicRule.KIND_JAVA_SOURCE, null,
+                    null, null, null, "bsl:Module", LABEL_CHECK);
+            var logic = DynamicChecks.compile(rule);
+            var module = BslFactory.eINSTANCE.createModule();
+            module.getStatements().add(BslFactory.eINSTANCE.createGotoStatement());
+            var issues = new ArrayList<String>();
+            logic.evaluate(context(module, Map.of()), sink(issues));
+            assertEquals(1, issues.size());
+        } finally {
+            System.clearProperty(DynamicChecks.COMPILER_PROPERTY);
+        }
+        assertEquals("javac", DynamicChecks.compilerName());
+    }
+
     private static CheckContext context(EObject object, Map<String, String> parameters) {
         return new CheckContext() {
             public String ruleCode() { return "test.rule"; }

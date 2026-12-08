@@ -31,6 +31,7 @@ public final class BridgeCheckRules {
     private static final Map<String,Provider> built = new LinkedHashMap<>();
     private static final Map<String,DynamicRule> rules = new LinkedHashMap<>();
     private static final Map<String,String> loadProblems = new LinkedHashMap<>();
+    private static String stateBackup;
 
     private static final class Provider implements ICheckProvider {
         private final DynamicRule rule;
@@ -151,8 +152,11 @@ public final class BridgeCheckRules {
                 new IllegalStateException("Code shared by another contributor"));
     }
 
-    private static void save(Map<String,DynamicRule> next) throws IOException {
-        DynamicRuleStore.save(file(), next.values());
+    private static Path save(Map<String,DynamicRule> next) throws IOException {
+        String problem = loadProblems.isEmpty() ? null : String.join("; ", loadProblems.values());
+        Path backup = DynamicRuleStore.save(file(), next.values(), problem);
+        if (backup != null) stateBackup = backup.toString();
+        return backup;
     }
 
     public static Map<String,Object> execute(String action, Map<String,Object> args) throws Exception {
@@ -187,7 +191,9 @@ public final class BridgeCheckRules {
             requireKeys(args,"action","project","code","contributor_id","include_source");
             if (!OWNER.equals(owner)) throw new IllegalArgumentException("Expected Bridge contributor for definition status");
             String failure = failures.get(repo).get(code);
-            if (existing != null) result.put("definition",existing);
+            boolean includeSource = Boolean.TRUE.equals(args.get("include_source"));
+            // The stored logic is returned only on an explicit request; source_sha256 stays for identity.
+            if (existing != null) result.put("definition",includeSource ? existing : existing.redacted());
             if (existing != null) {
                 result.put("kind",existing.kind());
                 result.put("severity",existing.severityName());
@@ -196,12 +202,21 @@ public final class BridgeCheckRules {
                 if (existing.source() != null) {
                     result.put("source_chars",existing.source().length());
                     result.put("source_sha256",sha256(existing.source()));
-                    if (Boolean.TRUE.equals(args.get("include_source"))) result.put("source",existing.source());
+                    if (includeSource) result.put("source",existing.source());
                 }
             }
             result.put("compiler",DynamicChecks.compilerName());
+            var classpath = new LinkedHashMap<String,Object>();
+            classpath.put("entries",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.entries().size());
+            classpath.put("install",String.valueOf(com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.install()));
+            classpath.put("install_source",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.installSource());
+            classpath.put("configuration",String.valueOf(com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.configuration()));
+            if (com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.problem() != null)
+                classpath.put("problem",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.problem());
+            result.put("classpath",classpath);
             result.put("spi_version",com.codepilot1c.core.edt.development.dynamic.spi.CheckLogic.SPI_VERSION);
             if (!loadProblems.isEmpty()) result.put("load_problems",new LinkedHashMap<>(loadProblems));
+            if (stateBackup != null) result.put("state_backup",stateBackup);
             boolean applicable = repo.getCheckUids().getOrDefault(dt,Set.of()).contains(uid);
             result.put("registered",running != null);
             result.put("project_applicable",applicable);
@@ -321,6 +336,7 @@ public final class BridgeCheckRules {
             status.put("status","restart_required");
             status.put("reason",describe(notApplied));
         }
+        if (stateBackup != null) result.put("state_backup",stateBackup);
         result.put("definition",definition);
         result.putAll(status);
         return result;
