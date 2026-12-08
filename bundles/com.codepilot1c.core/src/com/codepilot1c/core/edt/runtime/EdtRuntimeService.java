@@ -426,6 +426,10 @@ public class EdtRuntimeService {
     }
 
     public ThickClientInfo resolveThickClientInfo(InfobaseReference infobase, String versionMask) {
+        return resolveThickClientInfo(null, infobase, versionMask);
+    }
+
+    public ThickClientInfo resolveThickClientInfo(IProject project, InfobaseReference infobase, String versionMask) {
         IRuntimeComponentManager runtimeComponentManager = gateway.getRuntimeComponentManager();
         IResolvableRuntimeInstallationManager installationManager =
                 gateway.getResolvableRuntimeInstallationManager();
@@ -436,7 +440,7 @@ public class EdtRuntimeService {
                 resolvable = installationManager.resolveByVersionOrMask(RUNTIME_TYPE_ENTERPRISE_PLATFORM, versionMask);
             } else {
                 resolvable = installationManager.resolveByProjectAndInfobase(RUNTIME_TYPE_ENTERPRISE_PLATFORM,
-                        null, infobase, InfobaseAccessType.UPDATE);
+                        project, infobase, InfobaseAccessType.UPDATE);
             }
             info = resolveThickClient(runtimeComponentManager, resolvable, infobase);
         } catch (Exception | NoSuchMethodError e) {
