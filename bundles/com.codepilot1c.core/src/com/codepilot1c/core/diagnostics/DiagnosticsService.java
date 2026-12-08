@@ -61,13 +61,9 @@ public class DiagnosticsService {
         int infos = 0;
 
         try {
-            IMarker[] markers = scopeResource.findMarkers(
-                    IMarker.PROBLEM,
-                    true,
-                    IResource.DEPTH_INFINITE);
-            for (IMarker marker : markers) {
-                int severity = marker.getAttribute(IMarker.SEVERITY, IMarker.SEVERITY_INFO);
-                String severityName = severityToName(severity);
+            for (ProjectMarkers.Problem problem : ProjectMarkers.read(scopeResource)) {
+                int severity = problem.severity();
+                String severityName = problem.severityName();
                 switch (severity) {
                     case IMarker.SEVERITY_ERROR -> errors++;
                     case IMarker.SEVERITY_WARNING -> warnings++;
@@ -75,15 +71,10 @@ public class DiagnosticsService {
                 }
 
                 if (items.size() < limit) {
-                    String path = marker.getResource() != null
-                            ? marker.getResource().getFullPath().toString()
-                            : ""; //$NON-NLS-1$
-                    int line = marker.getAttribute(IMarker.LINE_NUMBER, -1);
-                    String message = marker.getAttribute(IMarker.MESSAGE, ""); //$NON-NLS-1$
-                    items.add(new DiagnosticItem(path, severityName, line, message));
+                    items.add(new DiagnosticItem(problem.fullPath(), severityName, problem.line(), problem.message()));
                 }
             }
-        } catch (CoreException e) {
+        } catch (RuntimeException e) {
             LOG.warn("Diagnostics collection failed: %s", e.getMessage()); //$NON-NLS-1$
             items.add(new DiagnosticItem(
                     "",

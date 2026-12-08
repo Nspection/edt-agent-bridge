@@ -4,62 +4,143 @@ package com.codepilot1c.core.edt.development;
 import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
-import com.google.gson.Gson;
+import com.codepilot1c.core.edt.development.dynamic.*;
 import com.codepilot1c.core.internal.VibeCorePlugin;
 import com.e1c.g5.v8.dt.check.settings.*;
 import org.eclipse.core.resources.ResourcesPlugin;
 
-/** Definitions are workspace-wide. The active EDT settings profile belongs to the project. */
+/**
+ * Dynamic check management through MCP.
+ *
+ * <p>Definitions are workspace-wide ({@code dynamic-checks.json} in the Bridge workspace state);
+ * project enabled flags, severities and parameters belong to the active EDT settings profile of the
+ * project. Two built-in kinds ({@code metadata_name_prefix}, {@code bsl_method_call}) stay available
+ * unchanged; {@code java_source} rules are compiled at startup and on change, so new check logic never
+ * requires a Bridge rebuild.</p>
+ *
+ * <p>Failure isolation: every definition is deserialized, compiled, constructed and registered inside
+ * its own {@code try/catch}. A broken rule is reported through {@code rule_status} ({@code status=error}
+ * with the compiler or registration reason) while its definition stays on disk and every other rule and
+ * management action keeps working.</p>
+ */
 public final class BridgeCheckRules {
     static final String OWNER = "com.codepilot1c.core";
     private static final CheckUid CATEGORY = new CheckUid("bridge.dynamic", OWNER);
-    private static final Gson JSON = new Gson();
     private static final Map<ICheckRepository,List<Provider>> registered = new IdentityHashMap<>();
     private static final Map<ICheckRepository,Map<String,String>> failures = new IdentityHashMap<>();
-    private static final Map<String,Provider> providers = new LinkedHashMap<>();
+    private static final Map<String,Provider> built = new LinkedHashMap<>();
+    private static final Map<String,DynamicRule> rules = new LinkedHashMap<>();
+    private static final Map<String,String> loadProblems = new LinkedHashMap<>();
+    private static String sessionBackup;
 
-    private record Provider(BridgeDynamicCheck.Definition rule, CheckInfo info) implements ICheckProvider {
-        Provider(BridgeDynamicCheck.Definition rule) {
-            this(rule, new CheckInfo(OWNER, CATEGORY, new BridgeDynamicCheck(rule)));
+    private static final class Provider implements ICheckProvider {
+        private final DynamicRule rule;
+        private final CheckInfo info;
+
+        Provider(DynamicRule rule, CheckInfo info) {
+            this.rule = rule;
+            this.info = info;
         }
+
+        DynamicRule rule() { return rule; }
+
         public Collection<INamedElement> getCategories() { return List.of(); }
         public Collection<CheckInfo> getChecks() { return List.of(info); }
     }
+
+    /** Runs one registration step; used to keep a single failure boundary per rule. */
+    @FunctionalInterface
+    interface RuleInstaller {
+        void install(DynamicRule rule) throws Exception;
+    }
+
     private static Path file() {
         return VibeCorePlugin.getDefault().getStateLocation().toFile().toPath().resolve("dynamic-checks.json");
     }
+
+    /**
+     * Restores definitions and registers their checks. Never fails as a whole: an unreadable file,
+     * an invalid definition, a compilation error or a registration error is recorded per rule.
+     */
     public static synchronized void restore(ICheckRepository repository) throws IOException {
         if (registered.containsKey(repository)) return;
-        var restored = new LinkedHashMap<String,Provider>();
-        if (Files.exists(file())) {
-            var rules = JSON.fromJson(Files.readString(file()), BridgeDynamicCheck.Definition[].class);
-            for (var rule : rules) {
-                if (restored.put(rule.code(), new Provider(rule)) != null)
-                    throw new IOException("Duplicate persisted check code: " + rule.code());
-            }
-        }
         var installed = new ArrayList<Provider>();
         registered.put(repository, installed);
-        var errors = new LinkedHashMap<String,String>();
-        failures.put(repository,errors);
-        for (var provider : restored.values()) {
-            String code = provider.rule().code();
+        var problems = new LinkedHashMap<String,String>();
+        failures.put(repository, problems);
+        rules.clear();
+        built.clear();
+        loadProblems.clear();
+        DynamicRuleStore.cleanupBackups(file());
+        try {
+            if (Files.exists(file())) {
+                var loaded = DynamicRuleStore.parse(Files.readString(file()));
+                rules.putAll(loaded.rules());
+                loadProblems.putAll(loaded.problems());
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            // An unreadable state file must not disable the mechanism or the management actions.
+            loadProblems.put("#file", "Cannot read dynamic-checks.json: " + unreadable);
+        }
+        if (!loadProblems.isEmpty()) {
+            var detail = new StringBuilder();
+            loadProblems.forEach((code, reason) -> detail.append(code).append(": ").append(reason).append("; "));
+            VibeCorePlugin.logError("Cannot read dynamic check definitions",
+                    new IllegalStateException(detail.toString()));
+        }
+        problems.putAll(installIsolated(List.copyOf(rules.values()), rule -> {
+            var provider = new Provider(rule, new ICheckProvider.CheckInfo(OWNER, CATEGORY, build(rule)));
+            if (repository.getChecksWithDescriptions().keySet().stream()
+                    .anyMatch(uid -> rule.code().equals(uid.getCheckId())))
+                throw new IllegalStateException("Rule code already registered: " + rule.code());
+            repository.registerChecks(provider);
+            if (!repository.getChecksWithDescriptions().containsKey(new CheckUid(rule.code(), OWNER)))
+                throw new IllegalStateException("EDT did not register " + rule.code());
+            built.put(rule.code(), provider);
+            installed.add(provider);
+        }));
+        for (var entry : problems.entrySet()) {
+            VibeCorePlugin.logError("Cannot restore dynamic check " + entry.getKey(),
+                    new IllegalStateException(entry.getValue()));
+        }
+    }
+
+    /**
+     * Builds the EDT check of a definition: the built-in adapter for the two original kinds or a
+     * compiled {@link JavaSourceCheck}.
+     *
+     * @throws DynamicChecks.RuleException when the source does not compile or fails verification
+     */
+    static com.e1c.g5.v8.dt.check.components.BasicCheck<?> build(DynamicRule rule) throws DynamicChecks.RuleException {
+        rule.validate();
+        if (!rule.isSourceKind()) return new BridgeDynamicCheck(rule);
+        return new JavaSourceCheck(rule, DynamicChecks.compile(rule));
+    }
+
+    /**
+     * Applies the installer to every rule and collects failures instead of aborting the whole loop.
+     * The map is keyed by rule code and never empty for a failure.
+     */
+    static Map<String,String> installIsolated(List<DynamicRule> definitions, RuleInstaller installer) {
+        var collected = new LinkedHashMap<String,String>();
+        for (var rule : definitions) {
             try {
-                if (repository.getChecksWithDescriptions().keySet().stream().anyMatch(k -> code.equals(k.getCheckId())))
-                    throw new IllegalStateException("Rule code already registered: " + code);
-                installed.add(provider);
-                repository.registerChecks(provider);
-                if (!repository.getChecksWithDescriptions().containsKey(new CheckUid(code, OWNER)))
-                    throw new IllegalStateException("EDT did not register " + code);
-            } catch (RuntimeException error) {
-                if (installed.remove(provider)) unregister(repository,provider);
-                errors.put(code,error.toString());
-                VibeCorePlugin.logError("Cannot restore dynamic check " + code,error);
+                installer.install(rule);
+            } catch (ThreadDeath fatal) {
+                throw fatal;
+            } catch (Throwable error) {
+                collected.put(rule.code(), describe(error));
             }
         }
-        providers.clear();
-        providers.putAll(restored);
+        return collected;
     }
+
+    private static String describe(Throwable error) {
+        if (error instanceof DynamicChecks.RuleException rule) return rule.describe();
+        String message = error.getMessage();
+        return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;
+    }
+
     public static synchronized void release(ICheckRepository repository) {
         failures.remove(repository);
         var installed = registered.remove(repository);
@@ -67,6 +148,7 @@ public final class BridgeCheckRules {
             for (var provider : installed) unregister(repository,provider);
         }
     }
+
     private static void unregister(ICheckRepository repository,Provider provider) {
         String code = provider.rule().code();
         // EDT removes runtime registrations by check ID alone. Preserve a later foreign registration on collision.
@@ -76,14 +158,21 @@ public final class BridgeCheckRules {
         else VibeCorePlugin.logError("Dynamic check removal deferred until restart: " + code,
                 new IllegalStateException("Code shared by another contributor"));
     }
-    private static void save(Map<String,Provider> next) throws IOException {
-        Path target = file();
-        Path tmp = Files.createTempFile(target.getParent(), "checks-", ".tmp");
-        try {
-            Files.writeString(tmp, JSON.toJson(next.values().stream().map(Provider::rule).toList()));
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } finally { Files.deleteIfExists(tmp); }
+
+    /**
+     * Writes the definitions. Unreadable previous content is copied once per EDT session, and a
+     * successful write resolves the read diagnostics: {@code load_problems}/{@code state_backup} are
+     * not reported after the file is valid again (issue #143 review defect D2).
+     */
+    private static Path save(Map<String,DynamicRule> next) throws IOException {
+        String problem = loadProblems.isEmpty() ? null : String.join("; ", loadProblems.values());
+        boolean copy = problem != null && sessionBackup == null;
+        Path backup = DynamicRuleStore.save(file(), next.values(), copy ? problem : null);
+        if (backup != null) sessionBackup = backup.toString();
+        loadProblems.clear();
+        return backup;
     }
+
     public static Map<String,Object> execute(String action, Map<String,Object> args) throws Exception {
         if (action.equals("rule_settings")) {
             // EDT preferences are changed on the workbench thread. Keep read, apply and verification in one UI turn.
@@ -92,7 +181,8 @@ public final class BridgeCheckRules {
         }
         return executeLocked(action, args);
     }
-    private static synchronized Map<String,Object> executeLocked(String action, Map<String,Object> args) throws IOException {
+
+    private static synchronized Map<String,Object> executeLocked(String action, Map<String,Object> args) throws Exception {
         var plugin = VibeCorePlugin.getDefault();
         String code = string(args,"code");
         String owner = action.equals("rule_create") ? OWNER : string(args,"contributor_id");
@@ -108,20 +198,60 @@ public final class BridgeCheckRules {
         result.put("code",code);
         result.put("contributor_id",owner);
         result.put("project",projectName);
-        var existing = providers.get(code);
+        var existing = rules.get(code);
         var current = repo.getChecksWithDescriptions();
-        var running = registered.get(repo).stream().filter(provider -> provider.rule().code().equals(code)).findFirst();
+        var running = built.get(code);
         if (action.equals("rule_status")) {
-            requireKeys(args,"action","project","code","contributor_id");
+            requireKeys(args,"action","project","code","contributor_id","include_source");
             if (!OWNER.equals(owner)) throw new IllegalArgumentException("Expected Bridge contributor for definition status");
             String failure = failures.get(repo).get(code);
-            if (existing != null) result.put("definition",existing.rule());
+            boolean includeSource = Boolean.TRUE.equals(args.get("include_source"));
+            // The stored logic is returned only on an explicit request; source_sha256 stays for identity.
+            if (existing != null) result.put("definition",includeSource ? existing : existing.redacted());
+            if (existing != null) {
+                result.put("kind",existing.kind());
+                result.put("severity",existing.severityName());
+                result.put("issue_type",existing.issueTypeName());
+                if (existing.target() != null) result.put("target",existing.target());
+                if (existing.source() != null) {
+                    result.put("source_chars",existing.source().length());
+                    result.put("source_sha256",sha256(existing.source()));
+                    if (includeSource) result.put("source",existing.source());
+                }
+            }
+            result.put("compiler",DynamicChecks.compilerName());
+            var compile = new LinkedHashMap<String,Object>();
+            String cacheState = DynamicChecks.cacheState(code);
+            if (cacheState != null) compile.put("cache",cacheState);
+            compile.put("loaders_created",com.codepilot1c.core.edt.development.dynamic.CheckLogicLoader.created());
+            result.put("compile",compile);
+            var classpath = new LinkedHashMap<String,Object>();
+            classpath.put("entries",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.entries().size());
+            classpath.put("install",String.valueOf(com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.install()));
+            classpath.put("install_source",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.installSource());
+            classpath.put("configuration",String.valueOf(com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.configuration()));
+            classpath.put("unresolved",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.unresolved());
+            if (com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.problem() != null)
+                classpath.put("problem",com.codepilot1c.core.edt.development.dynamic.DynamicClasspath.problem());
+            result.put("classpath",classpath);
+            result.put("spi_version",com.codepilot1c.core.edt.development.dynamic.spi.CheckLogic.SPI_VERSION);
+            if (!loadProblems.isEmpty()) result.put("load_problems",new LinkedHashMap<>(loadProblems));
+            boolean applicable = repo.getCheckUids().getOrDefault(dt,Set.of()).contains(uid);
+            result.put("registered",running != null);
+            result.put("project_applicable",applicable);
             if (existing != null && failure != null) {
                 result.put("status","error");
                 result.put("reason",failure);
-            } else if (Objects.equals(existing == null ? null : existing.rule(),running.map(Provider::rule).orElse(null))) {
-                result.put("status",existing == null ? "absent" : "applied");
-            } else result.put("status","restart_required");
+            } else if (existing == null) {
+                result.put("status","absent");
+            } else if (Objects.equals(existing,running == null ? null : running.rule()) && applicable) {
+                result.put("status","applied");
+            } else {
+                result.put("status","restart_required");
+                result.put("reason",running == null
+                        ? "The definition is saved but its check is not registered"
+                        : "The check is registered; EDT applies a new or changed dynamic check to the project after a restart");
+            }
             return result;
         }
         if (action.equals("rule_settings")) {
@@ -142,7 +272,7 @@ public final class BridgeCheckRules {
                     if (!(entry.getKey() instanceof String name) || !(entry.getValue() instanceof String value)
                             || !settings.getParameters().containsKey(name))
                         throw new IllegalArgumentException("Invalid parameter: " + entry.getKey());
-                    if (OWNER.equals(owner) && running.isPresent() && name.equals("value"))
+                    if (OWNER.equals(owner) && running != null && "value".equals(name))
                         BridgeDynamicCheck.requireText(value);
                     String reason = repo.validateParameterValue(value,name,settings);
                     if (reason != null && !reason.isEmpty()) throw new IllegalArgumentException(reason);
@@ -165,39 +295,120 @@ public final class BridgeCheckRules {
         }
         if (!action.equals("rule_create") && (!OWNER.equals(owner) || existing == null))
             throw new IllegalArgumentException("Only a dynamic rule created by Bridge may be redefined or deleted: " + uid);
-        var next = new LinkedHashMap<>(providers);
+        var next = new LinkedHashMap<>(rules);
         if (action.equals("rule_delete")) {
             requireKeys(args,"action","project","code","contributor_id");
             next.remove(code);
-        } else {
-            if (action.equals("rule_create")) {
-                requireKeys(args,"action","project","code","description","message","kind","object_type","value");
-                if (existing != null || current.keySet().stream().anyMatch(k -> code.equals(k.getCheckId())))
-                    throw new IllegalArgumentException("Rule code already exists: " + code);
-            } else requireKeys(args,"action","project","code","contributor_id","description","message","kind","object_type","value");
-            var old = existing == null ? null : existing.rule();
-            String kind = field(args,"kind",old == null ? null : old.kind());
-            var definition = new BridgeDynamicCheck.Definition(code,field(args,"description",old == null ? null : old.description()),
-                field(args,"message",old == null ? null : old.message()),kind,
-                field(args,"object_type",old == null || !old.kind().equals(kind) ? null : old.objectType()),
-                field(args,"value",old == null ? null : old.value()));
-            next.put(code,new Provider(definition));
+            Path backup = save(next);
+            var removed = built.remove(code);
+            rules.clear();
+            rules.putAll(next);
+            var installed = registered.get(repo);
+            if (removed != null && installed != null && installed.remove(removed)) unregister(repo,removed);
+            failures.get(repo).remove(code);
+            result.put("scope","workspace");
+            result.put("deleted",true);
+            if (backup != null) result.put("state_backup",backup.toString());
+            // EDT keeps removed checks in running executors until restart, so deletion is not final.
+            result.put("status","restart_required");
+            result.put("reason","The definition and its source are removed; running check executors stop using it after a restart");
+            return result;
         }
-        // Project check executors retain the old checks until reopening EDT. Keep the running set intact.
-        save(next);
-        providers.clear();
-        providers.putAll(next);
-        result.put("scope","workspace");
-        result.put("status","restart_required");
+        Set<String> allowed = Set.of("action","project","code","contributor_id","description","message","kind",
+                "object_type","value","target","source","severity","issue_type");
+        requireKeys(args,allowed.toArray(String[]::new));
+        if (action.equals("rule_create")) {
+            if (existing != null || current.keySet().stream().anyMatch(k -> code.equals(k.getCheckId())))
+                throw new IllegalArgumentException("Rule code already exists: " + code);
+            for (String required : new String[]{"description","message"})
+                if (!args.containsKey(required)) throw new IllegalArgumentException("Missing or invalid " + required);
+        }
+        var definition = definition(args,existing,action.equals("rule_create"));
+        // Strict validation before persisting: a rule that does not compile is reported and not stored.
+        var check = build(definition);
+        next.put(code,definition);
+        Path backup = save(next);
+        var previous = built.remove(code);
+        var installed = registered.get(repo);
+        if (previous != null && installed != null) {
+            installed.remove(previous);
+            unregister(repo,previous);
+        }
+        rules.clear();
+        rules.putAll(next);
+        failures.get(repo).remove(code);
+        var status = new LinkedHashMap<String,Object>();
+        status.put("scope","workspace");
+        try {
+            var provider = new Provider(definition,new ICheckProvider.CheckInfo(OWNER,CATEGORY,check));
+            repo.registerChecks(provider);
+            if (!repo.getChecksWithDescriptions().containsKey(new CheckUid(code,OWNER)))
+                throw new IllegalStateException("EDT did not register " + code);
+            built.put(code,provider);
+            if (installed != null) installed.add(provider);
+            // Registration is live, but EDT only applies a new or changed check to a project after restart.
+            if (repo.getCheckUids().getOrDefault(dt,Set.of()).contains(new CheckUid(code,OWNER))) {
+                status.put("status","applied");
+            } else {
+                status.put("status","restart_required");
+                status.put("reason","The check is registered; EDT applies a new or changed dynamic check to the project after a restart");
+            }
+        } catch (RuntimeException | LinkageError notApplied) {
+            // Project check executors retain the old checks until reopening EDT. Keep the saved definition.
+            status.put("status","restart_required");
+            status.put("reason",describe(notApplied));
+        }
+        if (backup != null) result.put("state_backup",backup.toString());
+        result.put("definition",definition);
+        result.putAll(status);
         return result;
     }
-    private static String field(Map<String,Object> args,String name,String fallback) {
-        return args.containsKey(name) ? string(args,name) : fallback;
+
+    /** Builds the next definition from the request, keeping unspecified fields of the previous one. */
+    private static DynamicRule definition(Map<String,Object> args,DynamicRule old,boolean create) {
+        String kind = args.containsKey("kind") ? string(args,"kind")
+                : old != null ? old.kind()
+                : args.containsKey("source") ? DynamicRule.KIND_JAVA_SOURCE : null;
+        if (kind == null) throw new IllegalArgumentException("Missing or invalid kind");
+        boolean same = old != null && kind.equals(old.kind());
+        String target = args.containsKey("target") ? string(args,"target") : same ? old.target() : null;
+        String source = args.containsKey("source") ? string(args,"source") : same ? old.source() : null;
+        String objectType = args.containsKey("object_type") ? string(args,"object_type")
+                : same && !DynamicRule.KIND_JAVA_SOURCE.equals(kind) ? old.objectType() : null;
+        String value = args.containsKey("value") ? string(args,"value")
+                : same && !DynamicRule.KIND_JAVA_SOURCE.equals(kind) ? old.value() : null;
+        String severity = args.containsKey("severity") ? string(args,"severity") : same ? old.severity() : null;
+        String issueType = args.containsKey("issue_type") ? string(args,"issue_type") : same ? old.issueType() : null;
+        if (create) {
+            if (DynamicRule.KIND_JAVA_SOURCE.equals(kind)) {
+                if (target == null || source == null)
+                    throw new IllegalArgumentException("java_source requires target and source");
+            } else if (value == null) {
+                throw new IllegalArgumentException("The built-in kinds require value");
+            }
+        }
+        String description = args.containsKey("description") ? string(args,"description") : old == null ? null : old.description();
+        String message = args.containsKey("message") ? string(args,"message") : old == null ? null : old.message();
+        var rule = new DynamicRule(string(args,"code"),description,message,kind,
+                objectType,value,severity,issueType,target,source);
+        rule.validate();
+        return rule;
     }
+
+    private static String sha256(String text) {
+        try {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException unavailable) {
+            return null;
+        }
+    }
+
     private static String string(Map<String,Object> args,String name) {
         if (args.get(name) instanceof String s && !s.isBlank()) return s;
         throw new IllegalArgumentException("Missing or invalid " + name);
     }
+
     private static void requireKeys(Map<String,Object> args,String... keys) {
         if (!Set.of(keys).containsAll(args.keySet())) throw new IllegalArgumentException("Unexpected arguments for " + args.get("action"));
     }
