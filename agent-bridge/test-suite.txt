@@ -210,3 +210,7 @@ com.codepilot1c.core.edt.validation.ValidationOperationTest
 com.codepilot1c.core.edt.validation.ValidationTokenStoreBindingTest
 com.codepilot1c.core.tools.AnalyzeToolErrorToolTest
 com.codepilot1c.core.edt.development.BridgeDynamicCheckTest
+com.codepilot1c.core.edt.development.DynamicCheckIsolationTest
+com.codepilot1c.core.edt.development.dynamic.DynamicCheckCompilerTest
+com.codepilot1c.core.edt.development.dynamic.DynamicRuleStoreTest
+com.codepilot1c.core.edt.development.dynamic.DynamicRuleTest
