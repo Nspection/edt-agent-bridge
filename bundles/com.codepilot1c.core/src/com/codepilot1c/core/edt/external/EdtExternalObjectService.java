@@ -188,6 +188,20 @@ public class EdtExternalObjectService {
 
     /** Native EDT conversion, with output kept outside project sources. */
     public Map<String,Object> build(String projectName, String externalName, String fqn) throws Exception {
+        return build(projectName, externalName, fqn, null, null);
+    }
+
+    /** Compile an owned external object for the exact primary base already verified by the host. */
+    public Map<String,Object> buildForInfobase(String projectName, String externalName, String fqn, Path ownedBuildDirectory,
+            java.util.function.Supplier<com._1c.g5.v8.dt.platform.services.model.InfobaseReference> verifiedBase)
+            throws Exception {
+        return build(projectName, externalName, fqn, java.util.Objects.requireNonNull(ownedBuildDirectory),
+                java.util.Objects.requireNonNull(verifiedBase));
+    }
+
+    private Map<String,Object> build(String projectName, String externalName, String fqn, Path ownedBuildDirectory,
+            java.util.function.Supplier<com._1c.g5.v8.dt.platform.services.model.InfobaseReference> verifiedBase)
+            throws Exception {
         IProject base = resolveBaseProject(projectName);
         var matches = new ArrayList<Map.Entry<IExternalObjectProject,MdObject>>();
         for (var external : listExternalProjects(base, externalName)) {
@@ -196,22 +210,39 @@ public class EdtExternalObjectService {
         }
         if (matches.size()!=1) throw new IllegalArgumentException("Expected one external object belonging to the base project; found " + matches.size());
         var selected=matches.get(0);
-        var context=org.eclipse.core.runtime.Platform.getBundle("com._1c.g5.v8.dt.platform.services.core").getBundleContext();
-        var reference=context.getServiceReference(com._1c.g5.v8.dt.platform.services.core.dump.IExternalObjectDumper.class);
-        if(reference==null) throw new IllegalStateException("Native EDT external-object dumper unavailable");
-        var dumper=context.getService(reference);
-        if(dumper==null) {context.ungetService(reference);throw new IllegalStateException("Native dumper service stopped");}
-        Path directory=base.getWorkspace().getRoot().getLocation().toFile().toPath()
-            .resolve(".metadata/.plugins/com.codepilot1c.core/external-artifacts").resolve(UUID.randomUUID().toString());
-        java.nio.file.Files.createDirectories(directory);
+        Path directory;
+        if (ownedBuildDirectory == null) {
+            directory = base.getWorkspace().getRoot().getLocation().toFile().toPath()
+                    .resolve(".metadata/.plugins/com.codepilot1c.core/external-artifacts")
+                    .resolve(UUID.randomUUID().toString());
+            java.nio.file.Files.createDirectories(directory);
+        } else {
+            directory = java.nio.file.Files.createDirectory(ownedBuildDirectory);
+        }
         String suffix=selected.getValue().eClass().getName().equals("ExternalReport")?".erf":".epf";
         Path artifact=directory.resolve("artifact"+suffix);
-        try {dumper.dump(selected.getKey().getProject(),selected.getValue(),artifact,new NullProgressMonitor());}
-        finally {context.ungetService(reference);}
+        String nativeApi;
+        if (verifiedBase == null) {
+            var context=org.eclipse.core.runtime.Platform.getBundle("com._1c.g5.v8.dt.platform.services.core").getBundleContext();
+            var reference=context.getServiceReference(com._1c.g5.v8.dt.platform.services.core.dump.IExternalObjectDumper.class);
+            if(reference==null) throw new IllegalStateException("Native EDT external-object dumper unavailable");
+            var dumper=context.getService(reference);
+            if(dumper==null) {context.ungetService(reference);throw new IllegalStateException("Native dumper service stopped");}
+            try {
+                dumper.dump(selected.getKey().getProject(), selected.getValue(), artifact, new NullProgressMonitor());
+            } finally {
+                context.ungetService(reference);
+            }
+            nativeApi = "IExternalObjectDumper.dump";
+        } else {
+            NativeExternalConversion.convert(selected.getKey().getProject(), selected.getKey().getVersion(),
+                    selected.getValue(), artifact, verifiedBase);
+            nativeApi = "IExportOperationFactory+IThickClientLauncher.convertXmlExternalToBinary";
+        }
         if(!java.nio.file.Files.isRegularFile(artifact) || java.nio.file.Files.size(artifact)==0) throw new IllegalStateException("Native EDT produced no artifact");
         return Map.of("project",projectName,"external_project",selected.getKey().getProject().getName(),"object_fqn",fqn,
             "artifact_path",artifact.toString(),"artifact_sha256",com.codepilot1c.core.edt.development.RuntimeExecutionPlan.sha(java.nio.file.Files.readAllBytes(artifact)),
-            "bytes",java.nio.file.Files.size(artifact),"native_api","IExternalObjectDumper.dump");
+            "bytes",java.nio.file.Files.size(artifact),"native_api",nativeApi);
     }
 
     public ExternalObjectsResult listObjects(ExternalListObjectsRequest request) {

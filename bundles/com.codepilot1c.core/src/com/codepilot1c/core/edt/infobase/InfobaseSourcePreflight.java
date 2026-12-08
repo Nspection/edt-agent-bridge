@@ -12,7 +12,6 @@ import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.ProgressMonitorWrapper;
 import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.emf.ecore.EReference;
-import org.osgi.framework.FrameworkUtil;
 import org.w3c.dom.Element;
 import com._1c.g5.v8.dt.export.IExportFileSupport;
 import com._1c.g5.v8.dt.export.IExportOperationFactory;
@@ -266,11 +265,7 @@ final class InfobaseSourcePreflight {
 
     private static <T> T exportService(Class<T> api) throws Exception {
         try {
-            var bundle = FrameworkUtil.getBundle(IExportOperationFactory.class);
-            var plugin = bundle.loadClass("com._1c.g5.v8.dt.internal.export.ExportPlugin");
-            var injector = plugin.getMethod("getInjector").invoke(plugin.getMethod("getDefault").invoke(null));
-            var type = bundle.loadClass("com.google.inject.Injector");
-            return api.cast(type.getMethod("getInstance", Class.class).invoke(injector, api));
+            return com.codepilot1c.core.edt.external.EdtSdkExport.service(api);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
             throw blocked("sdk_export_unavailable");
         }

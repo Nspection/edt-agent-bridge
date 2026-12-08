@@ -94,7 +94,9 @@ public final class NativeHostService {
                 inventory=OwnedHostSources.advance(externalRoot,inventory,formOutputs);
                 OwnedHostSources.requireProof(inventory,objectPath+"Forms/Host/Module.bsl",moduleHash);
                 s.addProperty("external_hash",treeHash(externalRoot.resolve("src")));s.add("external_project_files",JSON.toJsonTree(inventory));write(id,s);
-                var artifact=externalService.build(project,external,"ExternalDataProcessor."+name);
+                s.addProperty("external_build_owned",true);write(id,s);
+                var artifact=externalService.buildForInfobase(project,external,"ExternalDataProcessor."+name,
+                        folder.resolve("external-build"),()->verifiedBase(s));
                 s.addProperty("artifact_path",Objects.toString(artifact.get("artifact_path")));s.addProperty("artifact_sha256",Objects.toString(artifact.get("artifact_sha256")));
                 OwnedHostSources.verifyRemaining(folder.resolve("external-project"),OwnedHostSources.requireExternalInventory(s));s.addProperty("external_hash",treeHash(folder.resolve("external-project/src")));s.addProperty("launch_strategy","external_epf");
             }else{
@@ -564,7 +566,19 @@ public final class NativeHostService {
                 }
             }
             cleanupExternalProject(id,s);
-            if(s.has("artifact_path")&&Files.exists(Path.of(string(s,"artifact_path"))))new EdtExternalObjectService().cleanupArtifact(string(s,"artifact_path"),string(s,"artifact_sha256"));
+            if (s.has("artifact_path")) {
+                Path artifact = Path.of(string(s,"artifact_path"));
+                if (Files.exists(artifact)) {
+                    if (s.has("external_build_owned")) {
+                        if (!artifact.equals(dir(id).resolve("external-build/artifact.epf"))
+                                || !fileHash(artifact).equals(string(s,"artifact_sha256"))) {
+                            throw new IllegalStateException("Owned Native artifact changed; preserve for review");
+                        }
+                    } else {
+                        new EdtExternalObjectService().cleanupArtifact(string(s,"artifact_path"),string(s,"artifact_sha256"));
+                    }
+                }
+            }
             // Keep only non-executable ownership tombstone; code, results and credentials are removed.
             boolean retain=REFRESH_THREADS.get(id)==Thread.currentThread()&&Files.isDirectory(dir(id).resolve("requests"));
             if(retain){s.addProperty("results_retained",true);s.addProperty("retained_results_sha256",treeHash(dir(id).resolve("requests")));}

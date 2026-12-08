@@ -117,6 +117,7 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/extension/ExtensionPro
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/extension/ExtensionSetPropertyStateRequest.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/extension/ExtensionSetPropertyStateResult.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/external/EdtExternalObjectService.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/external/EdtSdkExport.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/external/ExternalCreateObjectResult.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/external/ExternalCreateProcessingRequest.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/external/ExternalCreateReportRequest.java
@@ -128,6 +129,7 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/external/ExternalObjec
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/external/ExternalObjectsResult.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/external/ExternalProjectSummary.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/external/ExternalProjectsResult.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/external/NativeExternalConversion.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/forms/BslHandlerStubGenerator.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/forms/BslHandlerStubWriter.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/forms/BslKeywords.java
