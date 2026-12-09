@@ -32,6 +32,7 @@ public final class BridgeCheckRules {
     private static final Map<String,DynamicRule> rules = new LinkedHashMap<>();
     private static final Set<String> deferredUntilRestart = new HashSet<>();
     private static final String RESTART_REASON = "The definition is saved; restart EDT to apply it";
+    private static final String REMOVED_REASON = "The definition and source are removed; restart EDT to retire the running check";
     private static final Map<String,String> loadProblems = new LinkedHashMap<>();
     private static String sessionBackup;
 
@@ -247,6 +248,7 @@ public final class BridgeCheckRules {
                 result.put("reason",failure);
             } else if (existing == null) {
                 result.put("status","absent");
+                if (running != null) result.put("reason", REMOVED_REASON);
             } else if (deferredUntilRestart.contains(code)) {
                 result.put("status", "restart_required");
                 result.put("reason", RESTART_REASON);
@@ -262,6 +264,9 @@ public final class BridgeCheckRules {
         }
         if (action.equals("rule_settings")) {
             requireKeys(args,"action","project","code","contributor_id","enabled","severity","parameters");
+            if (OWNER.equals(owner) && existing == null && deferredUntilRestart.contains(code)) {
+                throw new IllegalArgumentException("Rule definition was deleted; restart EDT to retire the running check");
+            }
             if (!repo.getCheckUids().getOrDefault(dt,Set.of()).contains(uid))
                 throw new IllegalArgumentException("Rule is unavailable in project: " + uid);
             var settings = repo.getSettings(uid,project);
@@ -306,27 +311,28 @@ public final class BridgeCheckRules {
             requireKeys(args,"action","project","code","contributor_id");
             next.remove(code);
             Path backup = save(next);
-            var removed = built.remove(code);
-            // A same-session recreation must not reuse EDT's retired check slot.
+            // Removing a live provider in EDT can invalidate the shared category's next registration.
+            // The old check remains active for this session; startup installs only saved definitions.
             deferredUntilRestart.add(code);
             rules.clear();
             rules.putAll(next);
-            var installed = registered.get(repo);
-            if (removed != null && installed != null && installed.remove(removed)) unregister(repo,removed);
             failures.get(repo).remove(code);
             result.put("scope","workspace");
             result.put("deleted",true);
             if (backup != null) result.put("state_backup",backup.toString());
             // EDT keeps removed checks in running executors until restart, so deletion is not final.
             result.put("status","restart_required");
-            result.put("reason","The definition and its source are removed; running check executors stop using it after a restart");
+            result.put("registered", running != null);
+            result.put("reason", REMOVED_REASON);
             return result;
         }
         Set<String> allowed = Set.of("action","project","code","contributor_id","description","message","kind",
                 "object_type","value","target","source","severity","issue_type");
         requireKeys(args,allowed.toArray(String[]::new));
         if (action.equals("rule_create")) {
-            if (existing != null || current.keySet().stream().anyMatch(k -> code.equals(k.getCheckId())))
+            boolean retainedOwnCheck = deferredUntilRestart.contains(code)
+                    && registered.get(repo).contains(running);
+            if (existing != null || hasCreateCollision(current.keySet(), code, retainedOwnCheck))
                 throw new IllegalArgumentException("Rule code already exists: " + code);
             for (String required : new String[]{"description","message"})
                 if (!args.containsKey(required)) throw new IllegalArgumentException("Missing or invalid " + required);
@@ -374,6 +380,11 @@ public final class BridgeCheckRules {
     }
 
     /** Builds the next definition from the request, keeping unspecified fields of the previous one. */
+    static boolean hasCreateCollision(Set<CheckUid> current, String code, boolean retainedOwnCheck) {
+        return current.stream().anyMatch(uid -> code.equals(uid.getCheckId())
+                && !(retainedOwnCheck && OWNER.equals(uid.getContributorId())));
+    }
+
     private static DynamicRule definition(Map<String,Object> args,DynamicRule old,boolean create) {
         String kind = args.containsKey("kind") ? string(args,"kind")
                 : old != null ? old.kind()

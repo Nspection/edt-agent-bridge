@@ -10,6 +10,7 @@ import org.junit.Test;
 import com.codepilot1c.core.edt.development.dynamic.DynamicChecks;
 import com.codepilot1c.core.edt.development.dynamic.DynamicRule;
 import com.codepilot1c.core.edt.development.dynamic.JavaSourceCheck;
+import com.e1c.g5.v8.dt.check.settings.CheckUid;
 
 /**
  * Issue #143 requirement 6: one incompatible or broken definition must not disable the mechanism,
@@ -44,6 +45,19 @@ public class DynamicCheckIsolationTest {
         assertEquals("Every definition must be attempted", List.of("a.rule", "b.rule", "c.rule"), visited);
         assertEquals(Set.of("b.rule"), failures.keySet());
         assertTrue(failures.get("b.rule").contains("boom"));
+    }
+
+    @Test public void recreatingDeletedCheckAllowsOnlyItsRetainedBridgeRegistration() {
+        String code = "custom.rule";
+        var owned = new CheckUid(code, BridgeCheckRules.OWNER);
+        var foreign = new CheckUid(code, "another.contributor");
+        var other = new CheckUid("custom.other", BridgeCheckRules.OWNER);
+
+        assertFalse(BridgeCheckRules.hasCreateCollision(Set.of(other), code, false));
+        assertTrue(BridgeCheckRules.hasCreateCollision(Set.of(owned), code, false));
+        assertFalse(BridgeCheckRules.hasCreateCollision(Set.of(owned, other), code, true));
+        assertTrue(BridgeCheckRules.hasCreateCollision(Set.of(foreign), code, true));
+        assertTrue(BridgeCheckRules.hasCreateCollision(Set.of(owned, foreign), code, true));
     }
 
     @Test public void restoreIsolationCoversLinkageErrorsOfANewerApi() {
