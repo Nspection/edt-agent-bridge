@@ -4,6 +4,15 @@ import static org.junit.Assert.*;
 import java.util.*;
 import org.junit.Test;
 public class AgentBriefTest {
+    @Test public void compactNativeStartKeepsStructuredRecoveryCall() {
+        var blocked = new NativeHostService.CompatibilityRequired("fixture", Map.of("compatible", false)).result();
+        var compact = AgentBrief.operation(Map.of("kind", "native-host-start", "state", "DONE", "result", blocked));
+        var result = (Map<?, ?>) compact.get("result");
+        assertEquals("native_refresh_required", result.get("reason"));
+        assertEquals("not_dispatched", result.get("execution_state"));
+        assertEquals(blocked.get("next_call"), result.get("next_call"));
+    }
+
     private Map<String,Object> run() {
         Map<String,Object> r=new LinkedHashMap<>();r.put("run_id","dev-test");r.put("phase","awaiting_visual_review");r.put("terminal",false);r.put("event_cursor",45L);
         List<Map<String,Object>> events=new ArrayList<>();for(long i=1;i<=45;i++)events.add(Map.of("sequence",i,"phase","running","payload","SECRET"));r.put("events",events);

@@ -58,7 +58,7 @@ public class NativeHostChannelTest {
         hello();
         assertEquals(true, channel.status().get("connected"));
     }
-    @Test public void legacyCleanupCanUsePinnedBinaryWithoutProtocolInOldHello() throws Exception {
+    @Test public void legacyCleanupAcceptsOmittedProtocolButRejectsExplicitMismatch() throws Exception {
         channel.close();
         channel = new NativeHostChannel(root, false, false, System::nanoTime, true);
         var identity = new JsonObject();

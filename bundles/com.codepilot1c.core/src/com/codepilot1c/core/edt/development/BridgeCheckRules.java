@@ -30,6 +30,8 @@ public final class BridgeCheckRules {
     private static final Map<ICheckRepository,Map<String,String>> failures = new IdentityHashMap<>();
     private static final Map<String,Provider> built = new LinkedHashMap<>();
     private static final Map<String,DynamicRule> rules = new LinkedHashMap<>();
+    private static final Set<String> deferredUntilRestart = new HashSet<>();
+    private static final String RESTART_REASON = "The definition is saved; restart EDT to apply it";
     private static final Map<String,String> loadProblems = new LinkedHashMap<>();
     private static String sessionBackup;
 
@@ -70,6 +72,7 @@ public final class BridgeCheckRules {
         failures.put(repository, problems);
         rules.clear();
         built.clear();
+        deferredUntilRestart.clear();
         loadProblems.clear();
         DynamicRuleStore.cleanupBackups(file());
         try {
@@ -244,6 +247,9 @@ public final class BridgeCheckRules {
                 result.put("reason",failure);
             } else if (existing == null) {
                 result.put("status","absent");
+            } else if (deferredUntilRestart.contains(code)) {
+                result.put("status", "restart_required");
+                result.put("reason", RESTART_REASON);
             } else if (Objects.equals(existing,running == null ? null : running.rule()) && applicable) {
                 result.put("status","applied");
             } else {
@@ -301,6 +307,8 @@ public final class BridgeCheckRules {
             next.remove(code);
             Path backup = save(next);
             var removed = built.remove(code);
+            // A same-session recreation must not reuse EDT's retired check slot.
+            deferredUntilRestart.add(code);
             rules.clear();
             rules.putAll(next);
             var installed = registered.get(repo);
@@ -328,17 +336,23 @@ public final class BridgeCheckRules {
         var check = build(definition);
         next.put(code,definition);
         Path backup = save(next);
-        var previous = built.remove(code);
-        var installed = registered.get(repo);
-        if (previous != null && installed != null) {
-            installed.remove(previous);
-            unregister(repo,previous);
-        }
         rules.clear();
         rules.putAll(next);
         failures.get(repo).remove(code);
-        var status = new LinkedHashMap<String,Object>();
-        status.put("scope","workspace");
+        result.put("scope", "workspace");
+        result.put("definition", definition);
+        if (backup != null) result.put("state_backup", backup.toString());
+
+        // EDT can publish the ID of a replacement while retaining the old check in its executors.
+        // Keep the live provider intact and use the saved definition on the next startup.
+        if (!action.equals("rule_create") || deferredUntilRestart.contains(code)) {
+            deferredUntilRestart.add(code);
+            result.put("status", "restart_required");
+            result.put("reason", RESTART_REASON);
+            return result;
+        }
+
+        var installed = registered.get(repo);
         try {
             var provider = new Provider(definition,new ICheckProvider.CheckInfo(OWNER,CATEGORY,check));
             repo.registerChecks(provider);
@@ -346,21 +360,16 @@ public final class BridgeCheckRules {
                 throw new IllegalStateException("EDT did not register " + code);
             built.put(code,provider);
             if (installed != null) installed.add(provider);
-            // Registration is live, but EDT only applies a new or changed check to a project after restart.
-            if (repo.getCheckUids().getOrDefault(dt,Set.of()).contains(new CheckUid(code,OWNER))) {
-                status.put("status","applied");
+            if (repo.getCheckUids().getOrDefault(dt,Set.of()).contains(uid)) {
+                result.put("status","applied");
             } else {
-                status.put("status","restart_required");
-                status.put("reason","The check is registered; EDT applies a new or changed dynamic check to the project after a restart");
+                result.put("status","restart_required");
+                result.put("reason", RESTART_REASON);
             }
         } catch (RuntimeException | LinkageError notApplied) {
-            // Project check executors retain the old checks until reopening EDT. Keep the saved definition.
-            status.put("status","restart_required");
-            status.put("reason",describe(notApplied));
+            result.put("status","restart_required");
+            result.put("reason",describe(notApplied));
         }
-        if (backup != null) result.put("state_backup",backup.toString());
-        result.put("definition",definition);
-        result.putAll(status);
         return result;
     }
 

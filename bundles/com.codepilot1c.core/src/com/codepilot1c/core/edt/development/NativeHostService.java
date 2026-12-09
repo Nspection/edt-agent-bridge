@@ -193,18 +193,21 @@ public final class NativeHostService {
     }
 
     private void launch(String id,JsonObject s,boolean inMetadata,boolean legacyCleanup)throws Exception{
-        Path folder=dir(id),artifact=inMetadata?null:Path.of(string(s,"artifact_path"));
-        if((artifact!=null&&!fileHash(artifact).equals(string(s,"artifact_sha256")))||!fileHash(folder.resolve("native.zip")).equals(string(s,"native_sha256")))throw new IllegalStateException("Host artifact changed");
+        Path folder = dir(id);
+        Path artifact = legacyCleanup ? NativeHostVerification.requireLegacyArtifacts(folder, s)
+                : inMetadata ? null : Path.of(string(s, "artifact_path"));
+        if (!legacyCleanup && ((artifact != null && !fileHash(artifact).equals(string(s, "artifact_sha256")))
+                || !fileHash(folder.resolve("native.zip")).equals(string(s, "native_sha256")))) {
+            throw new IllegalStateException("Host artifact changed");
+        }
         // The fresh store is reserved during prepare, before metadata update or consent.
         // launch never creates/reconstructs history, regardless of transient lifecycle state.
         Files.deleteIfExists(folder.resolve("session.json.stage"));
-        // Legacy cleanup may reuse a verifier built with the old template. Only the pinned
-        // protocol-compatible binary proves compatibility without a declaration in the hello.
-        boolean allowLegacyCleanupHello = legacyCleanup
-                && NativePackageService.bundled().zipSha256().equals(string(s, "native_sha256"));
+        // Only the legacy absence check uses the original verified EPF and Native ZIP above.
+        // Its old form omits the declaration, but explicit protocol mismatches still fail.
         NativeHostChannel channel = RuntimeProcessLifecycle.global().create(lifecycle, folder + "/channel",
                 () -> new NativeHostChannel(folder.resolve("requests"), false, s.has("request_store_initialized"),
-                        System::nanoTime, allowLegacyCleanupHello));
+                        System::nanoTime, legacyCleanup));
         CHANNELS.put(id, channel);
         try{
         JsonObject manifest=new JsonObject();manifest.addProperty("native_protocol",NativeHostProtocol.VERSION);manifest.addProperty("port",Integer.toString(channel.port()));manifest.addProperty("token",channel.token());manifest.addProperty("native_path",folder.resolve("native.zip").toString());manifest.addProperty("metadata_form",inMetadata?"Обработка."+string(s,"name")+".Форма.Host":"");
@@ -521,6 +524,9 @@ public final class NativeHostService {
                 }return status(id);
             }
             NativeHostStorage.verifyRoot(dir(id),s);
+            if (verifierId == null && !s.has("database_verified_absent") && NativeHostVerification.needsLegacyEpf(s)) {
+                NativeHostVerification.requireLegacyArtifacts(dir(id), s);
+            }
             if(s.has("metadata_created")){ensureProjectReady(s);baseCheck(s);}s.addProperty("cleanup_in_progress",true);write(id,s);stopClient(id,s);String project=string(s,"project"),name=string(s,"name");
             if(s.has("metadata_created")&&!s.has("source_removed")){
                 Path object=objectDirectory(project,name);
@@ -562,7 +568,7 @@ public final class NativeHostService {
                 }else{
                     s.addProperty("database_removal_synchronized",true);s.addProperty("database_update_skipped",true);write(id,s);
                 }
-                if(s.has("host_layout_version")&&s.get("host_layout_version").getAsInt()>=2){
+                if (!NativeHostVerification.needsLegacyEpf(s)) {
                     var comparison=bases.compareStoredConfigurations(project,dir(id).resolve("verification"),new NullProgressMonitor());
                     Path inventory=Path.of(comparison.get("configuration_export").toString()).resolve("Configuration.xml"),report=Path.of(comparison.get("comparison_report").toString());
                     NativeHostVerification.requireStoredAbsent(inventory,report,name);baseCheck(s);
