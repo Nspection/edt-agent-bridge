@@ -16,7 +16,7 @@ public class NativeHostChannelTest {
         try(var out=connection.getOutputStream()){out.write(value.getBytes(StandardCharsets.UTF_8));}assertEquals(expected,connection.getResponseCode());
         try(var in=expected==200?connection.getInputStream():connection.getErrorStream()){return in==null?"":new String(in.readAllBytes(),StandardCharsets.UTF_8);}finally{connection.disconnect();}
     }
-    private void hello()throws Exception{post("/hello","{\"configuration\":\"Fixture\",\"user\":\"Audit\",\"platform\":\"8.3.27\"}",true,200);}
+    private void hello()throws Exception{post("/hello","{\"configuration\":\"Fixture\",\"user\":\"Audit\",\"platform\":\"8.3.27\",\"native_protocol\":2}",true,200);}
     @Test public void externalAndEmbeddedProcessorsUseActualDefaultFormSlot(){
         var strategy=com.codepilot1c.core.edt.forms.FormOwnerStrategy.defaultStrategy();
         for(String owner:List.of("DataProcessor","Report","ExternalDataProcessor","ExternalReport"))assertEquals("setDefaultForm",strategy.resolveDefaultSetter(owner,com.codepilot1c.core.edt.forms.FormUsage.OBJECT));
@@ -36,6 +36,40 @@ public class NativeHostChannelTest {
         }
         assertTrue(source.contains("ТипЗнч(Ответ) <> Тип(\"Строка\") Или Ответ <> ОжидаемыйОтвет"));
         assertTrue(source.indexOf("HostRequireNativeReply(КомпонентаАгента.Hello(")<source.indexOf("HostStage(\"ready\")"));
+        int compatibilityCheck = source.indexOf("HostCompatibleCapabilities(НастройкиАгента.native_protocol)");
+        int incompatibleStage = source.indexOf("HostStage(\"native_protocol_incompatible\")");
+        int configure = source.indexOf("HostRequireNativeReply(КомпонентаАгента.Configure(");
+        assertTrue(compatibilityCheck >= 0 && compatibilityCheck < incompatibleStage && incompatibleStage < configure);
+    }
+    @Test public void rejectsMissingOrIncompatibleNativeProtocolBeforeHandshake() throws Exception {
+        var identity = new JsonObject();
+        identity.addProperty("configuration", "Fixture");
+        identity.addProperty("user", "Audit");
+        identity.addProperty("platform", "8.3.27");
+        for (String invalid : List.of("null", "1", "3", "2.1", "\"2\"", "true", "[]")) {
+            identity.add("native_protocol", JsonParser.parseString(invalid));
+            post("/hello", identity.toString(), true, 400);
+            assertEquals(false, channel.status().get("handshake_completed"));
+        }
+        identity.remove("native_protocol");
+        post("/hello", identity.toString(), true, 400);
+        post("/poll", "{}", true, 400);
+        assertEquals(false, channel.status().get("connected"));
+        hello();
+        assertEquals(true, channel.status().get("connected"));
+    }
+    @Test public void legacyCleanupCanUsePinnedBinaryWithoutProtocolInOldHello() throws Exception {
+        channel.close();
+        channel = new NativeHostChannel(root, false, false, System::nanoTime, true);
+        var identity = new JsonObject();
+        identity.addProperty("configuration", "Fixture");
+        identity.addProperty("user", "Audit");
+        identity.addProperty("platform", "8.3.27");
+        identity.addProperty("native_protocol", 3);
+        post("/hello", identity.toString(), true, 400);
+        identity.remove("native_protocol");
+        post("/hello", identity.toString(), true, 200);
+        assertEquals(true, channel.status().get("connected"));
     }
     @Test public void rejectsUnauthenticatedRequests()throws Exception{post("/hello","{}",false,403);assertEquals(false,channel.status().get("connected"));}
     @Test public void claimIsNeverRedeliveredAfterLostPollResponse()throws Exception{
@@ -81,7 +115,7 @@ public class NativeHostChannelTest {
         try(var recovered=new NativeHostChannel(root)){
             var c=(java.net.HttpURLConnection)new URL("http://127.0.0.1:"+recovered.port()+"/hello").openConnection();
             c.setRequestMethod("POST");c.setDoOutput(true);c.setConnectTimeout(2000);c.setReadTimeout(2000);c.setRequestProperty("Authorization","Bearer "+recovered.token());
-            try(var out=c.getOutputStream()){out.write("{\"configuration\":\"Fixture\",\"user\":\"Audit\",\"platform\":\"8.3.27\"}".getBytes(StandardCharsets.UTF_8));}
+            try(var out=c.getOutputStream()){out.write("{\"configuration\":\"Fixture\",\"user\":\"Audit\",\"platform\":\"8.3.27\",\"native_protocol\":2}".getBytes(StandardCharsets.UTF_8));}
             try{assertEquals(200,c.getResponseCode());}finally{c.disconnect();}
             assertEquals("cancelled",recovered.submit("key0","server","x",Map.of()).get("state"));
             try{recovered.submit("extra","server","x",Map.of());fail("Limit must include persisted claims");}catch(IllegalStateException expected){}

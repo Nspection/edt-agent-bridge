@@ -16,6 +16,23 @@ public class NativePackageServiceTest {
  @Test public void concurrentWarmupAndMcpPrepareDownloadOnce()throws Exception{byte[] bytes=zip("AgentHostNative.dll","x86_64");Path root=temp.newFolder().toPath();var count=new AtomicInteger();var entered=new CountDownLatch(1);var gate=new CountDownLatch(1);var s=new NativePackageService(root,descriptor(bytes),(u,p,c)->{count.incrementAndGet();entered.countDown();gate.await(3,TimeUnit.SECONDS);Files.write(p,bytes);});var other=service(root,bytes,count);var pool=Executors.newFixedThreadPool(2);try{var a=pool.submit(()->s.ensure(()->false,p->{}));assertTrue(entered.await(2,TimeUnit.SECONDS));var b=pool.submit(()->other.ensure(()->false,p->{}));gate.countDown();assertEquals(true,a.get(5,TimeUnit.SECONDS).get("ready"));assertEquals(true,b.get(5,TimeUnit.SECONDS).get("ready"));assertEquals(1,count.get());}finally{gate.countDown();pool.shutdownNow();}}
  @Test public void cancellationCannotPublishArtifact()throws Exception{byte[] bytes=zip("AgentHostNative.dll","x86_64");var stopped=new java.util.concurrent.atomic.AtomicBoolean();var s=new NativePackageService(temp.newFolder().toPath(),descriptor(bytes),(u,p,c)->{Files.write(p,bytes);stopped.set(true);});assertThrows(IOException.class,()->s.ensure(stopped::get,p->{}));assertFalse(Files.exists(s.archive()));}
  @Test public void redirectOriginsAreBounded(){assertTrue(NativePackageService.allowedDownload(URI.create("https://release-assets.githubusercontent.com/file?signature=transient")));for(String u:List.of("http://github.com/file","https://evil.test/file","https://github.com.evil.test/file","https://user@github.com/file","https://github.com:444/file"))assertFalse(NativePackageService.allowedDownload(URI.create(u)));}
+ @Test public void descriptorUsesProtocolIndependentlyOfReleaseTag() throws Exception {
+  com.google.gson.JsonObject descriptor;
+  try (var input = NativePackageService.class.getResourceAsStream("/resources/agent-host/native-package.json")) {
+   descriptor = com.google.gson.JsonParser.parseReader(new InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8))
+     .getAsJsonObject();
+  }
+  for (String release : List.of("v1.4.0.older", "v9.8.7.newer")) {
+   descriptor.addProperty("release_tag", release);
+   assertEquals(release, NativePackageService.parseDescriptor(descriptor).releaseTag());
+  }
+  for (String invalid : List.of("null", "1", "3", "2.1", "\"2\"", "true", "[]")) {
+   descriptor.add("protocol", com.google.gson.JsonParser.parseString(invalid));
+   assertThrows(IOException.class, () -> NativePackageService.parseDescriptor(descriptor));
+  }
+  descriptor.remove("protocol");
+  assertThrows(IOException.class, () -> NativePackageService.parseDescriptor(descriptor));
+ }
  @Test public void descriptorPinsCurrentNativeSources()throws Exception{var d=NativePackageService.bundled();assertEquals("screenshot_png",d.features().get(0));var r=Path.of("native/agent-host");var files=new ArrayList<Path>();files.add(r.resolve("AgentHost.cpp"));files.add(r.resolve("agent-host.def"));try(var headers=Files.list(r.resolve("include"))){headers.filter(p->p.toString().endsWith(".h")).sorted().forEach(files::add);}var text=new StringBuilder();for(Path f:files){byte[] bytes=Files.readString(f).replace("\r\n","\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);text.append(r.relativize(f).toString().replace('\\','/')).append('\n').append(digest(bytes)).append('\n');}try(var in=NativePackageService.class.getResourceAsStream("/resources/agent-host/native-package.json")){var json=com.google.gson.JsonParser.parseString(new String(in.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();assertEquals(json.get("native_sources_sha256").getAsString(),digest(text.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)));}}
  @Test public void customPackageArgumentsRemainExplicitAndUnmodified()throws Exception{var a=Map.<String,Object>of("native_path","custom.zip","expected_native_sha256","a".repeat(64));assertSame(a,NativePackageManager.getInstance().resolve(a));assertThrows(IllegalArgumentException.class,()->NativePackageManager.getInstance().resolve(Map.of("native_path","only.zip")));}
 }

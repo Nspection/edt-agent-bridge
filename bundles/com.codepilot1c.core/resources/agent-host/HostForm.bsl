@@ -64,10 +64,17 @@
             ВызватьИсключение "Native component connection failed";
         КонецЕсли;
         КомпонентаАгента = Новый("AddIn.BridgeAgent.AgentHost");
+        ВозможностиКомпоненты = HostCompatibleCapabilities(НастройкиАгента.native_protocol);
+        Если ВозможностиКомпоненты = Неопределено Тогда
+            HostStage("native_protocol_incompatible");
+            Сообщить("Unsupported Native host protocol");
+            Возврат;
+        КонецЕсли;
         HostStage("configuring_channel");
         HostRequireNativeReply(КомпонентаАгента.Configure(Строка(НастройкиАгента.port), НастройкиАгента.token), "configured", "Configure");
         ДанныеСеанса = HostInfo();
         ДанныеСеанса.Вставить("form", ЭтаФорма.ИмяФормы);
+        ДанныеСеанса.Вставить("native_protocol", ВозможностиКомпоненты.protocol);
         ДанныеСеанса.Вставить("native_features", Новый Массив);
         ВозможностиОбработки = Новый Массив;
         ВозможностиОбработки.Добавить("batch_controls_v1");
@@ -77,12 +84,11 @@
         АгентРасширенныйЗахват = Ложь;
         АгентАсинхронныйЗахват = Ложь;
         Попытка
-            ВозможностиКомпоненты = HostReadJSON(КомпонентаАгента.Capabilities());
             ДанныеСеанса.native_features = ВозможностиКомпоненты.features;
             АгентРасширенныйЗахват = ВозможностиКомпоненты.features.Найти("armed_popup_capture_v1") <> Неопределено;
             АгентАсинхронныйЗахват = ВозможностиКомпоненты.features.Найти("async_window_print_v1") <> Неопределено;
         Исключение
-            // Older transport components remain usable without screenshot steps.
+            // Optional screenshot features are independent of the wire protocol.
         КонецПопытки;
         АгентЗанят = Ложь;
         ОшибкиКанала = 0;
@@ -99,6 +105,22 @@
 #КонецОбласти
 
 #Область СлужебныеПроцедурыИФункции
+
+&НаКлиенте
+Функция HostCompatibleCapabilities(ОжидаемыйПротокол)
+    Попытка
+        Возможности = HostReadJSON(КомпонентаАгента.Capabilities());
+        Протокол = Неопределено;
+        Если Возможности.Свойство("protocol", Протокол)
+            И ТипЗнч(Протокол) = Тип("Число")
+            И Протокол = ОжидаемыйПротокол Тогда
+            Возврат Возможности;
+        КонецЕсли;
+    Исключение
+        // Components that cannot declare their wire protocol cannot open the channel.
+    КонецПопытки;
+    Возврат Неопределено;
+КонецФункции
 
 &НаКлиенте
 Процедура HostRequireNativeReply(Ответ, ОжидаемыйОтвет, Операция)
