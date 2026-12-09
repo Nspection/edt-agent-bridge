@@ -95,7 +95,7 @@ public final class Logic implements CheckLogic {
 | Действие | Обязательные поля | Результат |
 |---|---|---|
 | `rule_create` | `project`, `code`, `description`, `message`, `kind` и поля вида | `applied`, `restart_required` или ошибка; исходник компилируется до сохранения |
-| `rule_update` | `project`, `code`, `contributor_id` и изменяемые поля | можно заменить только `source`, только `message` или весь набор |
+| `rule_update` | `project`, `code`, `contributor_id` и изменяемые поля | компилирует и сохраняет изменённое правило, возвращает `restart_required` |
 | `rule_delete` | `project`, `code`, `contributor_id` | удаляет определение вместе с исходником и возвращает `restart_required`: исполняющие проверки проекта перестают использовать удалённую проверку после перезапуска EDT |
 | `rule_status` | `project`, `code`, `contributor_id` | определение без исходника, `status`, `reason`, `registered`, `project_applicable`, `source_sha256`, `source_chars`, `compiler`, `spi_version`, `load_problems` при проблемах чтения файла; `include_source=true` дополнительно возвращает исходник |
 | `rule_settings` | `project`, `code`, `contributor_id`, `enabled`/`severity`/`parameters` | применяет настройки проекта и возвращает прочитанные значения |
@@ -105,11 +105,13 @@ public final class Logic implements CheckLogic {
 
 Если файл определений не удалось прочитать полностью, Bridge один раз за сеанс сохраняет его копию `dynamic-checks.json.corrupt-<время>` перед следующей записью, возвращает путь в `state_backup` **только в ответе `rule_create`, `rule_update` или `rule_delete`, если эта операция создала копию**, и очищает `load_problems`/`state_backup` после успешной записи. Копии предыдущих сеансов удаляются при старте EDT; нечитаемое определение попадает одной записью в лог EDT с кодом и причиной.
 
-Статусы: `applied` — определение сохранено, проверка зарегистрирована и применима к проекту; `restart_required` — определение сохранено, проверка зарегистрирована, но EDT применит новую или изменённую проверку к проекту после перезапуска; `error` — определение сохранено, но не компилируется или не регистрируется (см. `reason`); `absent` — определения нет.
+Статусы: `applied` — определение сохранено, проверка зарегистрирована и применима к проекту; `restart_required` — определение сохранено, EDT применит его к проекту после перезапуска; `error` — определение сохранено, но не компилируется или не регистрируется (см. `reason`); `absent` — определения нет.
 
 ```json
 {"action":"rule_settings","project":"Demo","code":"custom.callparams","contributor_id":"com.codepilot1c.core","severity":"MAJOR","parameters":{"maxExtra":"1"}}
 ```
+
+До перезапуска EDT может выполнять предыдущую версию правила. Последовательные `rule_update` проверяют и сохраняют последнюю версию. Если удалить правило до перезапуска, сохранённое определение и исходник удаляются.
 
 ## Обновление EDT и Bridge
 
