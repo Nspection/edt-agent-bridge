@@ -4,9 +4,14 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import urllib.error
 import urllib.request
 
-MAVEN_CENTRAL = "https://repo.maven.apache.org/maven2/"
+MAVEN_CENTRAL_MIRRORS = (
+    "https://maven-central.storage-download.googleapis.com/maven2/",
+    "https://repo.maven.apache.org/maven2/",
+    "https://repo1.maven.org/maven2/",
+)
 DEPENDENCIES = {
     "junit/junit/4.13.2/junit-4.13.2.jar":
         "8e495b634469d64fb8acfa3495a065cbacc8a0fff55ce1e31007be4c16dc57d3",
@@ -26,11 +31,23 @@ PRODUCT_CLASSES = ("DynamicRule", "DynamicClasspath", "DynamicCheckCompiler", "E
 TEST_CLASSES = ("DynamicClasspathTest", "EcjSourceCompilerTest")
 
 
+def download(artifact):
+    last_error = None
+    for mirror in MAVEN_CENTRAL_MIRRORS:
+        try:
+            request = urllib.request.Request(mirror + artifact, headers={"User-Agent": "EDT-Agent-Bridge-CI"})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                return response.read(8 * 1024 * 1024)
+        except (urllib.error.URLError, TimeoutError) as error:
+            last_error = error
+            print(f"Dependency request failed at {mirror}: {error}; trying the next mirror", flush=True)
+    raise RuntimeError(f"Could not download {artifact} from Maven Central mirrors") from last_error
+
+
 def download_dependencies(work):
     jars = []
     for artifact, expected in DEPENDENCIES.items():
-        with urllib.request.urlopen(MAVEN_CENTRAL + artifact, timeout=30) as response:
-            data = response.read(8 * 1024 * 1024)
+        data = download(artifact)
         if hashlib.sha256(data).hexdigest() != expected:
             raise RuntimeError(f"SHA-256 mismatch for {artifact}")
         jar = work / Path(artifact).name
