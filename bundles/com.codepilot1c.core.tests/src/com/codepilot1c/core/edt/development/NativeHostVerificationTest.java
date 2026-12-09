@@ -2,8 +2,45 @@
 package com.codepilot1c.core.edt.development;
 import static org.junit.Assert.*;
 import org.junit.Test;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
+import com.google.gson.JsonObject;
+import org.junit.Rule;
+import org.junit.rules.TemporaryFolder;
 public class NativeHostVerificationTest {
+    @Rule public TemporaryFolder temp = new TemporaryFolder();
+
+    @Test public void originalCustomNativeArchiveAndVerifierRemainUsableForLegacyCleanup() throws Exception {
+        Path host = temp.newFolder("owned-host").toPath();
+        Path epf = temp.newFile("original-verifier.epf").toPath();
+        Path archive = host.resolve("native.zip");
+        Files.writeString(epf, "older verified host form");
+        Files.writeString(archive, "caller-supplied native archive fixture");
+        var state = new JsonObject();
+        state.addProperty("mode", "metadata");
+        state.addProperty("metadata_created", true);
+        state.addProperty("artifact_path", epf.toString());
+        state.addProperty("artifact_sha256", NativePackageService.sha(epf));
+        state.addProperty("native_sha256", NativePackageService.sha(archive));
+        assertNotEquals(NativePackageService.bundled().zipSha256(), state.get("native_sha256").getAsString());
+        assertEquals(epf, NativeHostVerification.requireLegacyArtifacts(host, state));
+
+        state.addProperty("host_layout_version", 2);
+        assertThrows(IllegalStateException.class, () -> NativeHostVerification.requireLegacyArtifacts(host, state));
+        state.addProperty("host_layout_version", 1);
+        state.addProperty("mode", "external");
+        assertThrows(IllegalStateException.class, () -> NativeHostVerification.requireLegacyArtifacts(host, state));
+        state.addProperty("mode", "metadata");
+        Files.writeString(epf, "tampered EPF");
+        assertThrows(IllegalStateException.class, () -> NativeHostVerification.requireLegacyArtifacts(host, state));
+        Files.writeString(epf, "older verified host form");
+        Files.writeString(archive, "tampered archive");
+        assertThrows(IllegalStateException.class, () -> NativeHostVerification.requireLegacyArtifacts(host, state));
+        Files.delete(archive);
+        assertThrows(IllegalStateException.class, () -> NativeHostVerification.requireLegacyArtifacts(host, state));
+    }
+
     @Test public void sameConnectionWithDifferentUuidCannotCertifyCleanup(){
         try{NativeHostVerification.requireSameBase("owned-uuid","connection",Map.of("base_uuid","other-uuid","base_identity_sha256","connection"));fail();}catch(IllegalArgumentException expected){}
     }

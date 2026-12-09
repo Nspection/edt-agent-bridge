@@ -144,6 +144,10 @@ public final class NativeHostService {
             JsonObject s=read(id);requireParentRefresh(s);if(s.has("refresh_in_progress")||Files.exists(refreshFile(id)))throw new IllegalStateException("Host refresh reserved; inspect refresh_status");if(CHANNELS.containsKey(id)){if(requestedPresentation!=null&&!requestedPresentation.equals(presentation(s)))throw new IllegalStateException("stop_required_to_change_presentation");return status(id);}
             if(s.has("cleanup_in_progress"))throw new IllegalStateException("Cleanup is pending; finish cleanup before starting");
             if(!Set.of("prepared","stopped").contains(string(s,"state")))throw new IllegalStateException("Host is not prepared/stopped");
+            var compatibility = currentness(id);
+            if (!Boolean.TRUE.equals(compatibility.get("compatible"))) {
+                throw new CompatibilityRequired(id, compatibility);
+            }
             if(requestedPresentation!=null){s.addProperty("presentation",presentation(Map.of("presentation",requestedPresentation)));write(id,s);}
             requireDesktop(s);ensureProjectReady(s);baseCheck(s);
             if(string(s,"mode").equals("metadata")){
@@ -176,7 +180,7 @@ public final class NativeHostService {
     public Map<String,Object> consent(Map<String,Object> args)throws Exception {String action=RuntimeExecutionPlan.required(args,"action");if(action.startsWith("consent_revoke"))return RuntimeConsentPolicy.operation("edt_runtime_host",Map.of(),Map.of(),args);String id=RuntimeExecutionPlan.required(args,"host_id");return RuntimeConsentPolicy.operation("edt_runtime_host",Map.of("host_id",id),consentScope(id),args);}
     private void requireConsent(String id,JsonObject state)throws Exception {if("external".equals(string(state,"mode"))){RuntimeConsentPolicy.assertToolAllowed("edt_runtime_host");RuntimeConsentPolicy.workspace().requireUse(consentScope(id),TaskSessionService.object(JSON.fromJson(state.get("consent_lease"),Map.class)));}}
     private Map<String,Object> startupContext(String id)throws Exception {
-        JsonObject s=read(id);baseCheck(s);requireConsent(id,s);var bootChannel=CHANNELS.get(id);NativeStartupInspection.requirePending(string(s,"state"),bootChannel!=null,bootChannel!=null&&Boolean.TRUE.equals(bootChannel.status().get("handshake_completed")));var process=PROCESSES.get(id);if(process==null||!process.isAlive()||!process.info().startInstant().orElseThrow().equals(Instant.parse(string(s,"process_start"))))throw new IllegalStateException("Owned Native process changed");
+        JsonObject s=read(id);baseCheck(s);requireConsent(id,s);var bootChannel=CHANNELS.get(id);NativeStartupInspection.requirePending(string(s,"state"),bootChannel!=null,bootChannel!=null&&Boolean.TRUE.equals(bootChannel.status().get("handshake_completed")));if(isStartupFailure(startupStage(id)))throw new IllegalStateException("Native initialization failed; inspect status before retrying");var process=PROCESSES.get(id);if(process==null||!process.isAlive()||!process.info().startInstant().orElseThrow().equals(Instant.parse(string(s,"process_start"))))throw new IllegalStateException("Owned Native process changed");
         var info=process.info();var argv=info.arguments().map(List::of).orElseGet(()->{try{return ClientBindingVerifier.windowsArguments(process.pid(),info.command().orElseThrow(),info.startInstant().orElseThrow());}catch(Exception unavailable){throw new IllegalStateException("Native process target unavailable");}});
         var base=verifiedBase(s);if(!ClientBindingVerifier.processTarget(argv).equals(ClientBindingVerifier.targetHash(base.getConnectionString().asConnectionString())))throw new IllegalStateException("Native process base changed");
         var out=new LinkedHashMap<String,Object>();out.put("pid",process.pid());out.put("started",info.startInstant().orElseThrow().toString());out.put("executable",info.command().orElseThrow());out.put("capability","native_external");out.put("consent_scope",consentScope(id));out.put("consent_lease",JSON.fromJson(s.get("consent_lease"),Map.class));for(String k:List.of("artifact_path","artifact_sha256","native_sha256"))out.put(k,string(s,k));out.put("native_path",dir(id).resolve("native.zip").toString());out.put("module_caption",string(s,"name")+" (Owned temporary runtime host "+id+")");return out;
@@ -184,15 +188,29 @@ public final class NativeHostService {
     public Map<String,Object> startupInspect(String id)throws Exception {if(presentation(read(id)).equals("isolated")){var out=new LinkedHashMap<>(status(id));out.put("startup_inspection_performed",false);out.put("startup_input_dispatched",false);out.put("assistance","isolated_desktop_input_unavailable_no_foreground_fallback");return out;}return NativeStartupInspection.inspect(id,()->status(id),()->StartupConsentService.inspect(dir(id),()->startupContext(id),"edt_runtime_host",Map.of("host_id",id)));}
     public Map<String,Object> startupAnswer(Map<String,Object> args)throws Exception {String id=RuntimeExecutionPlan.required(args,"host_id");if(presentation(read(id)).equals("isolated"))throw new IllegalStateException("Isolated desktop input unavailable; explicit visible restart required");return StartupConsentService.answer(dir(id),()->startupContext(id),args);}
     public Map<String,Object> resume(String id)throws Exception {var s=read(id);requireConsent(id,s);StartupConsentService.requireNoUnknown(dir(id));if(presentation(s).equals("visible")&&!"running".equals(status(id).get("state")))startupContext(id);return status(id);}
-    private void launch(String id,JsonObject s,boolean inMetadata)throws Exception{
-        Path folder=dir(id),artifact=inMetadata?null:Path.of(string(s,"artifact_path"));
-        if((artifact!=null&&!fileHash(artifact).equals(string(s,"artifact_sha256")))||!fileHash(folder.resolve("native.zip")).equals(string(s,"native_sha256")))throw new IllegalStateException("Host artifact changed");
+    private void launch(String id, JsonObject state, boolean inMetadata) throws Exception {
+        launch(id, state, inMetadata, false);
+    }
+
+    private void launch(String id,JsonObject s,boolean inMetadata,boolean legacyCleanup)throws Exception{
+        Path folder = dir(id);
+        Path artifact = legacyCleanup ? NativeHostVerification.requireLegacyArtifacts(folder, s)
+                : inMetadata ? null : Path.of(string(s, "artifact_path"));
+        if (!legacyCleanup && ((artifact != null && !fileHash(artifact).equals(string(s, "artifact_sha256")))
+                || !fileHash(folder.resolve("native.zip")).equals(string(s, "native_sha256")))) {
+            throw new IllegalStateException("Host artifact changed");
+        }
         // The fresh store is reserved during prepare, before metadata update or consent.
         // launch never creates/reconstructs history, regardless of transient lifecycle state.
         Files.deleteIfExists(folder.resolve("session.json.stage"));
-        NativeHostChannel channel=RuntimeProcessLifecycle.global().create(lifecycle,folder+"/channel",()->new NativeHostChannel(folder.resolve("requests"),false,s.has("request_store_initialized")));CHANNELS.put(id,channel);
+        // Only the legacy absence check uses the original verified EPF and Native ZIP above.
+        // Its old form omits the declaration, but explicit protocol mismatches still fail.
+        NativeHostChannel channel = RuntimeProcessLifecycle.global().create(lifecycle, folder + "/channel",
+                () -> new NativeHostChannel(folder.resolve("requests"), false, s.has("request_store_initialized"),
+                        System::nanoTime, legacyCleanup));
+        CHANNELS.put(id, channel);
         try{
-        JsonObject manifest=new JsonObject();manifest.addProperty("port",Integer.toString(channel.port()));manifest.addProperty("token",channel.token());manifest.addProperty("native_path",folder.resolve("native.zip").toString());manifest.addProperty("metadata_form",inMetadata?"Обработка."+string(s,"name")+".Форма.Host":"");
+        JsonObject manifest=new JsonObject();manifest.addProperty("native_protocol",NativeHostProtocol.VERSION);manifest.addProperty("port",Integer.toString(channel.port()));manifest.addProperty("token",channel.token());manifest.addProperty("native_path",folder.resolve("native.zip").toString());manifest.addProperty("metadata_form",inMetadata?"Обработка."+string(s,"name")+".Форма.Host":"");
         Path config=folder.resolve("session.json");Files.writeString(config,manifest.toString(),StandardCharsets.UTF_8);privateFile(config);
             String project=string(s,"project");var base=verifiedBase(s);var info=runtime.resolveThickClientInfo(base);
             var builder=new RuntimeExecutionCommandBuilder(info.component().getFile(),ThickClientMode.ENTERPRISE);
@@ -257,6 +275,10 @@ public final class NativeHostService {
     }
 
     private void requireHistory(String id,JsonObject state)throws Exception {if(state.has("request_store_initialized"))NativeHostChannel.requireIndexedHistory(dir(id).resolve("requests"));}
+    private static boolean isStartupFailure(String phase) {
+        return "initialization_failed".equals(phase) || "native_protocol_incompatible".equals(phase);
+    }
+
     private String startupStage(String id)throws Exception{
         Path file=dir(id).resolve("session.json.stage");if(!Files.exists(file))return "";
         if(Files.isSymbolicLink(file)||!Files.isRegularFile(file)||Files.size(file)>128)throw new IllegalStateException("Startup stage storage changed");
@@ -297,7 +319,7 @@ public final class NativeHostService {
             }
         }
         boolean custom=state.has("native_origin")?"custom".equals(string(state,"native_origin")):integrity&&!binary;boolean compatible=owned&&template&&(binary||custom&&integrity);
-        var out=new LinkedHashMap<String,Object>();out.put("state",compatible?(binary?"current":"custom_verified"):!present?"missing":"refresh_required");out.put("compatible",compatible);out.put("required_native_release",descriptor.releaseTag());out.put("actual_native_release",descriptor.zipSha256().equals(actual)?descriptor.releaseTag():state.has("native_release")?string(state,"native_release"):custom?"custom":"unknown");out.put("required_features",descriptor.features());out.put("actual_protocol",descriptor.zipSha256().equals(actual)?2:null);out.put("required_protocol",2);out.put("required_native_sha256",descriptor.zipSha256());out.put("actual_native_sha256",present?actual:null);out.put("recorded_native_sha256",state.has("native_sha256")?string(state,"native_sha256"):null);out.put("native_current",binary);out.put("template_current",template);out.put("owned_sources_unchanged",owned);out.put("required_template_sha256",templateHash());out.put("network_checked",false);out.put("custom_package",custom);out.put("native_integrity",integrity);
+        var out=new LinkedHashMap<String,Object>();out.put("state",compatible?(binary?"current":"custom_verified"):!present?"missing":"refresh_required");out.put("compatible",compatible);out.put("required_native_release",descriptor.releaseTag());out.put("actual_native_release",descriptor.zipSha256().equals(actual)?descriptor.releaseTag():state.has("native_release")?string(state,"native_release"):custom?"custom":"unknown");out.put("required_features",descriptor.features());out.put("actual_protocol",descriptor.zipSha256().equals(actual)?NativeHostProtocol.VERSION:null);out.put("required_protocol",NativeHostProtocol.VERSION);out.put("required_native_sha256",descriptor.zipSha256());out.put("actual_native_sha256",present?actual:null);out.put("recorded_native_sha256",state.has("native_sha256")?string(state,"native_sha256"):null);out.put("native_current",binary);out.put("template_current",template);out.put("owned_sources_unchanged",owned);out.put("required_template_sha256",templateHash());out.put("network_checked",false);out.put("custom_package",custom);out.put("native_integrity",integrity);
         if(!compatible)out.put("next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_runtime_host","args",Map.of("action","refresh_preview","host_id",id))));return out;
     }
     private void requireParentRefresh(JsonObject s)throws Exception{
@@ -439,7 +461,11 @@ public final class NativeHostService {
         out.put("external_registration_present",registered);out.put("external_files_present",files);
         if(s.has("cleaned") && s.get("cleaned").getAsBoolean() && (registered||files)){out.put("cleaned",false);out.put("state","cleanup_incomplete");}
         var channel=CHANNELS.get(id);if(channel!=null){out.put("channel",channel.status());if(Boolean.TRUE.equals(channel.status().get("connected"))&&!s.has("cleanup_in_progress"))out.put("state","running");}
-        String stage=startupStage(id);if(!stage.isEmpty()){String value=stage;out.put("startup_phase",value);if(NativeStartupInspection.activePhase(string(s,"state"))&&(value.equals("initialization_failed")||value.equals("transport_failed"))){out.put("state",value);if(channel!=null&&value.equals("transport_failed")){channel.transportFailed();out.put("channel",channel.status());}}}
+        String stage=startupStage(id);if(!stage.isEmpty()){String value=stage;out.put("startup_phase",value);if(NativeStartupInspection.activePhase(string(s,"state"))&&(isStartupFailure(value)||value.equals("transport_failed"))){out.put("state",isStartupFailure(value)?"initialization_failed":value);if(channel!=null&&value.equals("transport_failed")){channel.transportFailed();out.put("channel",channel.status());}}}
+        if ("native_protocol_incompatible".equals(stage) && NativeStartupInspection.activePhase(string(s, "state"))) {
+            out.put("startup_reason", "native_protocol_incompatible");
+            out.put("next_call", RuntimeConsentPolicy.call("edt_runtime_host", Map.of("action", "stop", "host_id", id)));
+        }
         Process process=PROCESSES.get(id);boolean processVerified=process!=null&&process.isAlive()&&s.has("pid")&&process.pid()==s.get("pid").getAsLong()&&process.info().startInstant().map(Object::toString).orElse("").equals(string(s,"process_start"));out.put("owned_process_alive",processVerified);
         if(channel!=null&&s.has("pid")&&!processVerified){if(process!=null&&!process.isAlive())channel.clientExited();out.put("channel",channel.status());out.put("state",process!=null&&!process.isAlive()?"client_exited":"process_identity_unverified");if(process!=null&&!process.isAlive())out.put("exit_code",process.exitValue());}
         if(!"transport_failed".equals(out.get("state"))&&channel!=null&&processVerified&&Boolean.TRUE.equals(channel.status().get("handshake_completed"))&&!Boolean.TRUE.equals(channel.status().get("connected"))&&!s.has("cleanup_in_progress"))out.put("state","contact_stale");
@@ -498,6 +524,9 @@ public final class NativeHostService {
                 }return status(id);
             }
             NativeHostStorage.verifyRoot(dir(id),s);
+            if (verifierId == null && !s.has("database_verified_absent") && NativeHostVerification.needsLegacyEpf(s)) {
+                NativeHostVerification.requireLegacyArtifacts(dir(id), s);
+            }
             if(s.has("metadata_created")){ensureProjectReady(s);baseCheck(s);}s.addProperty("cleanup_in_progress",true);write(id,s);stopClient(id,s);String project=string(s,"project"),name=string(s,"name");
             if(s.has("metadata_created")&&!s.has("source_removed")){
                 Path object=objectDirectory(project,name);
@@ -539,19 +568,19 @@ public final class NativeHostService {
                 }else{
                     s.addProperty("database_removal_synchronized",true);s.addProperty("database_update_skipped",true);write(id,s);
                 }
-                if(s.has("host_layout_version")&&s.get("host_layout_version").getAsInt()>=2){
+                if (!NativeHostVerification.needsLegacyEpf(s)) {
                     var comparison=bases.compareStoredConfigurations(project,dir(id).resolve("verification"),new NullProgressMonitor());
                     Path inventory=Path.of(comparison.get("configuration_export").toString()).resolve("Configuration.xml"),report=Path.of(comparison.get("comparison_report").toString());
                     NativeHostVerification.requireStoredAbsent(inventory,report,name);baseCheck(s);
                     s.addProperty("database_verified_absent",true);s.addProperty("database_verification_strategy","platform_main_database_comparison");s.addProperty("verification_snapshot_sha256",comparison.get("snapshot_sha256").toString());s.addProperty("verification_generation",comparison.get("configuration_generation").toString());s.addProperty("verification_report_sha256",fileHash(report));s.addProperty("verification_inventory_sha256",fileHash(inventory));write(id,s);
                 }else{
                 // Independent runtime lookup proves absence, rather than inferring it only from file deletion.
-                launch(id,s,false);NativeHostChannel channel=CHANNELS.get(id);long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(45);
+                launch(id,s,false,true);NativeHostChannel channel=CHANNELS.get(id);long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(45);
                 try {
                 while(!Boolean.TRUE.equals(channel.status().get("connected"))){
                     String phase=Objects.toString(status(id).get("startup_phase"),"");
                     Process child=PROCESSES.get(id);
-                    if(phase.equals("initialization_failed")||child==null||!child.isAlive())throw new IllegalStateException("Cleanup verifier initialization failed; host_id="+id);
+                    if(isStartupFailure(phase)||child==null||!child.isAlive())throw new IllegalStateException("Cleanup verifier initialization failed; host_id="+id);
                     if(System.nanoTime()>deadline)throw new IllegalStateException("Cleanup verifier could not connect; host_id="+id);Thread.sleep(200);
                 }
                 var request=channel.submit("cleanup-verify-"+UUID.randomUUID(),"server","Результат = Метаданные.Обработки.Найти("+RuntimeExecutionPlan.literal(name)+") = Неопределено;",Map.of());

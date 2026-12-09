@@ -68,6 +68,11 @@ public final class AgentBrief {
         var result=select(map(input.get("result")),"host_id","request_id","run_id","session_id","assertion_id","set_id","data_run_id","owned_base_id","base_uuid","project","project_path","artifact_path","artifact_sha256","state","success","cleaned","source_removed","database_verified_absent","configuration_synchronized","equality","all_tracked_resources_cleaned");
         var nested=AgentResponses.evidenceTree(map(input.get("result")),0);
         if(nested instanceof Map<?,?> evidence)evidence.forEach((k,v)->result.put(String.valueOf(k),v));
+        if (Set.of("native-host-start", "native-host-refresh").contains(Objects.toString(input.get("kind"), ""))
+                && "native_refresh_required".equals(result.get("reason"))) {
+            var next = map(map(input.get("result")).get("next_call"));
+            if (!next.isEmpty()) result.put("next_call", next);
+        }
         if(!result.isEmpty())out.put("result",result);
 
         out.put("details_tool","edt_operation_status");

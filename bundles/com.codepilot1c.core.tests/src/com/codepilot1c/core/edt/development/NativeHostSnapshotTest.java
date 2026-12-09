@@ -27,6 +27,7 @@ public class NativeHostSnapshotTest {
   hello.addProperty("configuration","Fixture");
   hello.addProperty("user","");
   hello.addProperty("platform","8.5.1");
+  hello.addProperty("native_protocol", NativeHostProtocol.VERSION);
   if(structuredErrors){
    var features=new com.google.gson.JsonArray();
    features.add("batch_snapshot_errors_v1");

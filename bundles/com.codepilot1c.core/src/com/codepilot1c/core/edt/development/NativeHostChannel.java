@@ -30,6 +30,7 @@ public final class NativeHostChannel implements AutoCloseable {
     private JsonObject identity;
     private volatile long lastSeen;
     private final java.util.function.LongSupplier clock;
+    private final boolean allowLegacyCleanupHello;
     private long lastContact;private boolean exited;private String interruptedReason;
     private final Map<String,Long> queueDeadlines=new HashMap<>();
     static final long QUEUE_TIMEOUT_NANOS=TimeUnit.SECONDS.toNanos(60),CONTACT_TIMEOUT_NANOS=TimeUnit.SECONDS.toNanos(60);
@@ -46,7 +47,12 @@ public final class NativeHostChannel implements AutoCloseable {
     NativeHostChannel(Path root,boolean allowCreate)throws Exception {this(root,allowCreate,false);}
     NativeHostChannel(Path root,boolean allowCreate,boolean requireIndexed)throws Exception {this(root,allowCreate,requireIndexed,System::nanoTime);}
     NativeHostChannel(Path root,boolean allowCreate,boolean requireIndexed,java.util.function.LongSupplier clock)throws Exception {
-        this.clock=clock;
+        this(root, allowCreate, requireIndexed, clock, false);
+    }
+    NativeHostChannel(Path root, boolean allowCreate, boolean requireIndexed,
+            java.util.function.LongSupplier clock, boolean allowLegacyCleanupHello) throws Exception {
+        this.clock = clock;
+        this.allowLegacyCleanupHello = allowLegacyCleanupHello;
         this.root=root;store=new NativeRequestStore(root,allowCreate);
         if(requireIndexed)store.requireIndexed();
         if(!Files.isDirectory(root,LinkOption.NOFOLLOW_LINKS))throw new IllegalStateException("Original Native history directory missing; prepare a new host");
@@ -140,6 +146,10 @@ public final class NativeHostChannel implements AutoCloseable {
         if(exited)throw new IllegalStateException("Owned client exited");expireQueued();
         switch(path){
         case "/hello":
+            boolean legacyCleanup = allowLegacyCleanupHello && !data.has("native_protocol");
+            if (!legacyCleanup && !NativeHostProtocol.supports(data.get("native_protocol"))) {
+                throw new IllegalArgumentException("Unsupported Native host protocol");
+            }
             if(identity!=null&&!identity.equals(data))throw new IllegalStateException("Another client attempted to reuse the host session");
             for(String key:List.of("configuration","user","platform"))if(!data.has(key)||!data.get(key).isJsonPrimitive())throw new IllegalArgumentException("Missing identity "+key);
             identity=data;return "{}";

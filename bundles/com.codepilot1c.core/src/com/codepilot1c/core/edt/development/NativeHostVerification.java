@@ -1,9 +1,36 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package com.codepilot1c.core.edt.development;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.util.Map;
+import com.google.gson.JsonObject;
 /** Verification cannot be transferred across bases or inferred from a queued/unknown request. */
 final class NativeHostVerification {
     private NativeHostVerification(){}
+    static boolean needsLegacyEpf(JsonObject state) {
+        return state.has("metadata_created")
+                && (!state.has("host_layout_version") || state.get("host_layout_version").getAsInt() < 2);
+    }
+
+    static Path requireLegacyArtifacts(Path folder, JsonObject state) throws Exception {
+        if (!needsLegacyEpf(state) || !"metadata".equals(state.get("mode").getAsString())
+                || !state.has("artifact_path") || !state.has("artifact_sha256") || !state.has("native_sha256")) {
+            throw new IllegalStateException("Legacy cleanup verifier lacks an ownership record");
+        }
+        Path epf = Path.of(state.get("artifact_path").getAsString());
+        Path archive = folder.resolve("native.zip");
+        // Older EDT builds put the verifier outside the host directory. Its original path and
+        // digest are in the host record, just like the copy of the caller-supplied Native ZIP.
+        if (!epf.isAbsolute() || !Files.isRegularFile(epf, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isRegularFile(archive, LinkOption.NOFOLLOW_LINKS)
+                || !NativePackageService.sha(epf).equals(state.get("artifact_sha256").getAsString())
+                || !NativePackageService.sha(archive).equals(state.get("native_sha256").getAsString())) {
+            throw new IllegalStateException("Legacy cleanup verifier artifact or Native archive changed");
+        }
+        return epf;
+    }
+
     static void requireSameBase(String uuid,String identity,Map<String,Object> target){
         if(uuid==null||uuid.isBlank()||identity==null||identity.isBlank()||!uuid.equals(target.get("base_uuid"))||!identity.equals(target.get("base_identity_sha256")))throw new IllegalArgumentException("Cleanup verifier belongs to another base or lacks identity proof");
     }

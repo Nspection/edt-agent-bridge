@@ -31,10 +31,23 @@ public final class NativePackageService {
  }
  public static Descriptor bundled()throws Exception {
   try(var in=NativePackageService.class.getResourceAsStream("/resources/agent-host/native-package.json")){
-   if(in==null)throw new IOException("Native descriptor unavailable");byte[] bytes=in.readNBytes(8193);if(bytes.length>8192)throw new IOException("Native descriptor exceeds limit");var j=JsonParser.parseString(new String(bytes,StandardCharsets.UTF_8)).getAsJsonObject();
-   if(j.get("schema").getAsInt()!=1||j.get("protocol").getAsInt()!=2||!"windows-x64".equals(j.get("platform").getAsString()))throw new IOException("Unsupported Native descriptor");
-   var features=new ArrayList<String>();j.getAsJsonArray("features").forEach(x->features.add(x.getAsString()));return new Descriptor(j.get("release_tag").getAsString(),j.get("zip_sha256").getAsString(),j.get("dll_sha256").getAsString(),features);
+   if (in == null) throw new IOException("Native descriptor unavailable");
+   byte[] bytes = in.readNBytes(8193);
+   if (bytes.length > 8192) throw new IOException("Native descriptor exceeds limit");
+   return parseDescriptor(JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject());
   }
+ }
+ static Descriptor parseDescriptor(JsonObject data) throws IOException {
+  if (!NativeHostProtocol.supports(data.get("protocol"))) {
+   throw new IOException("Unsupported Native descriptor protocol");
+  }
+  if (data.get("schema").getAsInt() != 1 || !"windows-x64".equals(data.get("platform").getAsString())) {
+   throw new IOException("Unsupported Native descriptor");
+  }
+  var features = new ArrayList<String>();
+  data.getAsJsonArray("features").forEach(value -> features.add(value.getAsString()));
+  return new Descriptor(data.get("release_tag").getAsString(), data.get("zip_sha256").getAsString(),
+    data.get("dll_sha256").getAsString(), features);
  }
  public static NativePackageService workspace()throws Exception {
   Path workspace=org.eclipse.core.resources.ResourcesPlugin.getWorkspace().getRoot().getLocation().toFile().toPath().toRealPath();
@@ -45,7 +58,7 @@ public final class NativePackageService {
  public Path archive(){return root.resolve(descriptor.zipSha256()+".zip");}
  private static void cancelled(BooleanSupplier test)throws IOException {if(test.getAsBoolean()||Thread.currentThread().isInterrupted())throw new IOException("Native package operation cancelled");}
  public Map<String,Object> status() {
-  var out=new LinkedHashMap<String,Object>();out.put("ready",false);out.put("state","missing");out.put("package_release",descriptor.releaseTag());out.put("expected_native_sha256",descriptor.zipSha256());out.put("protocol",2);out.put("features",descriptor.features());
+  var out=new LinkedHashMap<String,Object>();out.put("ready",false);out.put("state","missing");out.put("package_release",descriptor.releaseTag());out.put("expected_native_sha256",descriptor.zipSha256());out.put("protocol",NativeHostProtocol.VERSION);out.put("features",descriptor.features());
   try {guard();if(Files.exists(archive(),LinkOption.NOFOLLOW_LINKS)){validate(archive());out.put("ready",true);out.put("state","ready");out.put("native_path",archive().toString());}}
   catch(Exception invalid){out.put("state","invalid_cache");out.put("reason","cache_integrity_or_path_check_failed");}
   return out;
