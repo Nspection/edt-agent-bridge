@@ -29,11 +29,13 @@ public final class NativeHostService {
     private static final ActiveOperationLeases PREPARATIONS=new ActiveOperationLeases();
     private final long lifecycle=RuntimeProcessLifecycle.global().epoch();
     private final Path root;
+    private final NativeConversionPending pendingConversions;
     private final EdtMetadataService metadata=new EdtMetadataService();
     private final EdtRuntimeService runtime=new EdtRuntimeService();
     private final NativeInfobaseGateway bases=new NativeInfobaseGateway();
     public NativeHostService() throws Exception {
         root=ResourcesPlugin.getWorkspace().getRoot().getLocation().toFile().toPath().resolve(".metadata/.plugins/com.codepilot1c.core/native-host");Files.createDirectories(root);
+        pendingConversions=new NativeConversionPending(root);
     }
     private Path dir(String id){if(!id.matches("[a-f0-9]{32}"))throw new IllegalArgumentException("Invalid host_id");return root.resolve(id);}
     private JsonObject read(String id)throws Exception{return NativeHostState.read(dir(id).resolve("host.json"));}
@@ -93,29 +95,19 @@ public final class NativeHostService {
     private NativeHostLock.Scope claimLifecycle(String id)throws InterruptedException{
         return claimLifecycle(id,LOCKS.computeIfAbsent(id,key->new NativeHostLock()));
     }
-    private void requireNoActivePreparation(String id,JsonObject state) {
+    private void requireNoActivePreparation(String id,JsonObject state)throws Exception {
         if(preparationActive(id))throw new PreparationStillRunning(id);
-        if(state.has("conversion_exit_unproven"))throw new PreparationOutcomeUnknown(id,null);
+        if(conversionExitUnproven(id,state))throw new PreparationOutcomeUnknown(id,null);
     }
 
-    static void requireNoUnprovenConversion(Path root,String current,String baseUuid,String baseIdentity)throws Exception{
-        try(var hosts=Files.list(root)){
-            var known=hosts.filter(path->path.getFileName().toString().matches("[a-f0-9]{32}")).limit(4097).toList();
-            if(known.size()>4096)throw new IllegalStateException("Native host journal requires maintenance");
-            for(Path path:known){
-                String id=path.getFileName().toString();
-                if(id.equals(current))continue;
-                Path journal=path.resolve("host.json");
-                if(Files.notExists(journal,LinkOption.NOFOLLOW_LINKS))continue;
-                if(!path.toRealPath().equals(path))throw new IllegalStateException("Native host path changed");
-                JsonObject other=NativeHostState.read(journal);
-                if(!other.has("conversion_exit_unproven"))continue;
-                boolean sameUuid=other.has("base_uuid")&&baseUuid.equals(other.get("base_uuid").getAsString());
-                boolean sameAddress=other.has("base_identity_sha256")
-                        &&baseIdentity.equals(other.get("base_identity_sha256").getAsString());
-                if(sameUuid||sameAddress)throw new PreparationOutcomeUnknown(id,null);
-            }
-        }
+    private boolean conversionExitUnproven(String id,JsonObject state)throws Exception {
+        return "external".equals(string(state,"mode"))
+                && (state.has("conversion_exit_unproven")||pendingConversions.contains(id));
+    }
+
+    private void requireNoUnprovenConversion(String baseUuid,String baseIdentity)throws Exception {
+        String owner=pendingConversions.conflictingHost(baseUuid,baseIdentity);
+        if(owner!=null)throw new PreparationOutcomeUnknown(owner,null);
     }
 
     /** Records phase timing without exposing paths, connection strings or SDK arguments. */
@@ -125,6 +117,7 @@ public final class NativeHostService {
         private final java.util.function.Consumer<Map<String,Object>> publish=BackgroundJobRegistry.currentProgressSink();
         private final Map<String,Long> times=new LinkedHashMap<>();
         private String stage;
+        private boolean pendingConversion;
         private long started=System.nanoTime();
 
         PreparationProgress(String id,JsonObject state){this.id=id;this.state=state;}
@@ -137,16 +130,19 @@ public final class NativeHostService {
                     "phase_timings_ms",Map.copyOf(times));
             state.add("preparation",JSON.toJsonTree(receipt));
             if("external_build_created".equals(next))state.addProperty("external_build_owned",true);
-            if("converting_epf".equals(next)){
-                // The SDK infobase lock is held here. Never launch behind an unproven prior exit.
-                try{requireNoUnprovenConversion(root,id,string(state,"base_uuid"),string(state,"base_identity_sha256"));}
-                catch(PreparationOutcomeUnknown blocked){throw blocked;}
-                catch(Exception unavailable){throw new IllegalStateException("Cannot verify prior Native conversion ownership",unavailable);}
-                state.addProperty("conversion_exit_unproven",true);
-            }
-            if(Set.of("verifying_epf","conversion_not_dispatched").contains(next))state.remove("conversion_exit_unproven");
-            try{write(id,state);}catch(Exception failed){throw new IllegalStateException("Cannot persist Native preparation phase",failed);}
-            publish.accept(Map.of("host_id",id,"native_preparation",receipt));
+            try{
+                if(pendingConversion&&Set.of("verifying_epf","conversion_not_dispatched","converter_failed").contains(next)){
+                    pendingConversions.complete(id);
+                    pendingConversion=false;
+                }
+                write(id,state);
+                publish.accept(Map.of("host_id",id,"native_preparation",receipt));
+                if("converting_epf".equals(next)){
+                    pendingConversions.claim(id,string(state,"base_uuid"),string(state,"base_identity_sha256"));
+                    pendingConversion=true;
+                }
+            }catch(PreparationOutcomeUnknown blocked){throw blocked;}
+            catch(Exception failed){throw new IllegalStateException("Cannot persist Native preparation phase",failed);}
         }
     }
 
@@ -175,7 +171,7 @@ public final class NativeHostService {
                 InfobasePaths.hash(InfobasePaths.connectionIdentity(base.getConnectionString().asConnectionString()));
         requirePreparationTarget(a,baseUuid,baseIdentity);
         if(baseUuid==null||baseIdentity==null)throw new IllegalStateException("Bind an infobase to the project first");
-        if("external".equals(mode))requireNoUnprovenConversion(root,"",baseUuid,baseIdentity);
+        if("external".equals(mode))requireNoUnprovenConversion(baseUuid,baseIdentity);
         String id=UUID.randomUUID().toString().replace("-",""),name="BridgeAgentHost"+id.substring(0,12),external=name+"External";
         Path folder=dir(id);Files.createDirectory(folder);privateFile(folder);
         JsonObject s=new JsonObject();s.addProperty("host_id",id);s.addProperty("presentation",presentation);s.addProperty("project",project);s.addProperty("mode",mode);s.addProperty("name",name);if(mode.equals("external"))s.addProperty("external_project",external);s.addProperty("base_uuid",baseUuid);s.addProperty("base_identity_sha256",baseIdentity);s.addProperty("state","preparing");s.addProperty("request_store_initialized",true);s.addProperty("native_origin",customNative?"custom":"managed");s.addProperty("native_release",customNative?"custom":NativePackageService.bundled().releaseTag());s.addProperty("host_template_sha256",templateHash());if(a.containsKey("refresh_parent"))s.addProperty("refresh_parent",a.get("refresh_parent").toString());
@@ -226,7 +222,7 @@ public final class NativeHostService {
             }
             s.addProperty("state","prepared");preparation.advance("prepared");
           }catch(Exception|LinkageError failure){
-            boolean unknown=s.has("conversion_exit_unproven");
+            boolean unknown=preparation.pendingConversion;
             s.addProperty("state",unknown?"outcome_unknown":"prepare_failed");
             try{preparation.advance(unknown?"conversion_exit_unproven":"prepare_failed");}
             catch(RuntimeException unpersisted){failure.addSuppressed(unpersisted);}
@@ -500,9 +496,12 @@ public final class NativeHostService {
             if("isolated".equals(preview.get("presentation")))IsolatedDesktopProcess.verifyAvailable();
             if(!read(id).has("base_identity_sha256"))throw new IllegalStateException("Legacy host lacks connection proof for automatic refresh");
             if(Boolean.TRUE.equals(preview.get("requires_database_update"))&&!allowDatabaseUpdate)throw new IllegalStateException("Metadata refresh FULL-updates the whole current project; allow_database_update=true required");
+            JsonObject s=read(id);
+            if("external".equals(string(s,"mode")))
+                requireNoUnprovenConversion(string(s,"base_uuid"),string(s,"base_identity_sha256"));
             var preparedPackage=Boolean.TRUE.equals(preview.get("custom_native_preserved"))?null:NativePackageManager.getInstance().ensure();
             var channel=CHANNELS.get(id);requireHistory(id,read(id));NativeHostChannel.requireRefreshSafe(dir(id).resolve("requests"));
-            JsonObject s=read(id),journal=new JsonObject();journal.addProperty("old_host_id",id);journal.addProperty("state","claimed");journal.addProperty("plan_sha256",expected);journal.addProperty("project",string(s,"project"));saveRefresh(id,journal);
+            JsonObject journal=new JsonObject();journal.addProperty("old_host_id",id);journal.addProperty("state","claimed");journal.addProperty("plan_sha256",expected);journal.addProperty("project",string(s,"project"));saveRefresh(id,journal);
             s.addProperty("refresh_in_progress",true);write(id,s);
             REFRESH_THREADS.put(id,Thread.currentThread());
             try{
@@ -587,7 +586,7 @@ public final class NativeHostService {
         JsonObject s=read(id);var out=new LinkedHashMap<String,Object>();for(String k:List.of("host_id","project","mode","presentation","name","state","launch_strategy","external_project","loaded_into_base","base_update_skipped","source_removed","database_verified_absent","cleanup_in_progress","cleaned","results_retained","database_removal_synchronized","database_update_skipped","external_project_removed","verification_host_id","verification_request_id","database_verification_strategy","verification_report_sha256","verification_inventory_sha256","verification_snapshot_sha256","verification_generation"))if(s.has(k))out.put(k,JSON.fromJson(s.get(k),Object.class));
         if(s.has("prepare_job_id"))out.put("prepare_job_id",string(s,"prepare_job_id"));
         if(s.has("preparation"))out.put("preparation",JSON.fromJson(s.get("preparation"),Object.class));
-        if(preparationActive(id)||s.has("conversion_exit_unproven")){
+        if(preparationActive(id)||conversionExitUnproven(id,s)){
             boolean active=preparationActive(id);
             out.put("preparation_active",active);out.put("execution_allowed",false);out.put("cleanup_allowed",false);
             if(active&&s.has("prepare_job_id")){

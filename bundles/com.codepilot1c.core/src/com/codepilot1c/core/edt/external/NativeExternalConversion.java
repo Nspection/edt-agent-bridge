@@ -21,7 +21,10 @@ import com._1c.g5.v8.dt.export.IExportServiceRegistry;
 import com._1c.g5.v8.dt.platform.services.model.InfobaseReference;
 import com._1c.g5.v8.dt.platform.version.Version;
 import com.codepilot1c.core.edt.infobase.InfobasePaths;
+import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.InfobaseUserAuthenticationException;
+import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.InfobaseUserNoAccessRightException;
 import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.RuntimeExecutionArguments;
+import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.RuntimeExecutionException;
 import com.codepilot1c.core.edt.runtime.EdtRuntimeGateway;
 import com.codepilot1c.core.edt.runtime.EdtRuntimeService;
 
@@ -30,6 +33,65 @@ final class NativeExternalConversion {
     private NativeExternalConversion() {}
 
     static final long LOCK_WAIT_SECONDS = 15;
+    private static final String EDT_EXECUTOR =
+            "com._1c.g5.v8.dt.platform.services.core.runtimes.execution.impl.AbstractRuntimeComponentExecutor";
+
+    @FunctionalInterface
+    interface ConverterCommand {
+        void run() throws Exception;
+    }
+
+    /** The stock EDT executor reports these errors only after waitFor returned. */
+    static boolean completedProcessFailure(Throwable failure) {
+        Class<?> type = failure.getClass();
+        if (failure.getCause() != null || (type != RuntimeExecutionException.class
+                && type != InfobaseUserAuthenticationException.class
+                && type != InfobaseUserNoAccessRightException.class))
+            return false;
+        StackTraceElement[] origin = failure.getStackTrace();
+        return origin.length != 0 && EDT_EXECUTOR.equals(origin[0].getClassName())
+                && "executeRuntimeProcessCommand".equals(origin[0].getMethodName());
+    }
+
+    private static boolean interrupted(Throwable failure) {
+        for (int i=0; i<16 && failure!=null; ++i, failure=failure.getCause()) {
+            if (failure instanceof InterruptedException) return true;
+        }
+        return false;
+    }
+
+    static final class Attempt {
+        private boolean dispatched;
+        private boolean exitProved;
+
+        void dispatch(ConverterCommand converter, Consumer<String> progress) throws Exception {
+            dispatched = true;
+            try {
+                converter.run();
+                exitProved = true;
+            } catch (Exception failure) {
+                if (interrupted(failure)) Thread.currentThread().interrupt();
+                if (!completedProcessFailure(failure))
+                    throw new IllegalStateException("EDT converter did not prove the external build outcome",failure);
+                exitProved = true;
+                progress.accept("converter_failed");
+                throw new IllegalStateException("EDT converter exited with a build error ("+
+                        failure.getClass().getSimpleName()+")",failure);
+            }
+        }
+
+        void discardOwnedOutputs(Path artifact, Path xmlRoot, boolean completed) throws Exception {
+            // Designer may still own these paths after an unproven SDK exit.
+            if (dispatched && !exitProved) return;
+            try {
+                if (!completed) Files.deleteIfExists(artifact);
+            } finally {
+                try (var files = Files.walk(xmlRoot)) {
+                    for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+                }
+            }
+        }
+    }
 
     static boolean acquire(Lock lock,long timeout,TimeUnit unit) throws InterruptedException {
         return lock.tryLock(timeout,unit);
@@ -43,8 +105,7 @@ final class NativeExternalConversion {
         progress.accept("exporting_xml");
         Path xmlRoot = Files.createTempDirectory(artifact.getParent(), "xml-");
         boolean completed = false;
-        boolean conversionDispatched = false;
-        boolean conversionReturned = false;
+        var attempt = new Attempt();
         try {
             var factory = EdtSdkExport.service(IExportOperationFactory.class);
             var support = EdtSdkExport.service(IExportServiceRegistry.class).getExportFileSupport(version);
@@ -99,14 +160,8 @@ final class NativeExternalConversion {
                     progress.accept("conversion_not_dispatched");
                     throw changed;
                 }
-                conversionDispatched = true;
-                try {
-                    runtime.launcher().convertXmlExternalToBinary(runtime.component(), target, access, source, artifact);
-                    conversionReturned = true;
-                } catch (Exception failure) {
-                    if(failure instanceof InterruptedException)Thread.currentThread().interrupt();
-                    throw new IllegalStateException("EDT converter did not prove the external build outcome",failure);
-                }
+                attempt.dispatch(() -> runtime.launcher().convertXmlExternalToBinary(
+                        runtime.component(), target, access, source, artifact), progress);
                 progress.accept("verifying_epf");
                 requireSameTarget(target, verifiedBase.get());
                 requireSameTarget(target, manager.findInfobaseByUuid(registration.getUuid()).orElse(null));
@@ -115,16 +170,7 @@ final class NativeExternalConversion {
                 lock.unlock();
             }
         } finally {
-            // On an unproven SDK exit Designer may still own these paths.
-            if(!conversionDispatched||conversionReturned){
-                try {
-                    if (!completed) Files.deleteIfExists(artifact);
-                } finally {
-                    try (var files = Files.walk(xmlRoot)) {
-                        for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
-                    }
-                }
-            }
+            attempt.discardOwnedOutputs(artifact, xmlRoot, completed);
         }
     }
 

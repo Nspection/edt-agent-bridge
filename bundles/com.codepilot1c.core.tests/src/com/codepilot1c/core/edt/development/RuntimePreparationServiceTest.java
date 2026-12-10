@@ -203,26 +203,66 @@ public class RuntimePreparationServiceTest {
   assertEquals(false,TaskSessionService.object(result.get("failure")).get("conversion_dispatched"));
   assertEquals(0,backend.hostStarts);
  }
- @Test public void priorUnprovenConversionBlocksSameInfobaseAndKeepsOriginalHost()throws Exception{
-  String owner="a".repeat(32);
-  Path host=root.resolve(owner);Files.createDirectories(host);
-  var record=new com.google.gson.JsonObject();
+ @Test public void pendingConversionSurvivesRestartAndBlocksAliasesUntilProvedComplete()throws Exception{
+  String owner="a".repeat(32),next="b".repeat(32);
   String sameAddress="1".repeat(64),otherAddress="2".repeat(64),otherUuid="22222222-2222-4222-8222-222222222222";
-  String next="b".repeat(32);
-  record.addProperty("base_uuid",UUID);
-  record.addProperty("base_identity_sha256",sameAddress);
-  record.addProperty("conversion_exit_unproven",true);
-  NativeHostState.write(host.resolve("host.json"),record);
+  new NativeConversionPending(root).claim(owner,UUID,sameAddress);
 
-  NativeHostService.requireNoUnprovenConversion(root,next,otherUuid,otherAddress);
-  NativeHostService.requireNoUnprovenConversion(root,owner,UUID,sameAddress);
+  var reopened=new NativeConversionPending(root);
+  assertTrue(reopened.contains(owner));
+  assertNull(reopened.conflictingHost(otherUuid,otherAddress));
   for(var target:List.of(List.of(UUID,sameAddress),List.of(otherUuid,sameAddress),List.of(UUID,otherAddress))){
    var pending=assertThrows(NativeHostService.PreparationOutcomeUnknown.class,
-     ()->NativeHostService.requireNoUnprovenConversion(root,next,target.get(0),target.get(1)));
+     ()->reopened.claim(next,target.get(0),target.get(1)));
    assertEquals(owner,pending.result().get("host_id"));
    assertEquals(false,pending.result().get("cleanup_allowed"));
    assertEquals(false,pending.result().get("automatic_retry"));
   }
+
+  reopened.complete(owner);
+  assertFalse(new NativeConversionPending(root).contains(owner));
+  reopened.claim(next,otherUuid,sameAddress);
+  assertEquals(next,new NativeConversionPending(root).conflictingHost(UUID,sameAddress));
+ }
+
+ @Test public void pendingConversionClaimsAreAtomicAcrossServiceInstances()throws Exception{
+  String address="1".repeat(64),first="a".repeat(32),second="b".repeat(32);
+  String aliasUuid="22222222-2222-4222-8222-222222222222";
+  var workers=Executors.newFixedThreadPool(2);
+  var start=new CountDownLatch(1);
+  try{
+   Future<String> a=workers.submit(()->claimPending(start,first,UUID,address));
+   Future<String> b=workers.submit(()->claimPending(start,second,aliasUuid,address));
+   start.countDown();
+   String owner=a.get(5,TimeUnit.SECONDS);
+   assertTrue(Set.of(first,second).contains(owner));
+   assertEquals(owner,b.get(5,TimeUnit.SECONDS));
+   assertEquals(owner,new NativeConversionPending(root).conflictingHost(UUID,address));
+  }finally{workers.shutdownNow();}
+ }
+
+ private String claimPending(CountDownLatch start,String host,String uuid,String address)throws Exception{
+  assertTrue(start.await(5,TimeUnit.SECONDS));
+  try{new NativeConversionPending(root).claim(host,uuid,address);return host;}
+  catch(NativeHostService.PreparationOutcomeUnknown pending){return pending.result().get("host_id").toString();}
+ }
+
+ @Test public void pendingConversionIgnoresCleanHistoryAndRetainsCorruptJournal()throws Exception{
+  for(int i=0;i<4097;i++)Files.createDirectory(root.resolve("%032x".formatted(i)));
+  Path oldRecord=root.resolve("00000000000000000000000000000000/host.json");
+  Files.writeString(oldRecord,"invalid old receipt");
+  var pending=new NativeConversionPending(root);
+  String address="1".repeat(64),host="a".repeat(32);
+  assertNull(pending.conflictingHost(UUID,address));
+  pending.claim(host,UUID,address);
+  pending.complete(host);
+  assertEquals("invalid old receipt",Files.readString(oldRecord));
+
+  Path journal=root.resolve("pending-conversions.json");
+  String corrupt="[]";
+  Files.writeString(journal,corrupt);
+  assertThrows(IllegalStateException.class,()->pending.claim(host,UUID,address));
+  assertEquals(corrupt,Files.readString(journal));
  }
  @Test public void sameHostLifecycleClaimDoesNotWaitBehindRefreshingWorker()throws Exception{
   var mutex=new NativeHostLock();
