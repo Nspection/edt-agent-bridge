@@ -3,6 +3,8 @@ import static org.junit.Assert.*;
 import org.junit.Test;
 import java.util.*;
 import java.nio.file.*;
+import com.codepilot1c.core.tools.development.EdtCheckTool;
+import com.google.gson.JsonParser;
 public class ChangeCheckServiceTest {
     static class Backend implements ChangeCheckService.Backend {
         List<Map<String,Object>> diagnostics=new ArrayList<>();boolean busy=false;
@@ -70,17 +72,97 @@ public class ChangeCheckServiceTest {
         }
     }
 
-    @Test public void stillReadsSavedLegacyDetailPagesAndBaselines() throws Exception {
+    @Test public void legacyPartialBaselineLeavesDiagnosticsUnknownAndStillComparesFileHashes() throws Exception {
         try (var fixture = new TestDataLedgerTest.Fixture()) {
-            var backend = new Backend();
-            backend.diagnostics.add(Map.of("path", "a.bsl", "line", 1, "severity", 2, "message", "old"));
+            Backend backend = new Backend() {
+                @Override public Map<String,Object> capture(String project, List<String> files) {
+                    var snapshot = super.capture(project, files);
+                    snapshot.put("git_state", "unavailable");
+                    snapshot.remove("branch");
+                    return snapshot;
+                }
+            };
+            var same = Map.<String,Object>of("path", "a.bsl", "line", 1, "severity", 2, "message", "old");
+            var omitted = Map.<String,Object>of("path", "b.bsl", "line", 2, "severity", 2, "message", "omitted before upgrade");
+            backend.diagnostics.add(same);
             var legacy = "check-" + UUID.randomUUID();
             var captured = backend.capture("Fixture", null);
+            captured.put("files", List.of(Map.of("path", "src/CommonModules/Fixture/Module.bsl", "sha256", "previous")));
             Files.writeString(fixture.path.resolve(legacy + ".json"), ChangeCheckSnapshots.JSON.toJson(captured));
+            backend.diagnostics.add(omitted);
+
             var service = new ChangeCheckService(fixture.path, backend);
             assertEquals(1, service.details("Fixture", legacy, "diagnostics", 0, 100).get("total"));
-            assertEquals(0L, service.changes("Fixture", null, legacy, null).get("new_errors"));
+            var result = service.changes("Fixture", null, legacy, null);
+            assertEquals(2L, result.get("errors"));
+            assertEquals("unknown_legacy_baseline", result.get("new_errors"));
+            assertEquals(false, result.get("new_diagnostics_known"));
+            assertTrue(String.valueOf(result.get("diagnostic_next_action")).contains("action=baseline"));
+            assertEquals(1L, result.get("changed_files"));
+            assertEquals(true, result.get("file_comparison_complete"));
+            assertFalse(result.containsKey("branch"));
+            String id = (String) result.get("check_id");
+            assertEquals(2, service.details("Fixture", id, "diagnostics", 0, 100).get("total"));
+            var delta = service.details("Fixture", id, "diagnostics_added", 0, 100);
+            assertEquals(0, delta.get("total"));
+            assertEquals(false, delta.get("new_diagnostics_known"));
+            assertEquals("unknown_legacy_baseline", delta.get("new_diagnostics_unknown_reason"));
         }
+    }
+
+    @Test public void completeBaselineKeepsDiagnosticDeltaAndFileComparisonIndependent() throws Exception {
+        try (var fixture = new TestDataLedgerTest.Fixture()) {
+            Backend backend = new Backend();
+            var service = new ChangeCheckService(fixture.path, backend);
+            backend.diagnostics.add(Map.of("path", "a.bsl", "line", 1, "severity", 2, "message", "before"));
+            String baseline = (String) service.baseline("Fixture", null).get("baseline_id");
+            backend.diagnostics.clear();
+            backend.diagnostics.add(Map.of("path", "b.bsl", "line", 2, "severity", 2, "message", "after"));
+
+            var result = service.changes("Fixture", null, baseline, null);
+            String id = (String) result.get("check_id");
+            assertEquals(1L, result.get("new_errors"));
+            assertEquals(true, result.get("new_diagnostics_known"));
+            assertEquals(0L, result.get("changed_files"));
+            assertEquals(1, service.details("Fixture", id, "diagnostics_added", 0, 100).get("total"));
+            assertEquals(1, service.details("Fixture", id, "diagnostics_removed", 0, 100).get("total"));
+
+            backend.busy = true;
+            result = service.changes("Fixture", null, baseline, null);
+            assertEquals("unknown_builders_running", result.get("new_errors"));
+            assertEquals(0L, result.get("changed_files"));
+        }
+    }
+
+    @Test public void snapshotWireJsonOnlyShowsExplicitNullsForTheAddedDiagnosticFields() {
+        var row = new LinkedHashMap<String,Object>();
+        row.put("message", "legacy shape with new fields");
+        row.put("edt_check_code", null);
+        row.put("source_diagnostic_id", null);
+        row.put("check_id", null);
+        row.put("marker_type", null);
+        row.put("object", null);
+        var result = new LinkedHashMap<String,Object>();
+        result.put("branch", null);
+        result.put("diagnostics_sample", List.of(row, Map.of("message", "legacy without fields")));
+
+        var changes = JsonParser.parseString(EdtCheckTool.serializeSnapshotResult(result)).getAsJsonObject();
+        assertFalse(changes.has("branch"));
+        var rows = changes.getAsJsonArray("diagnostics_sample");
+        var diagnostic = rows.get(0).getAsJsonObject();
+        assertTrue(diagnostic.get("edt_check_code").isJsonNull());
+        assertTrue(diagnostic.get("source_diagnostic_id").isJsonNull());
+        assertFalse(diagnostic.has("check_id"));
+        assertFalse(diagnostic.has("marker_type"));
+        assertFalse(diagnostic.has("object"));
+        assertFalse(rows.get(1).getAsJsonObject().has("edt_check_code"));
+
+        var details = JsonParser.parseString(EdtCheckTool.serializeSnapshotResult(
+                Map.of("section", "diagnostics", "items", List.of(row)))).getAsJsonObject();
+        assertEquals(diagnostic, details.getAsJsonArray("items").get(0).getAsJsonObject());
+        var files = JsonParser.parseString(EdtCheckTool.serializeSnapshotResult(
+                Map.of("section", "files", "items", List.of(row)))).getAsJsonObject();
+        assertFalse(files.getAsJsonArray("items").get(0).getAsJsonObject().has("edt_check_code"));
     }
 
     @Test public void identicalPollsReuseSnapshotAndBoundLargeFileReads()throws Exception{try(var f=new TestDataLedgerTest.Fixture()){Backend backend=new Backend();var service=new ChangeCheckService(f.path,backend);String a=(String)service.changes("Fixture",null,null,null).get("check_id"),c=(String)service.changes("Fixture",null,null,null).get("check_id");assertEquals(a,c);Path root=f.path.toRealPath();Files.writeString(root.resolve("small.txt"),"small");try(var sparse=new java.io.RandomAccessFile(root.resolve("large.bin").toFile(),"rw")){sparse.setLength(9L*1024*1024);}var rows=ChangeCheckService.inspectFiles(root,List.of("small.txt","large.bin"));assertEquals("hashed",rows.get(0).get("hash_state"));assertEquals("omitted_size_limit",rows.get(1).get("hash_state"));assertEquals("omitted",rows.get(1).get("sha256"));assertThrows(IllegalArgumentException.class,()->ChangeCheckService.inspectFiles(root,List.of("../escape")));}}

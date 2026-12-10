@@ -84,8 +84,9 @@ public final class ProjectMarkers {
             var repository = VibeCorePlugin.getDefault().getCheckRepository();
             if (repository == null) throw new IllegalStateException("EDT check repository is unavailable");
             var checks = new HashMap<String, CheckLabels>();
+            Map<String,String> registeredContributors = contributors(repository);
             try (Stream<Marker> stream = manager.createReader(project).markers(MarkerFilter.createProjectFilter(project))) {
-                return stream.map(marker -> configurationProblem(marker, project, repository, checks)).toList();
+                return stream.map(marker -> configurationProblem(marker, project, repository, checks, registeredContributors)).toList();
             }
         } finally {
             context.ungetService(reference);
@@ -95,10 +96,10 @@ public final class ProjectMarkers {
     record CheckLabels(String code, String contributor, IssueType type) {}
 
     static ConfigurationProblem configurationProblem(Marker marker, IProject project,
-            ICheckRepository repository, Map<String, CheckLabels> checks) {
+            ICheckRepository repository, Map<String, CheckLabels> checks, Map<String,String> registeredContributors) {
         String rawId = marker.getCheckId();
         CheckLabels labels = rawId == null || rawId.isEmpty() ? new CheckLabels(null, null, null)
-                : checks.computeIfAbsent(rawId, id -> checkLabels(repository, project, id));
+                : checks.computeIfAbsent(rawId, id -> checkLabels(repository, project, id, registeredContributors));
         MarkerSeverity markerSeverity = marker.getSeverity();
         IssueType type = labels.type();
         if (type == null) type = markerSeverity == MarkerSeverity.ERRORS ? IssueType.ERROR : IssueType.WARNING;
@@ -118,9 +119,10 @@ public final class ProjectMarkers {
                 sourceId);
     }
 
-    private static CheckLabels checkLabels(ICheckRepository repository, IProject project, String id) {
+    private static CheckLabels checkLabels(ICheckRepository repository, IProject project, String id,
+            Map<String,String> registeredContributors) {
         var uid = repository.getUidForShortUid(id, project);
-        if (uid == null) return new CheckLabels(id, null, null);
+        if (uid == null) return new CheckLabels(id, registeredContributors.get(id), null);
         IssueType type = null;
         try {
             var settings = repository.getSettings(uid, project);
@@ -328,11 +330,18 @@ public final class ProjectMarkers {
 
     /** Unique contributor per check id; used only when the repository answers. */
     private static Map<String,String> contributors() {
+        try {
+            var plugin = VibeCorePlugin.getDefault();
+            return contributors(plugin == null ? null : plugin.getCheckRepository());
+        } catch (RuntimeException | LinkageError unavailable) {
+            return Map.of();
+        }
+    }
+
+    static Map<String,String> contributors(ICheckRepository repository) {
         var contributors = new LinkedHashMap<String,String>();
         var ambiguous = new java.util.HashSet<String>();
         try {
-            var plugin = VibeCorePlugin.getDefault();
-            var repository = plugin == null ? null : plugin.getCheckRepository();
             if (repository == null) return contributors;
             for (var uid : repository.getChecksWithDescriptions().keySet()) {
                 if (uid == null || uid.getCheckId() == null || uid.getContributorId() == null) continue;

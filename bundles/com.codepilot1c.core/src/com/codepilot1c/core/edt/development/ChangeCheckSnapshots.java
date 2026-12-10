@@ -37,7 +37,8 @@ final class ChangeCheckSnapshots {
     private static final java.lang.reflect.Type ROWS_TYPE = new TypeToken<List<Map<String,Object>>>() {}.getType();
     private static final java.lang.reflect.Type MAP_TYPE = new TypeToken<LinkedHashMap<String,Object>>() {}.getType();
 
-    record Page(int total, List<Map<String,Object>> items) {}
+    record Page(int total, List<Map<String,Object>> items, String diagnosticDeltaStatus) {}
+    record Baseline(Map<String,Object> snapshot, boolean completeDiagnostics) {}
     private record Block(long position, int size) {}
     private record Section(int total, List<Block> blocks) {}
     private record Index(Map<String,Object> metadata, Map<String,Section> sections) {}
@@ -110,7 +111,7 @@ final class ChangeCheckSnapshots {
             List<Map<String,Object>> rows = rows(readLegacy(id, project), name);
             int from = Math.min(offset, rows.size());
             int to = (int) Math.min((long) offset + limit, rows.size());
-            return new Page(rows.size(), rows.subList(from, to));
+            return new Page(rows.size(), rows.subList(from, to), null);
         }
         try (var reader = new Reader(file, project)) {
             Section section = reader.section(name);
@@ -125,13 +126,16 @@ final class ChangeCheckSnapshots {
                 page.addAll(block.subList(first - base, end));
                 first = base + end;
             }
-            return new Page(section.total(), page);
+            return new Page(section.total(), page,
+                    (String) reader.index.metadata().get("diagnostic_delta_status"));
         }
     }
 
-    Map<String,Object> baseline(String id, String project) throws IOException {
+    Baseline baseline(String id, String project) throws IOException {
         Path file = file(id);
-        if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) return readLegacy(id, project);
+        if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) {
+            return new Baseline(readLegacy(id, project), false);
+        }
         try (var reader = new Reader(file, project)) {
             var snapshot = new LinkedHashMap<>(reader.index.metadata());
             for (String name : List.of("files", "diagnostics")) {
@@ -142,7 +146,7 @@ final class ChangeCheckSnapshots {
                 }
                 snapshot.put(name, rows);
             }
-            return snapshot;
+            return new Baseline(snapshot, true);
         }
     }
 

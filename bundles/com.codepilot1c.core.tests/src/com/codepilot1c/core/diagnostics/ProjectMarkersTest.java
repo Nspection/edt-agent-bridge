@@ -147,7 +147,7 @@ public class ProjectMarkersTest {
                     default -> throw new AssertionError(method);
                 });
         var cache = new HashMap<String, ProjectMarkers.CheckLabels>();
-        var problem = ProjectMarkers.configurationProblem(marker, null, repository, cache);
+        var problem = ProjectMarkers.configurationProblem(marker, null, repository, cache, Map.of());
         assertEquals("displayed-check-code", problem.checkCode());
         assertEquals("SU196", problem.problem().checkId());
         assertEquals("SU196", problem.sourceDiagnosticId());
@@ -158,15 +158,49 @@ public class ProjectMarkersTest {
         assertEquals(" Query diagnostic ", problem.problem().message());
         assertEquals("Common module Example", problem.object());
         assertEquals("Module.bsl:5", problem.location());
-        assertEquals(problem, ProjectMarkers.configurationProblem(marker, null, repository, cache));
+        assertEquals(problem, ProjectMarkers.configurationProblem(marker, null, repository, cache, Map.of()));
         assertEquals(1, reads.get());
+    }
+
+    @Test public void retainsUniqueRegisteredContributorForPublicIdWithoutChangingPresentation() {
+        var settingsReads = new AtomicInteger();
+        var repository = (ICheckRepository) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] { ICheckRepository.class }, (proxy, method, args) -> switch (method.getName()) {
+                    case "getChecksWithDescriptions" -> Map.of(
+                            new CheckUid("public-unique", "vendor.first"), true,
+                            new CheckUid("public-ambiguous", "vendor.first"), true,
+                            new CheckUid("public-ambiguous", "vendor.second"), true);
+                    case "getUidForShortUid" -> null;
+                    case "getSettings" -> {
+                        settingsReads.incrementAndGet();
+                        yield null;
+                    }
+                    default -> throw new AssertionError(method);
+                });
+        var contributors = ProjectMarkers.contributors(repository);
+        var cache = new HashMap<String, ProjectMarkers.CheckLabels>();
+        var marker = new TestMarker(new Info());
+        marker.setMessage("Source diagnostic");
+        marker.setSeverity(MarkerSeverity.ERRORS);
+        marker.setCheckId("public-unique");
+        var unique = ProjectMarkers.configurationProblem(marker, null, repository, cache, contributors);
+        assertEquals("public-unique", unique.checkCode());
+        assertEquals("vendor.first", unique.problem().contributorId());
+        assertEquals(IssueType.ERROR, unique.category());
+
+        marker.setCheckId("public-ambiguous");
+        var ambiguous = ProjectMarkers.configurationProblem(marker, null, repository, cache, contributors);
+        assertEquals("public-ambiguous", ambiguous.checkCode());
+        assertNull(ambiguous.problem().contributorId());
+        assertEquals(IssueType.ERROR, ambiguous.category());
+        assertEquals(0, settingsReads.get());
     }
 
     @Test public void preservesConfigurationMarkerWithoutAnAssignedCheckCodeOrMessage() {
         var marker = new TestMarker(new Info());
         marker.setMessage("");
         marker.setSeverity(MarkerSeverity.ERRORS);
-        var problem = ProjectMarkers.configurationProblem(marker, null, null, new HashMap<>());
+        var problem = ProjectMarkers.configurationProblem(marker, null, null, new HashMap<>(), Map.of());
         assertNull(problem.checkCode());
         assertNull(problem.sourceDiagnosticId());
         assertEquals("", problem.problem().message());
