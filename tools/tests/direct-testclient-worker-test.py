@@ -337,6 +337,9 @@ class TableCommandProbe(module.Worker):
         self.form_handle = "fixture-handle"
         self.active = "Tools"
         self.disabled = set()
+        self.tools_table_enabled = True
+        self.form_calls = 0
+        self.switch_on_form_read = None
         self.panel_handle = "panel-handle"
         self.foreign_panel = False
         self.lose_commit = False
@@ -362,6 +365,9 @@ class TableCommandProbe(module.Worker):
             raise module.Rejected("Broken")
 
     def form(self):
+        self.form_calls += 1
+        if self.form_calls == self.switch_on_form_read:
+            self.active = "Related"
         key = self.window
         return ({"key":key}, {"key":self.form_key, "handle":self.form_handle},
                 {"title":"Card","form_name":self.form_name, "id":"owned"})
@@ -390,6 +396,8 @@ class TableCommandProbe(module.Worker):
         if guid == "CURRENT_VISIBLE":
             return True  # platform flag alone does not identify the selected tab
         if guid == "CURRENT_ENABLE":
+            if key == self.tables["Tools"]["key"]:
+                return self.tools_table_enabled
             return not any(key.endswith("["+name+"]") for name in self.disabled)
         if guid == "CLICK":
             self.dispatched = True
@@ -450,15 +458,67 @@ class TableCommandContract(unittest.TestCase):
         self.assertFalse(self.click(w,observed,"ToolsFill")["action_dispatched"])
         self.assertFalse(any(call[0]=="CLICK" for call in w.calls))
 
+    def batch_command(self, worker, observed):
+        return worker.handle({
+            "operation": "batch", "action": "batch", "snapshot_id": observed["snapshot_id"],
+            "expected_window": "Card", "expected_form": worker.form_name,
+            "steps": [{"action": "command", "element": "ToolsFill",
+                       "expected_window": "Card", "expected_form": worker.form_name}],
+        })
+
     def test_wait_elements_and_batch_command_use_the_active_panel(self):
-        w=TableCommandProbe()
-        observed=w.capture({"view":"elements"})
-        state=w.wait_capture({"view":"windows"}, expect={"elements":{"ToolsFill":{"enabled":True}}}, timeout_ms=0)
+        w = TableCommandProbe()
+        observed = w.capture({"view": "elements"})
+        state = w.wait_capture({"view": "windows"}, expect={"elements": {"ToolsFill": {"enabled": True}}}, timeout_ms=0)
         self.assertTrue(state["wait"]["satisfied"])
-        request=dict(action="command",element="ToolsFill",expected_window="Card",
-                     expected_form=w.form_name, snapshot_id=observed["snapshot_id"])
-        self.assertTrue(w.act(request,batch=True)["action_dispatched"])
-        self.assertEqual([c[2] for c in w.calls if c[0]=="CLICK"],["action","commit"])
+        self.assertNotIn("elements", state)
+        result = self.batch_command(w, observed)
+        self.assertTrue(result["success"])
+        self.assertTrue(result["action_dispatched"])
+        clicks = [c for c in w.calls if c[0] == "CLICK"]
+        self.assertEqual([c[2] for c in clicks], ["action", "commit"])
+        self.assertTrue(all(c[1].endswith(".CommandPanel.Button[ToolsFill]") for c in clicks))
+
+    def test_wait_preserves_the_table_view_and_uses_effective_enabled_state(self):
+        for parent, button, effective in [(True, True, True), (False, True, False),
+                                          (None, True, None), (None, False, False)]:
+            with self.subTest(parent=parent, button=button):
+                w = TableCommandProbe()
+                w.tools_table_enabled = parent
+                if not button:
+                    w.disabled.add("ToolsFill")
+                visible = w.capture({"view": "elements"})
+                observed = next(x for x in visible["elements"] if x["name"] == "ToolsFill")
+                self.assertIs(observed["enabled"], effective)
+                for expected in (True, False):
+                    with patch.object(module.TableEngine, "describe", return_value={"scope": "column_inventory"}):
+                        result = w.wait_capture({"view": "table", "table": "Tools"},
+                            expect={"elements": {"ToolsFill": {"enabled": expected}}}, timeout_ms=0)
+                    self.assertIs(result["wait"]["satisfied"], expected is effective)
+                    self.assertEqual(result["scope"], "table_columns")
+
+    def test_batch_never_retargets_named_table_command_to_an_ordinary_button(self):
+        for active in ("Tools", "Related"):
+            with self.subTest(active=active):
+                w = TableCommandProbe()
+                observed = w.capture({"view": "elements"})
+                w.extra = [w.object(w.form_key, "Button", "ToolsFill")]
+                w.active = active
+                result = self.batch_command(w, observed)
+                self.assertFalse(result["success"])
+                self.assertFalse(result["action_dispatched"])
+                self.assertFalse(any(c[0] == "CLICK" for c in w.calls))
+
+    def test_last_form_check_cannot_dispatch_after_same_form_page_change(self):
+        w = TableCommandProbe()
+        observed = w.capture({"view": "elements"})
+        w.switch_on_form_read = w.form_calls + 2
+        result = self.click(w, observed, "ToolsFill")
+        self.assertEqual(w.active, "Related")
+        self.assertFalse(result["success"])
+        self.assertFalse(result["action_dispatched"])
+        self.assertFalse(result["outcome_unknown"])
+        self.assertFalse(any(c[0] == "CLICK" for c in w.calls))
 
     def test_table_command_lost_reply_is_not_replayed(self):
         w=TableCommandProbe()

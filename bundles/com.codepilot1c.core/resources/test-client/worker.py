@@ -291,12 +291,21 @@ class Worker:
                     continue
                 if len(elements) + len(commands) >= 200:
                     raise Rejected("UI tree exceeds 200 elements; use a simpler form")
+                button_enabled = engine.flag(self.guids.CURRENT_ENABLE, button)
+                enabled = (False if table_enabled is False or button_enabled is False
+                           else True if table_enabled is True and button_enabled is True else None)
                 commands.append(dict(button, table=table.get("name"),
                     table_command_scope=(table["key"], table["handle"], panel_key, panel["handle"]),
-                    visible=engine.flag(self.guids.CURRENT_VISIBLE, button),
-                    enabled=(engine.flag(self.guids.CURRENT_ENABLE, button)
-                             if table_enabled is True else table_enabled)))
+                    visible=engine.flag(self.guids.CURRENT_VISIBLE, button), enabled=enabled))
         return commands
+
+    @staticmethod
+    def command_identity(item):
+        return tuple(item.get(key) for key in ("key", "handle", "table_command_scope"))
+
+    def command_scope(self, form):
+        elements = self.elements(form)
+        return elements + self.table_commands(elements)
 
     @staticmethod
     def public_element(item):
@@ -349,7 +358,7 @@ class Worker:
             raise Rejected("Direct stage1 supports elements, values and windows")
         if view == "values" and not names:
             raise Rejected("Explicit fields are required for values")
-        if view == "elements":
+        if view == "elements" or request.get("_observe_table_commands"):
             elements += self.table_commands(elements)
         table = TableEngine(self, Rejected).describe(request) if view == "table" else None
         values = {name: self.value(self.one(elements, name, {"EditField"})) for name in names}
@@ -386,7 +395,7 @@ class Worker:
         timeout_ms = int(timeout_ms)
         expect = expect or {}
         if expect.get("elements"):
-            request = dict(request, view="elements")
+            request = dict(request, _observe_table_commands=True)
         started = time.monotonic()
         deadline = min(started + timeout_ms / 1000, getattr(self, "deadline", float("inf")))
         last = None
@@ -417,6 +426,8 @@ class Worker:
                         if signature != snapshot["signature"]:
                             raise ConditionPending("Active form instance changed before condition read")
                         elements = snapshot["elements"]
+                        table_conditions = []
+                        engine = ControlEngine(self, Rejected)
                         for name, states in expect["elements"].items():
                             found = [x for x in elements if x.get("name") == name]
                             if len(found) > 1:
@@ -425,16 +436,29 @@ class Worker:
                                 matched = False
                                 break
                             item = found[0]
+                            if "table_command_scope" in item:
+                                table_conditions.append((name, item, states))
+                                continue
                             for state, value in states.items():
-                                guid = {"visible": self.guids.CURRENT_VISIBLE, "enabled": self.guids.CURRENT_ENABLE,
-                                        "readonly": self.guids.CURRENT_READONLY}[state]
-                                actual = self.wire.decode_bool(self.send(guid, item["key"], middle=b"\xe1", handle=item["handle"]))
-                                matched = matched and actual is value
+                                guid = getattr(self.guids, {"visible": "CURRENT_VISIBLE", "enabled": "CURRENT_ENABLE",
+                                                           "readonly": "CURRENT_READONLY"}[state])
+                                matched = matched and engine.flag(guid, item) is value
                         # Do not certify a state that was read across a form transition.
                         window, form, public = self.form()
                         after = (window["key"], (form or {}).get("handle"), public["title"])
                         if after != snapshot["signature"]:
                             raise ConditionPending("Active form instance changed during condition read")
+                        if matched and table_conditions:
+                            scope = self.command_scope(form)
+                            for name, prior, states in table_conditions:
+                                item = self.one(scope, name, {"Button"})
+                                if (self.command_identity(item) != self.command_identity(prior)
+                                        or any(item.get(key) is not prior[key] for key in ("visible", "enabled"))):
+                                    raise ConditionPending("Table command changed during condition read")
+                                for state, value in states.items():
+                                    actual = (engine.flag(self.guids.CURRENT_READONLY, item)
+                                              if state == "readonly" else item[state])
+                                    matched = matched and actual is value
                     if matched:
                         last.update(wait={"satisfied": True, "attempts": attempts, "elapsed_ms": int((time.monotonic()-started)*1000)})
                         return last
@@ -473,7 +497,7 @@ class Worker:
         for kind in ("action", "commit"):
             self.send(guid, key, kind, middle, handle)
 
-    def act(self, request, batch=False):
+    def act(self, request, batch=False, batch_snapshot=None):
         if request.get("action") == "wait":
             self.stage = "wait"
             if not batch and request.get("snapshot_id") not in self.snapshots:
@@ -485,9 +509,12 @@ class Worker:
             observed.update(action="wait", action_dispatched=False, postcondition_verified=observed["success"])
             return observed
         window, form, public = self.form()
-        if not batch:
+        signature = (window["key"], (form or {}).get("handle"), public["title"])
+        if batch:
+            snapshot = batch_snapshot if batch_snapshot and batch_snapshot["signature"] == signature else None
+        else:
             snapshot = self.snapshots.get(request.get("snapshot_id"))
-            if not snapshot or snapshot["signature"] != (window["key"], (form or {}).get("handle"), public["title"]):
+            if not snapshot or snapshot["signature"] != signature:
                 raise Rejected("Snapshot is stale; observe the exact active form again")
         if request.get("expected_window") != public["title"]:
             raise Rejected("Active window differs from expected_window")
@@ -588,14 +615,18 @@ class Worker:
             observed.update(success=passed,action=action,action_dispatched=self.dispatched,
                             postcondition_verified=passed and (bool(expect) or table_result["postcondition_verified"]),table=table_result)
             return observed
-        elements = self.elements(form) if action == "command" else None
+        elements = None
         if action == "command":
             name = request.get("element")
-            prior = None if batch else self.one(snapshot["elements"], name)
-            if ((prior is not None and "table_command_scope" in prior)
-                    or (batch and not any(item.get("name") == name for item in elements))):
-                elements += self.table_commands(elements)
-        if action in CONTROL_ACTIONS or (action == "command" and self.one(elements, request.get("element")).get("class") != "Button"):
+            prior = None
+            if snapshot and (not batch or any(item.get("name") == name for item in snapshot["elements"])):
+                prior = self.one(snapshot["elements"], name)
+            elements = (self.command_scope(form) if batch or (prior is not None and "table_command_scope" in prior)
+                        else self.elements(form))
+            command = self.one(elements, name)
+            if prior is not None and self.command_identity(prior) != self.command_identity(command):
+                raise Rejected("Element changed since observation")
+        if action in CONTROL_ACTIONS or (action == "command" and command.get("class") != "Button"):
             if not form: raise Rejected("Managed form is required for control actions")
             if elements is None: elements = self.elements(form)
             control = ControlEngine(self, Rejected).run(request, form, elements, None if batch else snapshot)
@@ -620,10 +651,9 @@ class Worker:
         elif action in {"input", "command"}:
             if elements is None: elements = self.elements(form)
             item = self.one(elements, request.get("element"), {"EditField"} if action == "input" else {"Button"})
-            if not batch:
+            if action == "input" and not batch:
                 prior = self.one(snapshot["elements"], request.get("element"))
-                identity = ("key", "handle", "table_command_scope")
-                if any(prior.get(key) != item.get(key) for key in identity):
+                if self.command_identity(prior) != self.command_identity(item):
                     raise Rejected("Element changed since observation")
             if action == "command" and "table_command_scope" in item:
                 if item["visible"] is not True or item["enabled"] is not True:
@@ -633,6 +663,13 @@ class Worker:
                         current_public.get("form_name")) != (window["key"], form["handle"], public["title"], public.get("form_name")):
                     raise Rejected("Active form changed during table command resolution")
                 self.identity()
+                # This final read follows the form/client checks, so a same-form
+                # page change cannot leave the earlier panel eligible for CLICK.
+                current = self.one(self.command_scope(current_form), request.get("element"), {"Button"})
+                if (self.command_identity(current) != self.command_identity(item)
+                        or current["visible"] is not True or current["enabled"] is not True):
+                    raise Rejected("Table command changed or became unavailable before dispatch")
+                item = current
             if action == "input":
                 text = request.get("value")
                 if not isinstance(text, str) or len(text) > 4096 or item.get("type") != "InputField":
@@ -765,7 +802,7 @@ class Worker:
                 self.step_index = index
                 self.dispatched = False
                 self.identity()
-                result = self.act(step, batch=True)
+                result = self.act(step, batch=True, batch_snapshot=snapshot)
                 result["step_index"] = index
                 results.append(result)
                 if not result["success"]:
