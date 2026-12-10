@@ -98,7 +98,7 @@ public final class NativeHostService {
         if(state.has("conversion_exit_unproven"))throw new PreparationOutcomeUnknown(id,null);
     }
 
-    static void requireNoUnprovenConversion(Path root,String current,String baseUuid)throws Exception{
+    static void requireNoUnprovenConversion(Path root,String current,String baseUuid,String baseIdentity)throws Exception{
         try(var hosts=Files.list(root)){
             var known=hosts.filter(path->path.getFileName().toString().matches("[a-f0-9]{32}")).limit(4097).toList();
             if(known.size()>4096)throw new IllegalStateException("Native host journal requires maintenance");
@@ -109,9 +109,11 @@ public final class NativeHostService {
                 if(Files.notExists(journal,LinkOption.NOFOLLOW_LINKS))continue;
                 if(!path.toRealPath().equals(path))throw new IllegalStateException("Native host path changed");
                 JsonObject other=NativeHostState.read(journal);
-                if(other.has("conversion_exit_unproven")&&other.has("base_uuid")
-                        &&baseUuid.equals(other.get("base_uuid").getAsString()))
-                    throw new PreparationOutcomeUnknown(id,null);
+                if(!other.has("conversion_exit_unproven"))continue;
+                boolean sameUuid=other.has("base_uuid")&&baseUuid.equals(other.get("base_uuid").getAsString());
+                boolean sameAddress=other.has("base_identity_sha256")
+                        &&baseIdentity.equals(other.get("base_identity_sha256").getAsString());
+                if(sameUuid||sameAddress)throw new PreparationOutcomeUnknown(id,null);
             }
         }
     }
@@ -137,7 +139,7 @@ public final class NativeHostService {
             if("external_build_created".equals(next))state.addProperty("external_build_owned",true);
             if("converting_epf".equals(next)){
                 // The SDK infobase lock is held here. Never launch behind an unproven prior exit.
-                try{requireNoUnprovenConversion(root,id,string(state,"base_uuid"));}
+                try{requireNoUnprovenConversion(root,id,string(state,"base_uuid"),string(state,"base_identity_sha256"));}
                 catch(PreparationOutcomeUnknown blocked){throw blocked;}
                 catch(Exception unavailable){throw new IllegalStateException("Cannot verify prior Native conversion ownership",unavailable);}
                 state.addProperty("conversion_exit_unproven",true);
@@ -173,7 +175,7 @@ public final class NativeHostService {
                 InfobasePaths.hash(InfobasePaths.connectionIdentity(base.getConnectionString().asConnectionString()));
         requirePreparationTarget(a,baseUuid,baseIdentity);
         if(baseUuid==null||baseIdentity==null)throw new IllegalStateException("Bind an infobase to the project first");
-        if("external".equals(mode))requireNoUnprovenConversion(root,"",baseUuid);
+        if("external".equals(mode))requireNoUnprovenConversion(root,"",baseUuid,baseIdentity);
         String id=UUID.randomUUID().toString().replace("-",""),name="BridgeAgentHost"+id.substring(0,12),external=name+"External";
         Path folder=dir(id);Files.createDirectory(folder);privateFile(folder);
         JsonObject s=new JsonObject();s.addProperty("host_id",id);s.addProperty("presentation",presentation);s.addProperty("project",project);s.addProperty("mode",mode);s.addProperty("name",name);if(mode.equals("external"))s.addProperty("external_project",external);s.addProperty("base_uuid",baseUuid);s.addProperty("base_identity_sha256",baseIdentity);s.addProperty("state","preparing");s.addProperty("request_store_initialized",true);s.addProperty("native_origin",customNative?"custom":"managed");s.addProperty("native_release",customNative?"custom":NativePackageService.bundled().releaseTag());s.addProperty("host_template_sha256",templateHash());if(a.containsKey("refresh_parent"))s.addProperty("refresh_parent",a.get("refresh_parent").toString());

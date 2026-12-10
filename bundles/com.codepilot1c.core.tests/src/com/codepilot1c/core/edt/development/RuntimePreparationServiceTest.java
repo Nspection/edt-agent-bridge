@@ -207,12 +207,18 @@ public class RuntimePreparationServiceTest {
   String owner="a".repeat(32);
   Path host=root.resolve(owner);Files.createDirectories(host);
   var record=new com.google.gson.JsonObject();
-  record.addProperty("base_uuid",UUID);record.addProperty("conversion_exit_unproven",true);
+  String sameAddress="1".repeat(64),otherAddress="2".repeat(64),otherUuid="22222222-2222-4222-8222-222222222222";
+  String next="b".repeat(32);
+  record.addProperty("base_uuid",UUID);
+  record.addProperty("base_identity_sha256",sameAddress);
+  record.addProperty("conversion_exit_unproven",true);
   NativeHostState.write(host.resolve("host.json"),record);
-  NativeHostService.requireNoUnprovenConversion(root,"b".repeat(32),"other-base");
-  NativeHostService.requireNoUnprovenConversion(root,owner,UUID);
-  try{NativeHostService.requireNoUnprovenConversion(root,"b".repeat(32),UUID);fail();}
-  catch(NativeHostService.PreparationOutcomeUnknown pending){
+
+  NativeHostService.requireNoUnprovenConversion(root,next,otherUuid,otherAddress);
+  NativeHostService.requireNoUnprovenConversion(root,owner,UUID,sameAddress);
+  for(var target:List.of(List.of(UUID,sameAddress),List.of(otherUuid,sameAddress),List.of(UUID,otherAddress))){
+   var pending=assertThrows(NativeHostService.PreparationOutcomeUnknown.class,
+     ()->NativeHostService.requireNoUnprovenConversion(root,next,target.get(0),target.get(1)));
    assertEquals(owner,pending.result().get("host_id"));
    assertEquals(false,pending.result().get("cleanup_allowed"));
    assertEquals(false,pending.result().get("automatic_retry"));
