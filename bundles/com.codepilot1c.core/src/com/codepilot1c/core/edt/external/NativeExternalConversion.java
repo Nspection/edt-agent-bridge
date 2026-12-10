@@ -7,6 +7,9 @@ import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.function.Consumer;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.IStatus;
@@ -18,7 +21,10 @@ import com._1c.g5.v8.dt.export.IExportServiceRegistry;
 import com._1c.g5.v8.dt.platform.services.model.InfobaseReference;
 import com._1c.g5.v8.dt.platform.version.Version;
 import com.codepilot1c.core.edt.infobase.InfobasePaths;
+import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.InfobaseUserAuthenticationException;
+import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.InfobaseUserNoAccessRightException;
 import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.RuntimeExecutionArguments;
+import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.RuntimeExecutionException;
 import com.codepilot1c.core.edt.runtime.EdtRuntimeGateway;
 import com.codepilot1c.core.edt.runtime.EdtRuntimeService;
 
@@ -26,13 +32,80 @@ import com.codepilot1c.core.edt.runtime.EdtRuntimeService;
 final class NativeExternalConversion {
     private NativeExternalConversion() {}
 
+    static final long LOCK_WAIT_SECONDS = 15;
+    private static final String EDT_EXECUTOR =
+            "com._1c.g5.v8.dt.platform.services.core.runtimes.execution.impl.AbstractRuntimeComponentExecutor";
+
+    @FunctionalInterface
+    interface ConverterCommand {
+        void run() throws Exception;
+    }
+
+    /** The stock EDT executor reports these errors only after waitFor returned. */
+    static boolean completedProcessFailure(Throwable failure) {
+        Class<?> type = failure.getClass();
+        if (failure.getCause() != null || (type != RuntimeExecutionException.class
+                && type != InfobaseUserAuthenticationException.class
+                && type != InfobaseUserNoAccessRightException.class))
+            return false;
+        StackTraceElement[] origin = failure.getStackTrace();
+        return origin.length != 0 && EDT_EXECUTOR.equals(origin[0].getClassName())
+                && "executeRuntimeProcessCommand".equals(origin[0].getMethodName());
+    }
+
+    private static boolean interrupted(Throwable failure) {
+        for (int i=0; i<16 && failure!=null; ++i, failure=failure.getCause()) {
+            if (failure instanceof InterruptedException) return true;
+        }
+        return false;
+    }
+
+    static final class Attempt {
+        private boolean dispatched;
+        private boolean exitProved;
+
+        void dispatch(ConverterCommand converter, Consumer<String> progress) throws Exception {
+            dispatched = true;
+            try {
+                converter.run();
+                exitProved = true;
+            } catch (Exception failure) {
+                if (interrupted(failure)) Thread.currentThread().interrupt();
+                if (!completedProcessFailure(failure))
+                    throw new IllegalStateException("EDT converter did not prove the external build outcome",failure);
+                exitProved = true;
+                progress.accept("converter_failed");
+                throw new IllegalStateException("EDT converter exited with a build error ("+
+                        failure.getClass().getSimpleName()+")",failure);
+            }
+        }
+
+        void discardOwnedOutputs(Path artifact, Path xmlRoot, boolean completed) throws Exception {
+            // Designer may still own these paths after an unproven SDK exit.
+            if (dispatched && !exitProved) return;
+            try {
+                if (!completed) Files.deleteIfExists(artifact);
+            } finally {
+                try (var files = Files.walk(xmlRoot)) {
+                    for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+                }
+            }
+        }
+    }
+
+    static boolean acquire(Lock lock,long timeout,TimeUnit unit) throws InterruptedException {
+        return lock.tryLock(timeout,unit);
+    }
+
     static void convert(IProject project, Version version, EObject object, Path artifact,
-            Supplier<InfobaseReference> verifiedBase)
+            Supplier<InfobaseReference> verifiedBase, Consumer<String> progress)
             throws Exception {
         Objects.requireNonNull(version, "Missing external project platform version");
         var monitor = new NullProgressMonitor();
+        progress.accept("exporting_xml");
         Path xmlRoot = Files.createTempDirectory(artifact.getParent(), "xml-");
         boolean completed = false;
+        var attempt = new Attempt();
         try {
             var factory = EdtSdkExport.service(IExportOperationFactory.class);
             var support = EdtSdkExport.service(IExportServiceRegistry.class).getExportFileSupport(version);
@@ -46,6 +119,7 @@ final class NativeExternalConversion {
                 throw new IllegalStateException("EDT did not export the external object XML");
             }
 
+            progress.accept("checking_target");
             var gateway = new EdtRuntimeGateway();
             var manager = gateway.getInfobaseManager();
             var expected = verifiedBase.get();
@@ -54,8 +128,11 @@ final class NativeExternalConversion {
             requireSameTarget(expected, registration);
             var target = org.eclipse.emf.ecore.util.EcoreUtil.copy(registration);
             var lock = manager.getLock(registration);
-            lock.lockInterruptibly();
+            progress.accept("waiting_infobase_lock");
+            if(!acquire(lock,LOCK_WAIT_SECONDS,TimeUnit.SECONDS))
+                throw new IllegalStateException("External Native infobase lock wait timed out before conversion");
             try {
+                progress.accept("resolving_converter");
                 requireSameTarget(target, verifiedBase.get());
                 requireSameTarget(target, manager.findInfobaseByUuid(registration.getUuid()).orElse(null));
                 var runtime = new EdtRuntimeService().resolveThickClientInfo(project, target, null);
@@ -74,11 +151,18 @@ final class NativeExternalConversion {
                 if (saved.password() != null && !saved.password().isEmpty()) access.setPassword(saved.password());
                 requireSameTarget(target, verifiedBase.get());
                 requireSameTarget(target, manager.findInfobaseByUuid(target.getUuid()).orElse(null));
+                progress.accept("converting_epf");
+                // Revalidate after publishing progress and before entering the SDK.
                 try {
-                    runtime.launcher().convertXmlExternalToBinary(runtime.component(), target, access, source, artifact);
-                } catch (Exception failure) {
-                    throw new IllegalStateException("EDT could not convert the external object for the verified infobase");
+                    requireSameTarget(target, verifiedBase.get());
+                    requireSameTarget(target, manager.findInfobaseByUuid(target.getUuid()).orElse(null));
+                } catch (RuntimeException|LinkageError changed) {
+                    progress.accept("conversion_not_dispatched");
+                    throw changed;
                 }
+                attempt.dispatch(() -> runtime.launcher().convertXmlExternalToBinary(
+                        runtime.component(), target, access, source, artifact), progress);
+                progress.accept("verifying_epf");
                 requireSameTarget(target, verifiedBase.get());
                 requireSameTarget(target, manager.findInfobaseByUuid(registration.getUuid()).orElse(null));
                 completed = true;
@@ -86,14 +170,7 @@ final class NativeExternalConversion {
                 lock.unlock();
             }
         } finally {
-            // Any residue belongs to the host and remains covered by its durable cleanup.
-            try {
-                if (!completed) Files.deleteIfExists(artifact);
-            } finally {
-                try (var files = Files.walk(xmlRoot)) {
-                    for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
-                }
-            }
+            attempt.discardOwnedOutputs(artifact, xmlRoot, completed);
         }
     }
 

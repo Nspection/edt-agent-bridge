@@ -90,6 +90,7 @@ public final class BackgroundJobRegistry {
     private final ConcurrentMap<String, Instant> expiredJobs = new ConcurrentHashMap<>();
     private final ThreadPoolExecutor executor;
     private final ThreadPoolExecutor heavyExecutor;
+    private final ThreadPoolExecutor nativePreparationExecutor;
     private final ThreadPoolExecutor uiRunExecutor;
     private final ThreadPoolExecutor searchExecutor;
     private final ThreadPoolExecutor contextExecutor;
@@ -108,6 +109,9 @@ public final class BackgroundJobRegistry {
                 new ThreadPoolExecutor.AbortPolicy());
 
         this.heavyExecutor=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,new LinkedBlockingQueue<>(QUEUE_CAPACITY),new NamedDaemonThreadFactory("bridge-heavy-job"),new ThreadPoolExecutor.AbortPolicy());
+
+        this.nativePreparationExecutor=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(QUEUE_CAPACITY),new NamedDaemonThreadFactory("bridge-native-preparation"),new ThreadPoolExecutor.AbortPolicy());
 
         this.uiRunExecutor=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,new LinkedBlockingQueue<>(QUEUE_CAPACITY),new NamedDaemonThreadFactory("bridge-ui-orchestrator"),new ThreadPoolExecutor.AbortPolicy());
 
@@ -171,6 +175,15 @@ public final class BackgroundJobRegistry {
 
     /** Stage snapshots belong to the same bounded/expiring job record as the result. */
     public String startJob(String kind, ProgressWork work) {
+        return startJob(kind,work,false);
+    }
+
+    /** Keep blocking SDK conversion away from independent work and cleanup. */
+    public String startNativePreparationJob(String kind,ProgressWork work){
+        return startJob(kind,work,true);
+    }
+
+    private String startJob(String kind,ProgressWork work,boolean nativePreparation) {
         Objects.requireNonNull(kind, "kind"); //$NON-NLS-1$
         Objects.requireNonNull(work, "work"); //$NON-NLS-1$
         // Keep the live-jobs map bounded: evict expired entries, then if we
@@ -179,11 +192,11 @@ public final class BackgroundJobRegistry {
         enforceMaxJobs();
 
         String jobId = UUID.randomUUID().toString();
-        JobRecord record = new JobRecord(jobId, kind, clock.instant());
+        JobRecord record = new JobRecord(jobId, kind, clock.instant(), nativePreparation);
         jobs.put(jobId, record);
         LOG.info("Submitting background job %s (kind=%s)", jobId, kind); //$NON-NLS-1$
         try {
-            (kind.equals("bsl_method_batch")?contextExecutor:kind.equals("project_bm25_search")?searchExecutor:uiRunJob(kind)?uiRunExecutor:heavyJob(kind)?heavyExecutor:executor).execute(() -> runJob(record, () -> {CURRENT_JOB.set(record);try{return work.call(record::setProgress);}finally{CURRENT_JOB.remove();}}));
+            (nativePreparation?nativePreparationExecutor:kind.equals("bsl_method_batch")?contextExecutor:kind.equals("project_bm25_search")?searchExecutor:uiRunJob(kind)?uiRunExecutor:heavyJob(kind)?heavyExecutor:executor).execute(() -> runJob(record, () -> {CURRENT_JOB.set(record);try{return work.call(record::setProgress);}finally{CURRENT_JOB.remove();}}));
         } catch (RejectedExecutionException e) {
             // Queue saturated or executor shutting down: remove the record
             // and propagate so callers can return a structured error.
@@ -211,7 +224,23 @@ public final class BackgroundJobRegistry {
      */
     public java.util.Map<String, Object> getProgress(String jobId) {
         JobRecord record = jobs.get(jobId);
-        return record == null ? java.util.Map.of() : record.progress;
+        if(record==null)return java.util.Map.of();
+        var progress=record.progress;
+        if(!record.nativePreparation)return progress;
+        var result=new java.util.LinkedHashMap<String,Object>(progress);
+        Instant started=record.startedAt;
+        Instant observed=clock.instant();
+        if(started==null)result.putIfAbsent("stage","queued");
+        result.put("queue_wait_ms",Math.max(0,Duration.between(record.submittedAt,started==null?observed:started).toMillis()));
+        if(progress.get("native_preparation") instanceof java.util.Map<?,?> nativeProgress
+                && "converting_epf".equals(nativeProgress.get("stage"))
+                && nativeProgress.get("stage_started_at_ms") instanceof Number since
+                && record.finishedAt==null){
+            long elapsed=Math.max(0,observed.toEpochMilli()-since.longValue());
+            result.put("converter_wait_ms",elapsed);
+            if(elapsed>=120000)result.put("converter_wait_state","sdk_exit_not_proven");
+        }
+        return java.util.Map.copyOf(result);
     }
 
     /** Notification-based terminal wait. Timeout never changes or cancels work. */
@@ -346,6 +375,8 @@ public final class BackgroundJobRegistry {
         }
         try {heavyExecutor.shutdown();if(!heavyExecutor.awaitTermination(SHUTDOWN_GRACE.toMillis(),TimeUnit.MILLISECONDS))heavyExecutor.shutdownNow();}
         catch(InterruptedException e){Thread.currentThread().interrupt();heavyExecutor.shutdownNow();}
+        try {nativePreparationExecutor.shutdown();if(!nativePreparationExecutor.awaitTermination(SHUTDOWN_GRACE.toMillis(),TimeUnit.MILLISECONDS))nativePreparationExecutor.shutdownNow();}
+        catch(InterruptedException e){Thread.currentThread().interrupt();nativePreparationExecutor.shutdownNow();}
         try {uiRunExecutor.shutdown();if(!uiRunExecutor.awaitTermination(SHUTDOWN_GRACE.toMillis(),TimeUnit.MILLISECONDS))uiRunExecutor.shutdownNow();}
         catch(InterruptedException e){Thread.currentThread().interrupt();uiRunExecutor.shutdownNow();}
         try {contextExecutor.shutdown();if(!contextExecutor.awaitTermination(SHUTDOWN_GRACE.toMillis(),TimeUnit.MILLISECONDS))contextExecutor.shutdownNow();}
@@ -523,16 +554,18 @@ public final class BackgroundJobRegistry {
         private final String jobId;
         private final String kind;
         private final Instant submittedAt;
+        private final boolean nativePreparation;
         private volatile JobState state;
         private volatile Instant startedAt;
         private volatile Instant finishedAt;
         private volatile String result;
         private volatile String error;
 
-        JobRecord(String jobId, String kind, Instant submittedAt) {
+        JobRecord(String jobId, String kind, Instant submittedAt, boolean nativePreparation) {
             this.jobId = jobId;
             this.kind = kind;
             this.submittedAt = submittedAt;
+            this.nativePreparation = nativePreparation;
             this.state = JobState.PENDING;
         }
 

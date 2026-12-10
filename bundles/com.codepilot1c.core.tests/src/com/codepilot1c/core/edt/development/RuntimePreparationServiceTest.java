@@ -24,7 +24,7 @@ public class RuntimePreparationServiceTest {
  static final String UUID="11111111-1111-4111-8111-111111111111";
  class Fake implements RuntimePreparationService.Backend {
   int starts,envs,hosts,hostStarts;boolean refreshReady;int refreshes;boolean sync=true,connected=true,failAfterReserve,borrowed,changeDuringPython,nativeConnected;String branch="one",base=UUID;CountDownLatch entered=new CountDownLatch(1),gate=new CountDownLatch(0);List<String> cleaned=new ArrayList<>();boolean failCleanup;
-  public Map<String,Object> binding(String p){return Map.of("project",p,"base_uuid",base,"configuration_synchronized",sync,"context",branch);}
+  public Map<String,Object> binding(String p){return Map.of("project",p,"base_uuid",base,"target_identity_sha256","1".repeat(64),"configuration_synchronized",sync,"context",branch);}
   public Map<String,Object> refreshBinding(String p){refreshes++;if(refreshReady)sync=true;return binding(p);}
   public Map<String,Object> route(Map<String,Object>a){return McpRuntimeRouting.choose(a,true);}
   public Map<String,Object> environment(){return borrowed?Map.of("ready",true,"environment_id","env"):Map.of("ready",false,"state","needs_setup");}
@@ -188,6 +188,92 @@ public class RuntimePreparationServiceTest {
  @Test public void detailsAndWaitUseSamePermissionDependenciesAsStatus()throws Exception{String id=(String)prepare(args()).get("preparation_id");var expected=service.operations(Map.of("action","status","preparation_id",id));assertEquals(expected,service.operations(Map.of("action","wait","preparation_id",id)));assertEquals(expected,service.operations(Map.of("action","details","preparation_id",id)));}
 
  @Test public void nativePackageCanBePreparedAutomaticallyWithoutChangingOriginalRequest()throws Exception{backend=new Fake(){public Map<String,Object> nativePackage(){return Map.of("ready",true,"native_path","verified-cache.zip","expected_native_sha256","b".repeat(64));}public Map<String,Object> prepareHost(Map<String,Object> a,Consumer<String> reserved){assertEquals(true,a.get("managed_refresh"));return super.prepareHost(a,reserved);}};backend.nativeConnected=true;service=new RuntimePreparationService(root,backend);var a=args();a.put("intent","query");assertEquals(true,prepare(a).get("ready"));assertFalse(a.containsKey("native_path"));assertEquals(1,backend.hosts);assertEquals(1,backend.hostStarts);}
+ @Test public void nativePassesOriginalIdentityToLastReservationBoundary()throws Exception{
+  backend=new Fake(){public Map<String,Object> prepareHost(Map<String,Object> a,Consumer<String> reserved){
+   assertEquals(UUID,a.get("expected_base_uuid"));
+   assertEquals("1".repeat(64),a.get("expected_base_identity_sha256"));
+   NativeHostService.requirePreparationTarget(a,UUID,"2".repeat(64));
+   throw new AssertionError("Converter must not be dispatched");
+  }};
+  service=new RuntimePreparationService(root,backend);
+  var a=args();a.put("intent","query");a.put("native_path","C:/native.zip");a.put("expected_native_sha256","a".repeat(64));
+  var result=prepare(a);
+  assertEquals("blocked",result.get("state"));
+  assertEquals("native_target_changed_before_reservation",result.get("reason"));
+  assertEquals(false,TaskSessionService.object(result.get("failure")).get("conversion_dispatched"));
+  assertEquals(0,backend.hostStarts);
+ }
+ @Test public void pendingConversionSurvivesRestartAndBlocksAliasesUntilProvedComplete()throws Exception{
+  String owner="a".repeat(32),next="b".repeat(32);
+  String sameAddress="1".repeat(64),otherAddress="2".repeat(64),otherUuid="22222222-2222-4222-8222-222222222222";
+  new NativeConversionPending(root).claim(owner,UUID,sameAddress);
+
+  var reopened=new NativeConversionPending(root);
+  assertTrue(reopened.contains(owner));
+  assertNull(reopened.conflictingHost(otherUuid,otherAddress));
+  for(var target:List.of(List.of(UUID,sameAddress),List.of(otherUuid,sameAddress),List.of(UUID,otherAddress))){
+   var pending=assertThrows(NativeHostService.PreparationOutcomeUnknown.class,
+     ()->reopened.claim(next,target.get(0),target.get(1)));
+   assertEquals(owner,pending.result().get("host_id"));
+   assertEquals(false,pending.result().get("cleanup_allowed"));
+   assertEquals(false,pending.result().get("automatic_retry"));
+  }
+
+  reopened.complete(owner);
+  assertFalse(new NativeConversionPending(root).contains(owner));
+  reopened.claim(next,otherUuid,sameAddress);
+  assertEquals(next,new NativeConversionPending(root).conflictingHost(UUID,sameAddress));
+ }
+
+ @Test public void pendingConversionClaimsAreAtomicAcrossServiceInstances()throws Exception{
+  String address="1".repeat(64),first="a".repeat(32),second="b".repeat(32);
+  String aliasUuid="22222222-2222-4222-8222-222222222222";
+  var workers=Executors.newFixedThreadPool(2);
+  var start=new CountDownLatch(1);
+  try{
+   Future<String> a=workers.submit(()->claimPending(start,first,UUID,address));
+   Future<String> b=workers.submit(()->claimPending(start,second,aliasUuid,address));
+   start.countDown();
+   String owner=a.get(5,TimeUnit.SECONDS);
+   assertTrue(Set.of(first,second).contains(owner));
+   assertEquals(owner,b.get(5,TimeUnit.SECONDS));
+   assertEquals(owner,new NativeConversionPending(root).conflictingHost(UUID,address));
+  }finally{workers.shutdownNow();}
+ }
+
+ private String claimPending(CountDownLatch start,String host,String uuid,String address)throws Exception{
+  assertTrue(start.await(5,TimeUnit.SECONDS));
+  try{new NativeConversionPending(root).claim(host,uuid,address);return host;}
+  catch(NativeHostService.PreparationOutcomeUnknown pending){return pending.result().get("host_id").toString();}
+ }
+
+ @Test public void pendingConversionIgnoresCleanHistoryAndRetainsCorruptJournal()throws Exception{
+  for(int i=0;i<4097;i++)Files.createDirectory(root.resolve("%032x".formatted(i)));
+  Path oldRecord=root.resolve("00000000000000000000000000000000/host.json");
+  Files.writeString(oldRecord,"invalid old receipt");
+  var pending=new NativeConversionPending(root);
+  String address="1".repeat(64),host="a".repeat(32);
+  assertNull(pending.conflictingHost(UUID,address));
+  pending.claim(host,UUID,address);
+  pending.complete(host);
+  assertEquals("invalid old receipt",Files.readString(oldRecord));
+
+  Path journal=root.resolve("pending-conversions.json");
+  String corrupt="[]";
+  Files.writeString(journal,corrupt);
+  assertThrows(IllegalStateException.class,()->pending.claim(host,UUID,address));
+  assertEquals(corrupt,Files.readString(journal));
+ }
+ @Test public void sameHostLifecycleClaimDoesNotWaitBehindRefreshingWorker()throws Exception{
+  var mutex=new NativeHostLock();
+  var worker=java.util.concurrent.Executors.newSingleThreadExecutor();
+  try(var owner=mutex.hold()){
+   assertEquals("native_host_lifecycle_busy",worker.submit(()->{
+    try(var claim=NativeHostService.claimLifecycle("host",mutex)){throw new AssertionError("Concurrent claim");}
+    catch(NativeHostService.LifecycleBusy blocked){return blocked.result().get("reason");}
+   }).get(1,java.util.concurrent.TimeUnit.SECONDS));
+  } finally {worker.shutdownNow();}
+ }
  @Test public void incompleteExplicitNativeOverrideIsRejectedBeforeSetup(){var a=args();a.put("intent","query");a.put("native_path","one.zip");assertThrows(IllegalArgumentException.class,()->service.prepare(a));assertEquals(0,backend.hosts);}
 
  @Test public void consentPauseBeforeReservationResumesOneClient()throws Exception {

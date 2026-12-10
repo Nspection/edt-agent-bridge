@@ -4,6 +4,7 @@ package com.codepilot1c.core.edt.development;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
@@ -67,7 +68,13 @@ print(json.dumps(result))
     PythonEnvironmentService runtimeProvider(Supplier<Path> provider){this.runtimeProvider=provider;return this;}
     static String hash(byte[] data)throws Exception{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));}
     static String hash(Path path)throws Exception{
-        var digest=MessageDigest.getInstance("SHA-256");try(var in=Files.newInputStream(path)){byte[] b=new byte[65536];for(int n;(n=in.read(b))!=-1;)digest.update(b,0,n);}return HexFormat.of().formatHex(digest.digest());
+        return hash(path, MessageDigest.getInstance("SHA-256"), new byte[65536]);
+    }
+    private static String hash(Path path, MessageDigest digest, byte[] buffer)throws IOException{
+        try(var in=Files.newInputStream(path,LinkOption.NOFOLLOW_LINKS)){
+            for(int n;(n=in.read(buffer))!=-1;)digest.update(buffer,0,n);
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
     private void rootCheck()throws Exception{
         if(Files.exists(root)){
@@ -116,13 +123,53 @@ print(json.dumps(result))
     private String activeId()throws Exception{Path p=root.resolve("active.json");if(!Files.isRegularFile(p))return null;String id=(String)read(p).get("environment_id");folder(id);return id;}
     private void activate(String id)throws Exception{write(root.resolve("active.json"),Map.of("environment_id",id));}
     private Map<String,Object> inventory(Path directory)throws Exception{
-        var files=new TreeMap<String,String>();var dirs=new TreeSet<String>();long total=0;
-        try(var walk=Files.walk(directory)){var paths=walk.limit(15001).toList();if(paths.size()>15000)throw new IOException("Environment file limit exceeded");
-            for(Path p:paths){if(Files.isSymbolicLink(p)||!p.toRealPath().startsWith(directory.toRealPath()))throw new IOException("Environment path changed");String name=directory.relativize(p).toString().replace('\\','/');if(name.isEmpty()||name.equals("manifest.json"))continue;
-                if(Files.isRegularFile(p)){long size=Files.size(p);total+=size;if(size>128L*1024*1024||total>512L*1024*1024)throw new IOException("Environment exceeds size limits");files.put(name,hash(p));}
-                else if(Files.isDirectory(p))dirs.add(name);else throw new IOException("Unknown environment file type");
+        Path root=directory.toAbsolutePath().normalize();
+        var files=new TreeMap<String,String>();
+        var dirs=new TreeSet<String>();
+        var digest=MessageDigest.getInstance("SHA-256");
+        byte[] buffer=new byte[65536];
+        Files.walkFileTree(root,new SimpleFileVisitor<Path>(){
+            private int entries;
+            private long bytes;
+
+            private void count()throws IOException{
+                if(++entries>15000)throw new IOException("Environment file limit exceeded");
             }
-        }return Map.of("files",files,"directories",new ArrayList<>(dirs));
+
+            private String relative(Path path){
+                return root.relativize(path).toString().replace('\\','/');
+            }
+
+            @Override public FileVisitResult preVisitDirectory(Path dir,BasicFileAttributes attributes)throws IOException{
+                count();
+                if(attributes.isOther()||attributes.isSymbolicLink()||!dir.toRealPath().equals(dir))
+                    throw new IOException("Environment path changed");
+                if(!root.equals(dir))dirs.add(relative(dir));
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult visitFile(Path path,BasicFileAttributes attributes)throws IOException{
+                count();
+                // A no-follow open protects the final component after the directory entry was inspected.
+                if(!attributes.isRegularFile()||attributes.isOther()||attributes.isSymbolicLink())
+                    throw new IOException("Unknown or linked environment file type");
+                String name=relative(path);
+                if(!name.equals("manifest.json")){
+                    long size=attributes.size();
+                    bytes+=size;
+                    if(size>128L*1024*1024||bytes>512L*1024*1024)throw new IOException("Environment exceeds size limits");
+                    files.put(name,hash(path,digest,buffer));
+                }
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult postVisitDirectory(Path dir,IOException failure)throws IOException{
+                if(failure!=null)throw failure;
+                if(!dir.toRealPath().equals(dir))throw new IOException("Environment directory moved during verification");
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        return Map.of("files",files,"directories",new ArrayList<>(dirs));
     }
     private Map<String,Object> manifest(String id)throws Exception{rootCheck();Path directory=folder(id);if(Files.isSymbolicLink(directory)||!directory.toRealPath().startsWith(root.toRealPath()))throw new IOException("Environment moved");var m=read(directory.resolve("manifest.json"));if(!"edt-agent-bridge-python".equals(m.get("owner"))||!id.equals(m.get("environment_id")))throw new IOException("Environment ownership changed");return m;}
     private void verifyInventory(String id,Map<String,Object> m)throws Exception{var actual=inventory(folder(id));if(!Objects.equals(actual.get("files"),m.get("files"))||!Objects.equals(actual.get("directories"),m.get("directories")))throw new IOException("Environment files changed; preserve for review");}

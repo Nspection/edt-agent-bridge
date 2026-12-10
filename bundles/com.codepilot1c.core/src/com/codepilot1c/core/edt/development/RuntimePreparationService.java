@@ -89,6 +89,11 @@ public final class RuntimePreparationService {
         receipt.put("state","cleaned");write(receipt);
         return true;
     }
+    private String enqueue(Map<String,Object> request,String kind,BackgroundJobRegistry.ProgressWork work){
+        if("native".equals(McpRuntimeRouting.choose(request,false).get("engine")))
+            return jobs.startNativePreparationJob(kind,work);
+        return jobs.startJob(kind,work);
+    }
     public Map<String,Object> prepare(Map<String,Object> arguments)throws Exception{
         var a=request(arguments);String id="prep-"+TaskSessionService.fingerprint(List.of(a.get("project"),a.get("idempotency_key")));
         synchronized(CLAIMS){synchronized(lock(id)){
@@ -96,7 +101,7 @@ public final class RuntimePreparationService {
             guardOtherPreparations(id,a);
             var d=new LinkedHashMap<String,Object>();d.put("preparation_id",id);d.put("request",a);d.put("request_sha256",TaskSessionService.fingerprint(a));d.put("resources",new ArrayList<>());d.put("state","reserved");d.put("created_at_ms",System.currentTimeMillis());d.put("phase_started_ms",System.currentTimeMillis());write(d);
             CountDownLatch gate=new CountDownLatch(1);var armed=new java.util.concurrent.atomic.AtomicBoolean();var lease=ACTIVE.claim(key(id));
-            try{String job=jobs.startJob("runtime-preparation",progress->{try{PROGRESS.set(progress);gate.await();if(!armed.get())return JSON.toJson(enqueueFailure(id));run(id);lease.close();return JSON.toJson(status(id));}finally{PROGRESS.remove();lease.close();}});d.put("job_id",job);write(d);armed.set(true);}
+            try{String job=enqueue(a,"runtime-preparation",progress->{try{PROGRESS.set(progress);gate.await();if(!armed.get())return JSON.toJson(enqueueFailure(id));run(id);lease.close();return JSON.toJson(status(id));}finally{PROGRESS.remove();lease.close();}});d.put("job_id",job);write(d);armed.set(true);}
             catch(Exception notDispatched){d.put("state","blocked");d.put("reason","preparation_not_dispatched");
                 d.put("failure",enqueueFailure(id));write(d);}
             finally{gate.countDown();if(!armed.get())lease.close();}
@@ -112,7 +117,7 @@ public final class RuntimePreparationService {
             if(undispatched) guardOtherPreparations(id,object(d.get("request"))); else current(d);
             var previous=new LinkedHashMap<>(d);var lease=ACTIVE.claim(key(id));var gate=new CountDownLatch(1);var armed=new java.util.concurrent.atomic.AtomicBoolean();
             try{
-                String job=jobs.startJob("runtime-preparation-resume",progress->{try{PROGRESS.set(progress);gate.await();if(!armed.get())return JSON.toJson(enqueueFailure(id));run(id);lease.close();return JSON.toJson(status(id));}finally{PROGRESS.remove();lease.close();}});
+                String job=enqueue(object(d.get("request")),"runtime-preparation-resume",progress->{try{PROGRESS.set(progress);gate.await();if(!armed.get())return JSON.toJson(enqueueFailure(id));run(id);lease.close();return JSON.toJson(status(id));}finally{PROGRESS.remove();lease.close();}});
                 d.put("state","preparing");d.remove("decision");d.remove("reason");d.remove("failure");d.put("job_id",job);write(d);armed.set(true);
             }catch(Exception notDispatched){
                 write(previous);
@@ -162,10 +167,19 @@ public final class RuntimePreparationService {
                 stage(d,"starting_testclient");current(d);var existing=resources(d).stream().filter(r->"testclient".equals(r.get("kind"))).findFirst();var client=existing.isPresent()?backend.resumeClient((String)existing.orElseThrow().get("id")):backend.startClient(a,envId,c->resource(d,"testclient",c,true));
                 if(!resources(d).stream().anyMatch(r->"testclient".equals(r.get("kind"))&&Objects.equals(r.get("id"),client.get("client_id"))))throw new IllegalStateException("Client identity not reserved");
             }else if(engine.equals("native")){
-                var hostArgs=new LinkedHashMap<String,Object>(Map.of("project",a.get("project"),"mode","external"));
+                var hostArgs=new LinkedHashMap<String,Object>(Map.of("project",a.get("project"),"mode","external",
+                        "expected_base_uuid",required(binding,"base_uuid"),
+                        "expected_base_identity_sha256",required(binding,"target_identity_sha256")));
                 if(a.containsKey("native_path")){hostArgs.put("native_path",a.get("native_path"));hostArgs.put("expected_native_sha256",a.get("expected_native_sha256"));}
                 else {stage(d,"preparing_native_package");var artifact=backend.nativePackage();if(!Boolean.TRUE.equals(artifact.get("ready"))){d.put("state","needs_native_package");d.put("reason",artifact.getOrDefault("reason","native_package_unavailable"));write(d);return;}hostArgs.put("native_path",artifact.get("native_path"));hostArgs.put("expected_native_sha256",artifact.get("expected_native_sha256"));hostArgs.put("managed_refresh",true);}
-                stage(d,"preparing_native");var existing=resources(d).stream().filter(r->"host".equals(r.get("kind"))).findFirst();var host=existing.isPresent()?Map.<String,Object>of("host_id",existing.orElseThrow().get("id")):backend.prepareHost(hostArgs,h->resource(d,"host",h,true));String hostId=required(host,"host_id");current(d);
+                stage(d,"preparing_native");
+                try{current(d);}catch(IllegalStateException changed){
+                    if("BINDING_CHANGED".equals(changed.getMessage()))throw new NativeHostService.PreparationTargetChanged();
+                    throw changed;
+                }
+                var existing=resources(d).stream().filter(r->"host".equals(r.get("kind"))).findFirst();var host=existing.isPresent()?Map.<String,Object>of("host_id",existing.orElseThrow().get("id")):backend.prepareHost(hostArgs,h->resource(d,"host",h,true));
+                if(host.containsKey("preparation"))d.put("native_preparation",host.get("preparation"));
+                String hostId=required(host,"host_id");current(d);
                 stage(d,"starting_native");backend.startHost(hostId);
             }
             stage(d,"checking_runtime");current(d);var ready=backend.ready(engine,a,resources(d));d.put("runtime",ready);d.put("state",Boolean.TRUE.equals(ready.get("ready"))?"ready":engine.equals("native")||engine.equals("testclient")&&Set.of("starting","awaiting_application_startup").contains(Objects.toString(ready.get("state"),""))?"awaiting_runtime":"needs_runner_setup");write(d);
@@ -174,6 +188,13 @@ public final class RuntimePreparationService {
         }catch(DirectTestClientService.PreflightBlocked blocked){
             var result=blocked.result();
             d.put("state",result.get("state"));d.put("reason",result.get("reason"));d.put("failure",result);write(d);
+        }catch(NativeHostService.PreparationOutcomeUnknown unknown){
+            d.put("state","outcome_unknown");d.put("reason","native_conversion_outcome_unknown");d.put("failure",unknown.result());
+            Object job=d.get("job_id");
+            if(job instanceof String idValue){Object timing=jobs.getProgress(idValue).get("native_preparation");if(timing!=null)d.put("native_preparation",timing);}
+            write(d);
+        }catch(NativeHostService.PreparationTargetChanged changed){
+            d.put("state","blocked");d.put("reason","native_target_changed_before_reservation");d.put("failure",changed.result());write(d);
         }catch(NativeHostService.PreparationNotStarted notStarted){d.put("state",resources(d).isEmpty()?"blocked":"outcome_unknown");d.put("reason","project_not_ready_before_host_reservation");d.put("failure",notStarted.result());write(d);
         }catch(Exception failure){
             boolean beforeClientReservation="starting_testclient".equals(d.get("stage"))
@@ -201,7 +222,14 @@ public final class RuntimePreparationService {
         for(var r:resources(d))result.add("host".equals(r.get("kind"))?"edt_runtime_host":"edt_test_client");return result;
     }
     private static void describeTiming(Map<String,Object> out){var phases=object(out.get("phase_timings_ms"));if(out.get("elapsed_ms") instanceof Number elapsed){out.put("slow_preparation",elapsed.longValue()>=10000);out.put("slow_threshold_ms",10000);out.put("slowest_stage",phases.entrySet().stream().max(Comparator.comparingLong(e->((Number)e.getValue()).longValue())).map(Map.Entry::getKey).orElse("not_observed"));}}
-    private Map<String,Object> brief(Map<String,Object>d){var out=new LinkedHashMap<String,Object>();for(String k:List.of("preparation_id","state","stage","reason","engine","job_id","runtime","decision","failure","phase_timings_ms","elapsed_ms"))if(d.containsKey(k))out.put(k,d.get(k));var a=object(d.get("request"));out.put("project",a.get("project"));out.put("base_uuid",a.get("base_uuid"));out.put("resources",resources(d));if(Set.of("cleaned","cleanup_incomplete").contains(d.get("state"))&&d.get("runtime") instanceof Map<?,?>){out.put("runtime",cleanupRuntime(d));out.put("runtime_before_cleanup_historical",true);}describeTiming(out);out.put("ready",false);out.put("terminal",!ACTIVE.contains(key((String)d.get("preparation_id")))&&!"awaiting_runtime".equals(d.get("state")));out.put("configuration_updated",false);out.put("trust_changed",false);if(Set.of("awaiting_consent","awaiting_runtime").contains(d.get("state")))out.put("resume_call",RuntimeConsentPolicy.call("prepare",Map.of("action","resume","preparation_id",d.get("preparation_id"))));var failure=object(d.get("failure"));out.put("next_call",failure.getOrDefault("next_call",RuntimeConsentPolicy.call("prepare",Map.of("action","status","preparation_id",d.get("preparation_id")))));if(!ACTIVE.contains(key((String)d.get("preparation_id")))&&Set.of("blocked","reserved","preparing","outcome_unknown","cleanup_incomplete").contains(d.get("state")))out.put("cleanup_call",RuntimeConsentPolicy.call("prepare",Map.of("action","cleanup_preview","preparation_id",d.get("preparation_id"))));return out;}
+    private void addNativeJobProgress(Map<String,Object> receipt,Map<String,Object> result){
+        if(!(receipt.get("job_id") instanceof String job))return;
+        var progress=jobs.getProgress(job);
+        for(String field:List.of("queue_wait_ms","native_preparation","converter_wait_ms","converter_wait_state"))if(progress.containsKey(field))
+            result.put(field,progress.get(field));
+    }
+
+    private Map<String,Object> brief(Map<String,Object>d){var out=new LinkedHashMap<String,Object>();for(String k:List.of("preparation_id","state","stage","reason","engine","job_id","runtime","decision","failure","phase_timings_ms","elapsed_ms","native_preparation"))if(d.containsKey(k))out.put(k,d.get(k));addNativeJobProgress(d,out);var a=object(d.get("request"));out.put("project",a.get("project"));out.put("base_uuid",a.get("base_uuid"));out.put("resources",resources(d));if(Set.of("cleaned","cleanup_incomplete").contains(d.get("state"))&&d.get("runtime") instanceof Map<?,?>){out.put("runtime",cleanupRuntime(d));out.put("runtime_before_cleanup_historical",true);}describeTiming(out);out.put("ready",false);out.put("terminal",!ACTIVE.contains(key((String)d.get("preparation_id")))&&!"awaiting_runtime".equals(d.get("state")));out.put("configuration_updated",false);out.put("trust_changed",false);if(Set.of("awaiting_consent","awaiting_runtime").contains(d.get("state")))out.put("resume_call",RuntimeConsentPolicy.call("prepare",Map.of("action","resume","preparation_id",d.get("preparation_id"))));var failure=object(d.get("failure"));out.put("next_call",failure.getOrDefault("next_call",RuntimeConsentPolicy.call("prepare",Map.of("action","status","preparation_id",d.get("preparation_id")))));if(!ACTIVE.contains(key((String)d.get("preparation_id")))&&Set.of("blocked","reserved","preparing","outcome_unknown","cleanup_incomplete").contains(d.get("state")))out.put("cleanup_call",RuntimeConsentPolicy.call("prepare",Map.of("action","cleanup_preview","preparation_id",d.get("preparation_id"))));return out;}
     private static Map<String,Object> cleanupRuntime(Map<String,Object> preparation){
         var runtime=new LinkedHashMap<String,Object>();var old=object(preparation.get("runtime"));
         for(String id:List.of("host_id","client_id"))if(old.containsKey(id))runtime.put(id,old.get(id));

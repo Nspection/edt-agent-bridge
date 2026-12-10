@@ -51,6 +51,34 @@ public class BackgroundJobRegistryTest {
     }
 
     @Test
+    public void nativePreparationDoesNotOccupyHeavyCleanupLane() throws Exception {
+        var registry=BackgroundJobRegistry.createForTest();
+        var entered=new CountDownLatch(1);
+        var release=new CountDownLatch(1);
+        try {
+            String nativeJob=registry.startNativePreparationJob("native-host-prepare",progress->{
+                progress.accept(java.util.Map.of("native_preparation",java.util.Map.of("stage","converting_epf",
+                        "stage_started_at_ms",System.currentTimeMillis()-121000)));
+                entered.countDown();release.await();return "native";
+            });
+            assertTrue(entered.await(2,TimeUnit.SECONDS));
+            String another=registry.startNativePreparationJob("runtime-preparation",progress->"later");
+            String cleanup=registry.startJob("native-host-cleanup",()->"cleanup");
+            assertEquals(JobState.DONE,registry.awaitStatus(cleanup,2000).orElseThrow().getState());
+            assertEquals(JobState.PENDING,registry.getStatus(another).orElseThrow().getState());
+            assertEquals("queued",registry.getProgress(another).get("stage"));
+            assertTrue(registry.getProgress(another).containsKey("queue_wait_ms"));
+            assertEquals(JobState.RUNNING,registry.awaitStatus(nativeJob,1).orElseThrow().getState());
+            assertEquals("sdk_exit_not_proven",registry.getProgress(nativeJob).get("converter_wait_state"));
+            release.countDown();
+            assertEquals(JobState.DONE,registry.awaitStatus(nativeJob,2000).orElseThrow().getState());
+            assertEquals(JobState.DONE,registry.awaitStatus(another,2000).orElseThrow().getState());
+        } finally {
+            release.countDown();registry.shutdown();
+        }
+    }
+
+    @Test
     public void getStatus_unknownJobReturnsEmpty() {
         Optional<JobStatus> status = BackgroundJobRegistry.getInstance()
                 .getStatus("does-not-exist"); //$NON-NLS-1$
