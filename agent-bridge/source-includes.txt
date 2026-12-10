@@ -764,6 +764,7 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/mcp/host/transport/McpHttp
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/NativeHostLock.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/NativeHostStatusSnapshot.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/editor/NativeFormRaster.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/editor/NativeFormSdk.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/editor/NativeRasterPixels.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/editor/NativeRasterExchange.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/editor/NativeRasterPopupPool.java

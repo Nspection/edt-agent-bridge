@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class FormProjectionGeneration {
     interface Backend {
         boolean available();boolean dirty();boolean busy();
+        default String unavailableReason() { return available() ? null : "projection_unavailable"; }
         Object editor();Object input();String fingerprint()throws Exception;
         Object session();Object layout();boolean installed(Object session,Object layout)throws Exception;
         void rebuild(Object mapping)throws Exception;
@@ -21,13 +22,16 @@ final class FormProjectionGeneration {
     }
     static final class Unverified extends IllegalStateException {
         final String reason;
-        Unverified(String reason){super(reason);this.reason=reason;}
+        final String member;
+        Unverified(String reason){this(reason,null);}
+        Unverified(String reason,String member){super(reason);this.reason=reason;this.member=member;}
     }
     private final String requestId=UUID.randomUUID().toString(),modelHash;
     private final Object editor,input;
     private final AtomicBoolean dispatched=new AtomicBoolean();
     FormProjectionGeneration(Backend backend,String expected)throws Exception {
-        if(!backend.available())throw new Unverified("projection_unavailable");
+        String unavailable = backend.unavailableReason();
+        if (unavailable != null) throw new Unverified("projection_unavailable", unavailable);
         if(backend.dirty())throw new Unverified("dirty_editor_preserved");
         editor=backend.editor();input=backend.input();modelHash=backend.fingerprint();
         if(expected!=null&&!expected.equals(modelHash))throw new Unverified("model_precondition_changed");

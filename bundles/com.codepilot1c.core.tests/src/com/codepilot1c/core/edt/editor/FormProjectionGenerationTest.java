@@ -12,6 +12,27 @@ public class FormProjectionGenerationTest {
   public String fingerprint(){return hash;}public boolean installed(Object s,Object l){return installed&&s==session&&l==layout;}
   public void rebuild(Object mapping){renders++;if(replace){session=new Object();layout=new Object();}if(changeDuring)hash="b".repeat(64);}
  }
+ interface ExpectedCallback { void handle(CharSequence mapping); }
+ interface WrongCallback { void handle(Integer mapping); }
+ static final class InternalSdkStub {
+  private void rebuild(String mapping, boolean cached) {}
+  private String rebuild(int mapping, boolean cached) { return ""; }
+ }
+ @Test public void completionRequiresFullSignatureAndCompatibleCallback(){
+  var sdk = InternalSdkStub.class;
+  String reason = NativeFormSdk.COMPLETION;
+  var method = NativeFormSdk.method(sdk, reason, "rebuild", "void", false, "java.lang.String", "boolean");
+  assertEquals(void.class, method.getReturnType());
+  var wrongType = assertThrows(FormProjectionGeneration.Unverified.class,
+    () -> NativeFormSdk.method(sdk, reason, "rebuild", "void", false, "int", "boolean"));
+  assertEquals(reason, wrongType.reason);
+  assertTrue(wrongType.member.endsWith("#rebuild(int, boolean): void"));
+  assertThrows(FormProjectionGeneration.Unverified.class,
+    () -> NativeFormSdk.method(sdk, reason, "rebuild", "void", true, "java.lang.String", "boolean"));
+  assertEquals("handle", NativeFormSdk.callback(ExpectedCallback.class, String.class).getName());
+  assertThrows(FormProjectionGeneration.Unverified.class,
+    () -> NativeFormSdk.callback(WrongCallback.class, String.class));
+ }
  @Test public void unchangedPixelsStillPermitNewCausalNativeGeneration()throws Exception{
   var backend=new Backend();var request=new FormProjectionGeneration(backend,backend.hash);var result=request.complete(backend,new Object());
   assertTrue(result.current(backend));assertEquals(1,backend.renders);assertEquals(backend.hash,result.modelSha256());

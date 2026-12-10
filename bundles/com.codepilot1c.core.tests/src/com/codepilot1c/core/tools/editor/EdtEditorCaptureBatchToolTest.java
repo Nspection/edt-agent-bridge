@@ -68,6 +68,31 @@ public class EdtEditorCaptureBatchToolTest {
   }finally {java.nio.file.Files.deleteIfExists(file);}
  }
 
+ @Test public void unsupportedSdkWithoutTabEvidenceIsNotAnObservedTabChange()throws Exception {
+  var contract=Map.of("installed_bundles",Map.of("form.layout","other"));
+  var next=Map.of("tool","edt.inspect");
+  var snapshot=EdtEditorCaptureBatchTool.capture((action,args)->{
+   if(action.equals("tabs"))return Map.of("active_tab_index",0,"tabs",List.of(Map.of("id","editors.form.pages.main","active",true)));
+   return Map.of("success",false,"state","projection_unverified","reason","unsupported_sdk_completion_contract",
+       "next_call",next,"sdk_completion_contract",contract);
+  },Map.of("editor_id","e"),0);
+  var row=new LinkedHashMap<String,Object>();EdtEditorCaptureBatchTool.recordSnapshot(row,snapshot);
+  var recorded=(Map<?,?>)row.get("snapshot");
+  assertEquals(false,row.get("captured"));
+  assertEquals("unsupported_sdk_completion_contract",recorded.get("reason"));
+  assertEquals(next,recorded.get("next_call"));
+  assertEquals(contract,recorded.get("sdk_completion_contract"));
+  assertEquals("editor_tab_unverified_during_batch_capture",((Map<?,?>)recorded.get("capture_tab_verification")).get("reason"));
+ }
+ @Test public void projectionAvailabilityDetailsSurviveBatchCompaction() {
+  var row = new LinkedHashMap<String,Object>();
+  EdtEditorCaptureBatchTool.recordSnapshot(row, Map.of("success", false, "reason", "projection_unavailable",
+      "projection_availability", "form_viewer_control_hidden"));
+  var recorded = (Map<?,?>)row.get("snapshot");
+  assertEquals(false,row.get("captured"));
+  assertEquals("form_viewer_control_hidden", recorded.get("projection_availability"));
+ }
+
  @Test public void changedTabDuringCaptureRejectsResultWithoutReplaying()throws Exception {
   var actions=new ArrayList<String>();var snapshot=EdtEditorCaptureBatchTool.capture((action,args)->{
    actions.add(action);if(action.equals("tabs"))return Map.of("active_tab_index",0,"tabs",List.of());
