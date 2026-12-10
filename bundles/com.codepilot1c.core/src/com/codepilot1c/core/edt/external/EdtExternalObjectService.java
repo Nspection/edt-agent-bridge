@@ -188,20 +188,20 @@ public class EdtExternalObjectService {
 
     /** Native EDT conversion, with output kept outside project sources. */
     public Map<String,Object> build(String projectName, String externalName, String fqn) throws Exception {
-        return build(projectName, externalName, fqn, null, null);
+        return build(projectName, externalName, fqn, null, null, ignored -> {});
     }
 
     /** Compile an owned external object for the exact primary base already verified by the host. */
     public Map<String,Object> buildForInfobase(String projectName, String externalName, String fqn, Path ownedBuildDirectory,
-            java.util.function.Supplier<com._1c.g5.v8.dt.platform.services.model.InfobaseReference> verifiedBase)
-            throws Exception {
+            java.util.function.Supplier<com._1c.g5.v8.dt.platform.services.model.InfobaseReference> verifiedBase,
+            java.util.function.Consumer<String> progress) throws Exception {
         return build(projectName, externalName, fqn, java.util.Objects.requireNonNull(ownedBuildDirectory),
-                java.util.Objects.requireNonNull(verifiedBase));
+                java.util.Objects.requireNonNull(verifiedBase), java.util.Objects.requireNonNull(progress));
     }
 
     private Map<String,Object> build(String projectName, String externalName, String fqn, Path ownedBuildDirectory,
-            java.util.function.Supplier<com._1c.g5.v8.dt.platform.services.model.InfobaseReference> verifiedBase)
-            throws Exception {
+            java.util.function.Supplier<com._1c.g5.v8.dt.platform.services.model.InfobaseReference> verifiedBase,
+            java.util.function.Consumer<String> progress) throws Exception {
         IProject base = resolveBaseProject(projectName);
         var matches = new ArrayList<Map.Entry<IExternalObjectProject,MdObject>>();
         for (var external : listExternalProjects(base, externalName)) {
@@ -218,6 +218,7 @@ public class EdtExternalObjectService {
             java.nio.file.Files.createDirectories(directory);
         } else {
             directory = java.nio.file.Files.createDirectory(ownedBuildDirectory);
+            progress.accept("external_build_created");
         }
         String suffix=selected.getValue().eClass().getName().equals("ExternalReport")?".erf":".epf";
         Path artifact=directory.resolve("artifact"+suffix);
@@ -236,7 +237,7 @@ public class EdtExternalObjectService {
             nativeApi = "IExternalObjectDumper.dump";
         } else {
             NativeExternalConversion.convert(selected.getKey().getProject(), selected.getKey().getVersion(),
-                    selected.getValue(), artifact, verifiedBase);
+                    selected.getValue(), artifact, verifiedBase, progress);
             nativeApi = "IExportOperationFactory+IThickClientLauncher.convertXmlExternalToBinary";
         }
         if(!java.nio.file.Files.isRegularFile(artifact) || java.nio.file.Files.size(artifact)==0) throw new IllegalStateException("Native EDT produced no artifact");

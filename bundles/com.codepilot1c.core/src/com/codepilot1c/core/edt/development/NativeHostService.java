@@ -14,6 +14,8 @@ import com.codepilot1c.core.edt.metadata.*;
 import com.codepilot1c.core.edt.forms.*;
 import com.codepilot1c.core.edt.external.*;
 import com.codepilot1c.core.edt.infobase.NativeInfobaseGateway;
+import com.codepilot1c.core.edt.infobase.InfobasePaths;
+import com.codepilot1c.core.tools.workspace.BackgroundJobRegistry;
 import com.codepilot1c.core.edt.runtime.*;
 import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.impl.RuntimeExecutionCommandBuilder;
 import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.impl.RuntimeExecutionCommandBuilder.ThickClientMode;
@@ -24,6 +26,7 @@ public final class NativeHostService {
     private static final Map<String,Process> PROCESSES=new ConcurrentHashMap<>();
     private static final Map<String,Thread> REFRESH_THREADS=new ConcurrentHashMap<>();
     private static final Map<String,NativeHostLock> LOCKS=new ConcurrentHashMap<>();
+    private static final ActiveOperationLeases PREPARATIONS=new ActiveOperationLeases();
     private final long lifecycle=RuntimeProcessLifecycle.global().epoch();
     private final Path root;
     private final EdtMetadataService metadata=new EdtMetadataService();
@@ -46,6 +49,105 @@ public final class NativeHostService {
             Map.entry("recovery","Verify project readiness and original job result before a new prepare; no automatic retry or database update"));}
         public Map<String,Object> result(){return result;}
     }
+    public static final class PreparationTargetChanged extends IllegalStateException {
+        PreparationTargetChanged(){super("Native primary infobase no longer matches the verified UUID and address");}
+        public Map<String,Object> result(){return Map.of("state","blocked","reason","native_target_changed_before_reservation",
+                "execution_state","not_started","host_allocated",false,"conversion_dispatched",false,
+                "action_dispatched",false,"outcome_unknown",false,"automatic_retry",false);}
+    }
+    public static final class PreparationStillRunning extends IllegalStateException {
+        private final String id;
+        PreparationStillRunning(String id){super("Native preparation still active; inspect the original job and host");this.id=id;}
+        public Map<String,Object> result(){return Map.of("host_id",id,"state","preparing","reason","native_preparation_active",
+                "automatic_retry",false,"cleanup_allowed",false,
+                "next_call",RuntimeConsentPolicy.call("edt_runtime_host",Map.of("action","status","host_id",id)));}
+    }
+    public static final class LifecycleBusy extends IllegalStateException {
+        private final String id;
+        LifecycleBusy(String id){super("Native host lifecycle in progress; inspect the original operation");this.id=id;}
+        public Map<String,Object> result(){return Map.of("host_id",id,"state","blocked","reason","native_host_lifecycle_busy",
+                "action_dispatched",false,"outcome_unknown",false,"automatic_retry",false,
+                "next_call",RuntimeConsentPolicy.call("edt_runtime_host",Map.of("action","status","host_id",id)));}
+    }
+    public static final class PreparationOutcomeUnknown extends IllegalStateException {
+        private final String id;
+        PreparationOutcomeUnknown(String id,Throwable cause){super("Native SDK conversion exit unproven; preserve original host",cause);this.id=id;}
+        public Map<String,Object> result(){return Map.of("host_id",id,"state","outcome_unknown","reason","native_conversion_exit_unproven",
+                "outcome_unknown",true,"conversion_dispatched",true,"automatic_retry",false,"cleanup_allowed",false,
+                "next_call",RuntimeConsentPolicy.call("edt_runtime_host",Map.of("action","status","host_id",id)));}
+    }
+
+    static void requirePreparationTarget(Map<String,Object> args,String uuid,String identity) {
+        if(!args.containsKey("expected_base_uuid")&&!args.containsKey("expected_base_identity_sha256"))return;
+        if(uuid==null||identity==null||!Objects.equals(args.get("expected_base_uuid"),uuid)
+                ||!Objects.equals(args.get("expected_base_identity_sha256"),identity))throw new PreparationTargetChanged();
+    }
+
+    private String preparationKey(String id){return dir(id).toString();}
+    private boolean preparationActive(String id){return PREPARATIONS.contains(preparationKey(id));}
+    static NativeHostLock.Scope claimLifecycle(String id,NativeHostLock lock)throws InterruptedException{
+        var scope=lock.tryHold();
+        if(scope==null)throw new LifecycleBusy(id);
+        return scope;
+    }
+    private NativeHostLock.Scope claimLifecycle(String id)throws InterruptedException{
+        return claimLifecycle(id,LOCKS.computeIfAbsent(id,key->new NativeHostLock()));
+    }
+    private void requireNoActivePreparation(String id,JsonObject state) {
+        if(preparationActive(id))throw new PreparationStillRunning(id);
+        if(state.has("conversion_exit_unproven"))throw new PreparationOutcomeUnknown(id,null);
+    }
+
+    static void requireNoUnprovenConversion(Path root,String current,String baseUuid)throws Exception{
+        try(var hosts=Files.list(root)){
+            var known=hosts.filter(path->path.getFileName().toString().matches("[a-f0-9]{32}")).limit(4097).toList();
+            if(known.size()>4096)throw new IllegalStateException("Native host journal requires maintenance");
+            for(Path path:known){
+                String id=path.getFileName().toString();
+                if(id.equals(current))continue;
+                Path journal=path.resolve("host.json");
+                if(Files.notExists(journal,LinkOption.NOFOLLOW_LINKS))continue;
+                if(!path.toRealPath().equals(path))throw new IllegalStateException("Native host path changed");
+                JsonObject other=NativeHostState.read(journal);
+                if(other.has("conversion_exit_unproven")&&other.has("base_uuid")
+                        &&baseUuid.equals(other.get("base_uuid").getAsString()))
+                    throw new PreparationOutcomeUnknown(id,null);
+            }
+        }
+    }
+
+    /** Records phase timing without exposing paths, connection strings or SDK arguments. */
+    private final class PreparationProgress {
+        private final String id;
+        private final JsonObject state;
+        private final java.util.function.Consumer<Map<String,Object>> publish=BackgroundJobRegistry.currentProgressSink();
+        private final Map<String,Long> times=new LinkedHashMap<>();
+        private String stage;
+        private long started=System.nanoTime();
+
+        PreparationProgress(String id,JsonObject state){this.id=id;this.state=state;}
+
+        void advance(String next){
+            long now=System.nanoTime();
+            if(stage!=null)times.merge(stage,TimeUnit.NANOSECONDS.toMillis(now-started),Long::sum);
+            stage=next;started=now;
+            var receipt=Map.<String,Object>of("stage",next,"stage_started_at_ms",System.currentTimeMillis(),
+                    "phase_timings_ms",Map.copyOf(times));
+            state.add("preparation",JSON.toJsonTree(receipt));
+            if("external_build_created".equals(next))state.addProperty("external_build_owned",true);
+            if("converting_epf".equals(next)){
+                // The SDK infobase lock is held here. Never launch behind an unproven prior exit.
+                try{requireNoUnprovenConversion(root,id,string(state,"base_uuid"));}
+                catch(PreparationOutcomeUnknown blocked){throw blocked;}
+                catch(Exception unavailable){throw new IllegalStateException("Cannot verify prior Native conversion ownership",unavailable);}
+                state.addProperty("conversion_exit_unproven",true);
+            }
+            if(Set.of("verifying_epf","conversion_not_dispatched").contains(next))state.remove("conversion_exit_unproven");
+            try{write(id,state);}catch(Exception failed){throw new IllegalStateException("Cannot persist Native preparation phase",failed);}
+            publish.accept(Map.of("host_id",id,"native_preparation",receipt));
+        }
+    }
+
     static void readinessBeforeReservation(String project,Runnable readiness){try{readiness.run();}catch(MetadataOperationException e){if(e.getCode()==MetadataOperationCode.PROJECT_NOT_READY)throw new PreparationNotStarted(project,e);throw e;}}
     static String presentation(Map<String,Object> a){String value=Objects.toString(a.getOrDefault("presentation","isolated"));if(!Set.of("isolated","visible").contains(value))throw new IllegalArgumentException("presentation must be isolated/visible");return value;}
     private String presentation(JsonObject state){return state.has("presentation")?string(state,"presentation"):"visible";}
@@ -54,6 +156,8 @@ public final class NativeHostService {
     public Map<String,Object> prepare(Map<String,Object> a,java.util.function.Consumer<String> reserved)throws Exception{
         String presentation=presentation(a);if(presentation.equals("isolated"))IsolatedDesktopProcess.verifyAvailable();
         boolean customNative=a.containsKey("native_path")&&!Boolean.TRUE.equals(a.get("managed_refresh"));
+        BackgroundJobRegistry.currentProgressSink().accept(Map.of("native_preparation",Map.of(
+                "stage","resolving_native_package","stage_started_at_ms",System.currentTimeMillis())));
         a=NativePackageManager.getInstance().resolve(a);
         String project=RuntimeExecutionPlan.required(a,"project"),mode=RuntimeExecutionPlan.required(a,"mode");
         if(!Set.of("external","metadata").contains(mode))throw new IllegalArgumentException("mode must be external/metadata");
@@ -61,12 +165,24 @@ public final class NativeHostService {
         if(!nativePath.getFileName().toString().endsWith(".zip")||Files.size(nativePath)>16*1024*1024)throw new IllegalArgumentException("Expected a native ZIP up to 16 MiB");
         var gateway=new EdtMetadataGateway();readinessBeforeReservation(project,()->new MetadataProjectReadinessChecker(gateway).ensureReady(gateway.resolveProject(project)));
         String expected=RuntimeExecutionPlan.required(a,"expected_native_sha256");if(!fileHash(nativePath).equals(expected))throw new IllegalArgumentException("Native ZIP SHA256 mismatch");
-        var base=runtime.resolveDefaultInfobase(project);if(base==null)throw new IllegalStateException("Bind an infobase to the project first");
-        if(a.containsKey("expected_base_uuid")&&(!a.get("expected_base_uuid").equals(base.getUuid().toString())||!a.get("expected_base_identity_sha256").equals(com.codepilot1c.core.edt.infobase.InfobasePaths.hash(com.codepilot1c.core.edt.infobase.InfobasePaths.connectionIdentity(base.getConnectionString().asConnectionString())))))throw new IllegalStateException("Refresh target changed before host reservation");
+        com._1c.g5.v8.dt.platform.services.model.InfobaseReference base;
+        try{base=runtime.resolveDefaultInfobase(project);}
+        catch(EdtRuntimeService.UnboundInfobaseException missing){requirePreparationTarget(a,null,null);throw missing;}
+        String baseUuid=base==null||base.getUuid()==null?null:base.getUuid().toString();
+        String baseIdentity=base==null||base.getConnectionString()==null?null:
+                InfobasePaths.hash(InfobasePaths.connectionIdentity(base.getConnectionString().asConnectionString()));
+        requirePreparationTarget(a,baseUuid,baseIdentity);
+        if(baseUuid==null||baseIdentity==null)throw new IllegalStateException("Bind an infobase to the project first");
+        if("external".equals(mode))requireNoUnprovenConversion(root,"",baseUuid);
         String id=UUID.randomUUID().toString().replace("-",""),name="BridgeAgentHost"+id.substring(0,12),external=name+"External";
         Path folder=dir(id);Files.createDirectory(folder);privateFile(folder);
-        JsonObject s=new JsonObject();s.addProperty("host_id",id);s.addProperty("presentation",presentation);s.addProperty("project",project);s.addProperty("mode",mode);s.addProperty("name",name);if(mode.equals("external"))s.addProperty("external_project",external);s.addProperty("base_uuid",base.getUuid().toString());s.addProperty("base_identity_sha256",com.codepilot1c.core.edt.infobase.InfobasePaths.hash(com.codepilot1c.core.edt.infobase.InfobasePaths.connectionIdentity(base.getConnectionString().asConnectionString())));s.addProperty("state","preparing");s.addProperty("request_store_initialized",true);s.addProperty("native_origin",customNative?"custom":"managed");s.addProperty("native_release",customNative?"custom":NativePackageService.bundled().releaseTag());s.addProperty("host_template_sha256",templateHash());if(a.containsKey("refresh_parent"))s.addProperty("refresh_parent",a.get("refresh_parent").toString());write(id,s);reserved.accept(id);
-        try{
+        JsonObject s=new JsonObject();s.addProperty("host_id",id);s.addProperty("presentation",presentation);s.addProperty("project",project);s.addProperty("mode",mode);s.addProperty("name",name);if(mode.equals("external"))s.addProperty("external_project",external);s.addProperty("base_uuid",baseUuid);s.addProperty("base_identity_sha256",baseIdentity);s.addProperty("state","preparing");s.addProperty("request_store_initialized",true);s.addProperty("native_origin",customNative?"custom":"managed");s.addProperty("native_release",customNative?"custom":NativePackageService.bundled().releaseTag());s.addProperty("host_template_sha256",templateHash());if(a.containsKey("refresh_parent"))s.addProperty("refresh_parent",a.get("refresh_parent").toString());
+        String jobId=BackgroundJobRegistry.currentJobId();
+        if(jobId!=null)s.addProperty("prepare_job_id",jobId);
+        var preparation=new PreparationProgress(id,s);
+        try(var lease=PREPARATIONS.claim(preparationKey(id))){
+          try{
+            preparation.advance("host_reserved");reserved.accept(id);
             new NativeRequestStore(folder.resolve("requests"),true).requireIndexed();
             Path archive=folder.resolve("native.zip");Files.copy(nativePath,archive);s.addProperty("native_sha256",expected);
             if(mode.equals("external")){
@@ -94,9 +210,8 @@ public final class NativeHostService {
                 inventory=OwnedHostSources.advance(externalRoot,inventory,formOutputs);
                 OwnedHostSources.requireProof(inventory,objectPath+"Forms/Host/Module.bsl",moduleHash);
                 s.addProperty("external_hash",treeHash(externalRoot.resolve("src")));s.add("external_project_files",JSON.toJsonTree(inventory));write(id,s);
-                s.addProperty("external_build_owned",true);write(id,s);
                 var artifact=externalService.buildForInfobase(project,external,"ExternalDataProcessor."+name,
-                        folder.resolve("external-build"),()->verifiedBase(s));
+                        folder.resolve("external-build"),()->verifiedBase(s),preparation::advance);
                 s.addProperty("artifact_path",Objects.toString(artifact.get("artifact_path")));s.addProperty("artifact_sha256",Objects.toString(artifact.get("artifact_sha256")));
                 OwnedHostSources.verifyRemaining(folder.resolve("external-project"),OwnedHostSources.requireExternalInventory(s));s.addProperty("external_hash",treeHash(folder.resolve("external-project/src")));s.addProperty("launch_strategy","external_epf");
             }else{
@@ -107,9 +222,19 @@ public final class NativeHostService {
                 createForm(project,"DataProcessor."+name,false);
                 s.addProperty("metadata_hash",treeHash(objectDirectory(project,name)));write(id,s);
             }
-            s.addProperty("state","prepared");write(id,s);
-            return status(id);
-        }catch(Exception e){s.addProperty("state","prepare_failed");write(id,s);throw new IllegalStateException("host_id="+id+" preparation failed: "+e.getMessage(),e);}
+            s.addProperty("state","prepared");preparation.advance("prepared");
+          }catch(Exception|LinkageError failure){
+            boolean unknown=s.has("conversion_exit_unproven");
+            s.addProperty("state",unknown?"outcome_unknown":"prepare_failed");
+            try{preparation.advance(unknown?"conversion_exit_unproven":"prepare_failed");}
+            catch(RuntimeException unpersisted){failure.addSuppressed(unpersisted);}
+            if(failure instanceof InterruptedException)Thread.currentThread().interrupt();
+            if(unknown)throw new PreparationOutcomeUnknown(id,failure);
+            if(failure instanceof PreparationOutcomeUnknown blocked)throw blocked;
+            throw new IllegalStateException("host_id="+id+" preparation failed: "+failure.getMessage(),failure);
+          }
+        }
+        return status(id);
     }
     private String createForm(String project,String owner,boolean bootstrap)throws Exception{
         var form=metadata.createForm(new CreateFormRequest(project,owner,"Host",FormUsage.OBJECT,true,true,"EDT Agent Host","Temporary MCP executor",60000L));
@@ -140,8 +265,8 @@ public final class NativeHostService {
             String parent=string(before,"refresh_parent");
             if(REFRESH_THREADS.get(parent)!=Thread.currentThread()&&"awaiting_consent".equals(refreshStatus(parent).get("state"))){if(requestedPresentation!=null&&!requestedPresentation.equals(presentation(before)))throw new IllegalStateException("stop_required_to_change_presentation");return resumeRefresh(parent,id);}
         }
-        try(var held=LOCKS.computeIfAbsent(id,k->new NativeHostLock()).hold()){
-            JsonObject s=read(id);requireParentRefresh(s);if(s.has("refresh_in_progress")||Files.exists(refreshFile(id)))throw new IllegalStateException("Host refresh reserved; inspect refresh_status");if(CHANNELS.containsKey(id)){if(requestedPresentation!=null&&!requestedPresentation.equals(presentation(s)))throw new IllegalStateException("stop_required_to_change_presentation");return status(id);}
+        try(var held=claimLifecycle(id)){
+            JsonObject s=read(id);requireNoActivePreparation(id,s);requireParentRefresh(s);if(s.has("refresh_in_progress")||Files.exists(refreshFile(id)))throw new IllegalStateException("Host refresh reserved; inspect refresh_status");if(CHANNELS.containsKey(id)){if(requestedPresentation!=null&&!requestedPresentation.equals(presentation(s)))throw new IllegalStateException("stop_required_to_change_presentation");return status(id);}
             if(s.has("cleanup_in_progress"))throw new IllegalStateException("Cleanup is pending; finish cleanup before starting");
             if(!Set.of("prepared","stopped").contains(string(s,"state")))throw new IllegalStateException("Host is not prepared/stopped");
             var compatibility = currentness(id);
@@ -347,7 +472,7 @@ public final class NativeHostService {
     public Map<String,Object> refreshPreview(String id)throws Exception{
         try(var held=LOCKS.computeIfAbsent(id,k->new NativeHostLock()).hold()){
             if(Files.exists(refreshFile(id)))return refreshStatus(id);
-            JsonObject s=read(id);baseCheck(s);var compatibility=currentness(id);
+            JsonObject s=read(id);requireNoActivePreparation(id,s);baseCheck(s);var compatibility=currentness(id);
             if(Boolean.TRUE.equals(compatibility.get("compatible")))return Map.of("host_id",id,"state","current","refresh_required",false,"compatibility",compatibility);
             NativeHostStorage.verifyRoot(dir(id),s);
             if(Files.exists(dir(id).resolve("external-project")))OwnedHostSources.verifyRemaining(dir(id).resolve("external-project"),OwnedHostSources.requireExternalInventory(s));
@@ -363,6 +488,8 @@ public final class NativeHostService {
         // Only the package cache may be repaired automatically. Host replacement needs a fresh preview.
         var prepared=NativePackageManager.getInstance().ensure();return Map.of("host_id",id,"ready",false,"package",prepared,"compatibility",compatible,"next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_runtime_host","args",Map.of("action","refresh_preview","host_id",id))));
     }
+    public boolean externalMode(String id)throws Exception{return "external".equals(string(read(id),"mode"));}
+
     public Map<String,Object> refresh(String id,String expected,boolean allowDatabaseUpdate)throws Exception {
         try(var held=LOCKS.computeIfAbsent(id,k->new NativeHostLock()).hold()){
             if(Files.exists(refreshFile(id)))return refreshStatus(id);
@@ -391,6 +518,8 @@ public final class NativeHostService {
                 String newId=fresh.get("host_id").toString();
                 Path preserved=root.resolve("refresh-"+id+".native.zip");if(Files.exists(preserved)){if(!fileHash(preserved).equals(journal.get("custom_native_sha256").getAsString()))throw new IllegalStateException("Preserved custom Native changed");Files.delete(preserved);}
                 return startRefreshChild(id,newId,journal);
+            }catch(PreparationOutcomeUnknown unknown){
+                journal.addProperty("state","outcome_unknown");journal.addProperty("automatic_resume",false);saveRefresh(id,journal);throw unknown;
             }catch(Exception e){journal.addProperty("failed_stage",journal.get("state").getAsString());journal.addProperty("state","failed");journal.addProperty("error_type",e.getClass().getSimpleName());journal.addProperty("automatic_resume",false);saveRefresh(id,journal);throw new IllegalStateException("Refresh stopped; inspect refresh_status for original old/new IDs; no automatic replay",e);}finally{REFRESH_THREADS.remove(id);}
         }
     }
@@ -454,6 +583,19 @@ public final class NativeHostService {
     }
     private Map<String,Object> statusLocked(String id)throws Exception{
         JsonObject s=read(id);var out=new LinkedHashMap<String,Object>();for(String k:List.of("host_id","project","mode","presentation","name","state","launch_strategy","external_project","loaded_into_base","base_update_skipped","source_removed","database_verified_absent","cleanup_in_progress","cleaned","results_retained","database_removal_synchronized","database_update_skipped","external_project_removed","verification_host_id","verification_request_id","database_verification_strategy","verification_report_sha256","verification_inventory_sha256","verification_snapshot_sha256","verification_generation"))if(s.has(k))out.put(k,JSON.fromJson(s.get(k),Object.class));
+        if(s.has("prepare_job_id"))out.put("prepare_job_id",string(s,"prepare_job_id"));
+        if(s.has("preparation"))out.put("preparation",JSON.fromJson(s.get("preparation"),Object.class));
+        if(preparationActive(id)||s.has("conversion_exit_unproven")){
+            boolean active=preparationActive(id);
+            out.put("preparation_active",active);out.put("execution_allowed",false);out.put("cleanup_allowed",false);
+            if(active&&s.has("prepare_job_id")){
+                var progress=BackgroundJobRegistry.getInstance().getProgress(string(s,"prepare_job_id"));
+                for(String key:List.of("queue_wait_ms","converter_wait_ms","converter_wait_state"))
+                    if(progress.containsKey(key))out.put(key,progress.get(key));
+            }
+            if(!active)out.putAll(new PreparationOutcomeUnknown(id,null).result());
+            return out;
+        }
         if(!s.has("cleaned"))out.put("compatibility",currentness(id));
         if(s.has("refresh_parent")){String parent=string(s,"refresh_parent");var refresh=refreshStatus(parent);out.put("parent_refresh_id",parent);out.put("parent_refresh_state",refresh.get("state"));out.put("execution_blocked_by_refresh",!"completed".equals(refresh.get("state"))&&REFRESH_THREADS.get(parent)!=Thread.currentThread());}
         IProject external=s.has("external_project")?ResourcesPlugin.getWorkspace().getRoot().getProject(string(s,"external_project")):null;
@@ -477,7 +619,7 @@ public final class NativeHostService {
     }
     public Map<String,Object> stop(String id)throws Exception{
         try(var held=LOCKS.computeIfAbsent(id,k->new NativeHostLock()).hold()){
-            JsonObject s=read(id);requireNoConcurrentRefresh(id,s);if(s.has("cleaned")&&s.get("cleaned").getAsBoolean())return status(id);stopClient(id,s);s.addProperty("state","stopped");write(id,s);return status(id);
+            JsonObject s=read(id);requireNoActivePreparation(id,s);requireNoConcurrentRefresh(id,s);if(s.has("cleaned")&&s.get("cleaned").getAsBoolean())return status(id);stopClient(id,s);s.addProperty("state","stopped");write(id,s);return status(id);
         }
     }
     private void stopClient(String id,JsonObject s)throws Exception{StartupConsentService.exclusiveWindow(dir(id),()->{
@@ -503,15 +645,15 @@ public final class NativeHostService {
         if(verifierId!=null){
             dir(verifierId);if(id.equals(verifierId))throw new IllegalArgumentException("Cleanup verifier must be another running host");
             String first=id.compareTo(verifierId)<0?id:verifierId,second=id.compareTo(verifierId)<0?verifierId:id;
-            try(var held=LOCKS.computeIfAbsent(first,k->new NativeHostLock()).hold()){
-                try(var heldSecond=LOCKS.computeIfAbsent(second,k->new NativeHostLock()).hold()){return cleanupLocked(id,verifierId);}
+            try(var held=claimLifecycle(first)){
+                try(var heldSecond=claimLifecycle(second)){return cleanupLocked(id,verifierId);}
             }
         }
         return cleanupLocked(id,null);
     }
     private Map<String,Object> cleanupLocked(String id,String verifierId)throws Exception{
-        try(var held=LOCKS.computeIfAbsent(id,k->new NativeHostLock()).hold()){
-            JsonObject s=read(id);requireNoConcurrentRefresh(id,s);
+        try(var held=claimLifecycle(id)){
+            JsonObject s=read(id);requireNoActivePreparation(id,s);requireNoConcurrentRefresh(id,s);
             if(s.has("cleaned")&&s.get("cleaned").getAsBoolean()){
                 cleanupExternalProject(id,s);
                 Path custom=root.resolve("refresh-"+id+".native.zip");if(Files.exists(custom)&&REFRESH_THREADS.get(id)!=Thread.currentThread()){
@@ -643,8 +785,8 @@ public final class NativeHostService {
     }
     /** Removes only the owned external project; never updates the base or claims DB verification. */
     public Map<String,Object> cleanupExternal(String id)throws Exception {
-        try(var held=LOCKS.computeIfAbsent(id,k->new NativeHostLock()).hold()) {
-            JsonObject s=read(id);stopClient(id,s);
+        try(var held=claimLifecycle(id)) {
+            JsonObject s=read(id);requireNoActivePreparation(id,s);requireNoConcurrentRefresh(id,s);stopClient(id,s);
             if(!s.has("cleaned")){s.addProperty("state","stopped");s.addProperty("cleanup_in_progress",true);write(id,s);}
             cleanupExternalProject(id,s);write(id,s);return status(id);
         }

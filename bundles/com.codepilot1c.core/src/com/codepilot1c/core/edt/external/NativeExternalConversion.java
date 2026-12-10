@@ -7,6 +7,9 @@ import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.function.Consumer;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.IStatus;
@@ -26,13 +29,22 @@ import com.codepilot1c.core.edt.runtime.EdtRuntimeService;
 final class NativeExternalConversion {
     private NativeExternalConversion() {}
 
+    static final long LOCK_WAIT_SECONDS = 15;
+
+    static boolean acquire(Lock lock,long timeout,TimeUnit unit) throws InterruptedException {
+        return lock.tryLock(timeout,unit);
+    }
+
     static void convert(IProject project, Version version, EObject object, Path artifact,
-            Supplier<InfobaseReference> verifiedBase)
+            Supplier<InfobaseReference> verifiedBase, Consumer<String> progress)
             throws Exception {
         Objects.requireNonNull(version, "Missing external project platform version");
         var monitor = new NullProgressMonitor();
+        progress.accept("exporting_xml");
         Path xmlRoot = Files.createTempDirectory(artifact.getParent(), "xml-");
         boolean completed = false;
+        boolean conversionDispatched = false;
+        boolean conversionReturned = false;
         try {
             var factory = EdtSdkExport.service(IExportOperationFactory.class);
             var support = EdtSdkExport.service(IExportServiceRegistry.class).getExportFileSupport(version);
@@ -46,6 +58,7 @@ final class NativeExternalConversion {
                 throw new IllegalStateException("EDT did not export the external object XML");
             }
 
+            progress.accept("checking_target");
             var gateway = new EdtRuntimeGateway();
             var manager = gateway.getInfobaseManager();
             var expected = verifiedBase.get();
@@ -54,8 +67,11 @@ final class NativeExternalConversion {
             requireSameTarget(expected, registration);
             var target = org.eclipse.emf.ecore.util.EcoreUtil.copy(registration);
             var lock = manager.getLock(registration);
-            lock.lockInterruptibly();
+            progress.accept("waiting_infobase_lock");
+            if(!acquire(lock,LOCK_WAIT_SECONDS,TimeUnit.SECONDS))
+                throw new IllegalStateException("External Native infobase lock wait timed out before conversion");
             try {
+                progress.accept("resolving_converter");
                 requireSameTarget(target, verifiedBase.get());
                 requireSameTarget(target, manager.findInfobaseByUuid(registration.getUuid()).orElse(null));
                 var runtime = new EdtRuntimeService().resolveThickClientInfo(project, target, null);
@@ -74,11 +90,24 @@ final class NativeExternalConversion {
                 if (saved.password() != null && !saved.password().isEmpty()) access.setPassword(saved.password());
                 requireSameTarget(target, verifiedBase.get());
                 requireSameTarget(target, manager.findInfobaseByUuid(target.getUuid()).orElse(null));
+                progress.accept("converting_epf");
+                // Revalidate after publishing progress and before entering the SDK.
+                try {
+                    requireSameTarget(target, verifiedBase.get());
+                    requireSameTarget(target, manager.findInfobaseByUuid(target.getUuid()).orElse(null));
+                } catch (RuntimeException|LinkageError changed) {
+                    progress.accept("conversion_not_dispatched");
+                    throw changed;
+                }
+                conversionDispatched = true;
                 try {
                     runtime.launcher().convertXmlExternalToBinary(runtime.component(), target, access, source, artifact);
+                    conversionReturned = true;
                 } catch (Exception failure) {
-                    throw new IllegalStateException("EDT could not convert the external object for the verified infobase");
+                    if(failure instanceof InterruptedException)Thread.currentThread().interrupt();
+                    throw new IllegalStateException("EDT converter did not prove the external build outcome",failure);
                 }
+                progress.accept("verifying_epf");
                 requireSameTarget(target, verifiedBase.get());
                 requireSameTarget(target, manager.findInfobaseByUuid(registration.getUuid()).orElse(null));
                 completed = true;
@@ -86,12 +115,14 @@ final class NativeExternalConversion {
                 lock.unlock();
             }
         } finally {
-            // Any residue belongs to the host and remains covered by its durable cleanup.
-            try {
-                if (!completed) Files.deleteIfExists(artifact);
-            } finally {
-                try (var files = Files.walk(xmlRoot)) {
-                    for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+            // On an unproven SDK exit Designer may still own these paths.
+            if(!conversionDispatched||conversionReturned){
+                try {
+                    if (!completed) Files.deleteIfExists(artifact);
+                } finally {
+                    try (var files = Files.walk(xmlRoot)) {
+                        for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+                    }
                 }
             }
         }

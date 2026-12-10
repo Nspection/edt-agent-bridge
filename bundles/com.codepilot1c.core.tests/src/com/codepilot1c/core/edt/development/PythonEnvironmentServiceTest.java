@@ -48,6 +48,16 @@ public class PythonEnvironmentServiceTest {
   try{service.cleanup(id(result));fail();}catch(java.io.IOException expected){}
   assertEquals("user edit",Files.readString(python));assertEquals(1,runner.installs);
  }
+ @Test public void sameSizeRewriteWithPreservedMtimeStillInvalidatesManagedSelection()throws Exception{
+  var prepared=prepare();Path python=root.resolve(id(prepared)).resolve("venv/Scripts/python.exe");
+  var modified=Files.getLastModifiedTime(python);
+  int probes=runner.probes;
+  Files.writeString(python,"other-python");Files.setLastModifiedTime(python,modified);
+  assertEquals(12,Files.size(python));
+  try{service.select(Map.of("environment_id",id(prepared)));fail();}
+  catch(java.io.IOException expected){assertTrue(expected.getMessage().contains("files changed"));}
+  assertEquals(probes,runner.probes);
+ }
  @Test public void unknownFileOrDirectoryBlocksCleanup()throws Exception{
   var result=prepare();Path extra=root.resolve(id(result)).resolve("user-note.txt");Files.writeString(extra,"keep");
   try{service.cleanup(id(result));fail();}catch(java.io.IOException expected){}assertEquals("keep",Files.readString(extra));Files.delete(extra);

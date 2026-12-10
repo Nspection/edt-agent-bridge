@@ -49,7 +49,15 @@ public final class EdtRuntimeHostTool extends AbstractTool {
         if(a.containsKey("grid")||a.containsKey("grid_step")){com.codepilot1c.core.edt.editor.SnapshotAlignment.options(a);if(!action.equals("snapshots"))throw new IllegalArgumentException("grid/grid_step require action=snapshots");}
         if(Set.of("prepare","start","cleanup","cleanup_external_project","ensure_current","refresh").contains(action)){
             String id=action.equals("prepare")?null:RuntimeExecutionPlan.required(a,"host_id");
-            String job=BackgroundJobRegistry.getInstance().startJob("native-host-"+action,()->{try{return RESULT_JSON.toJson(switch(action){case "prepare"->service.prepare(a);case "start"->service.start(id,(String)a.get("presentation"));case "ensure_current"->service.ensureCurrent(id);case "refresh"->service.refresh(id,RuntimeExecutionPlan.required(a,"expected_plan_sha256"),Boolean.TRUE.equals(a.get("allow_database_update")));case "cleanup_external_project"->service.cleanupExternal(id);default->service.cleanup(id,(String)a.get("verification_host_id"));});}catch(RuntimeConsentPolicy.Required required){return RESULT_JSON.toJson(required.result());}catch(NativeHostService.CompatibilityRequired blocked){return RESULT_JSON.toJson(blocked.result());}catch(NativeHostService.PreparationNotStarted notStarted){if(!action.equals("prepare"))throw notStarted;return RESULT_JSON.toJson(notStarted.result());}});
+            BackgroundJobRegistry.ProgressWork work=progress->{try{return RESULT_JSON.toJson(switch(action){case "prepare"->service.prepare(a);case "start"->service.start(id,(String)a.get("presentation"));case "ensure_current"->service.ensureCurrent(id);case "refresh"->service.refresh(id,RuntimeExecutionPlan.required(a,"expected_plan_sha256"),Boolean.TRUE.equals(a.get("allow_database_update")));case "cleanup_external_project"->service.cleanupExternal(id);default->service.cleanup(id,(String)a.get("verification_host_id"));});}catch(RuntimeConsentPolicy.Required required){return RESULT_JSON.toJson(required.result());}catch(NativeHostService.CompatibilityRequired blocked){return RESULT_JSON.toJson(blocked.result());}catch(NativeHostService.PreparationNotStarted notStarted){if(!action.equals("prepare"))throw notStarted;return RESULT_JSON.toJson(notStarted.result());}
+            catch(NativeHostService.LifecycleBusy busy){return RESULT_JSON.toJson(busy.result());}
+            catch(NativeHostService.PreparationStillRunning pending){return RESULT_JSON.toJson(pending.result());}
+            catch(NativeHostService.PreparationTargetChanged changed){return RESULT_JSON.toJson(changed.result());}
+            catch(NativeHostService.PreparationOutcomeUnknown unknown){return RESULT_JSON.toJson(unknown.result());}};
+            var jobs=BackgroundJobRegistry.getInstance();
+            boolean converts=(action.equals("prepare")&&"external".equals(a.get("mode")))
+                    || (action.equals("refresh")&&service.externalMode(id));
+            String job=converts?jobs.startNativePreparationJob("native-host-"+action,work):jobs.startJob("native-host-"+action,work);
             return ToolResult.success(RESULT_JSON.toJson(Map.of("job_id",job,"next_tool","edt_operation_status")));
         }
         String id=RuntimeExecutionPlan.required(a,"host_id");Map<String,Object> result=switch(action){

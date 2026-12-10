@@ -2,6 +2,15 @@
 package com.codepilot1c.core.edt.development;
 import org.junit.Test;import static org.junit.Assert.*;import java.util.*;import java.util.concurrent.atomic.*;
 public class DirectClientStartupTest {
+ @Test public void pendingListenerThrottlesInspectionsButHandshakeAlwaysInspectsFresh(){
+  var clock=new java.util.concurrent.atomic.AtomicLong();
+  var cadence=new DirectClientStartup.InspectionCadence(clock::get);
+  assertTrue(cadence.due(false));cadence.inspected(0);
+  clock.set(999_000_000);assertFalse(cadence.due(false));assertTrue(cadence.due(true));
+  clock.set(1_000_000_000);assertTrue(cadence.due(false));cadence.inspected(900_000_000);
+  assertEquals(2,cadence.timing().get("attempts"));assertEquals(100L,cadence.timing().get("elapsed_ms"));
+  assertFalse(cadence.due(false));assertTrue(cadence.due(true));
+ }
     @org.junit.Test public void developerLicenseFailureIsRecognizedWithoutExposingTheLog() throws Exception {
         var log=java.nio.file.Files.createTempFile("owned-testclient-", ".log");
         try {

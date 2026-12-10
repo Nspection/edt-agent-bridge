@@ -26,6 +26,23 @@ public final class DirectClientStartup {
         }
         public long elapsedMillis(){return Math.max(0,TimeUnit.NANOSECONDS.toMillis(clock.getAsLong()-begin));}
     }
+    /** Space out negative inspections while waiting for the listener; inspect freshly at handshake. */
+    static final class InspectionCadence {
+        private static final long INTERVAL=TimeUnit.SECONDS.toNanos(1);
+        private final LongSupplier clock;
+        private boolean inspected;
+        private long finished;
+        private long duration;
+        private int attempts;
+
+        InspectionCadence(LongSupplier clock){this.clock=clock;}
+        boolean due(boolean listenerReady){return listenerReady||!inspected||clock.getAsLong()-finished>=INTERVAL;}
+        void inspected(long started){
+            finished=clock.getAsLong();inspected=true;attempts++;duration+=finished-started;
+        }
+        Map<String,Object> timing(){return Map.of("attempts",attempts,"elapsed_ms",TimeUnit.NANOSECONDS.toMillis(duration));}
+    }
+
     public static int timeout(Map<String,Object> args) {
         if(!args.containsKey("readiness_timeout_s"))return 90;
         try{int n=new java.math.BigDecimal(args.get("readiness_timeout_s").toString()).intValueExact();if(n<10||n>180)throw new ArithmeticException();return n;}

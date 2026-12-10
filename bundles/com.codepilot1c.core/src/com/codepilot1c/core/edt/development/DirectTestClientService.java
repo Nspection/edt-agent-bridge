@@ -322,11 +322,14 @@ public final class DirectTestClientService {
     private Map<String,Object> finishStartup(String id,Map<String,Object> state,Pipe pipe,int readinessSeconds,StartupTimeline timeline,java.util.function.Consumer<String> progress)throws Exception {
         verifyTarget(state);requireConsent(state);state.remove("startup_helper_diagnostics");var budget=new DirectClientStartup.Budget(readinessSeconds,System::nanoTime);
         if(!Boolean.TRUE.equals(state.get("protocol_connected"))){
+            var cadence=new DirectClientStartup.InspectionCadence(System::nanoTime);
             while(budget.remainingMillis()>0){
-                verifyTarget(state);var question=inspectStartupWhileWaiting(id,state);
-                if(Boolean.TRUE.equals(question.get("success"))||Boolean.TRUE.equals(question.get("platform_question_present"))){state.put("startup_phase","awaiting_platform_consent");state.put("startup_decision",question);save(id,state);return status(id);}
+                verifyTarget(state);
+                boolean inspected=cadence.due(false)&&!state.containsKey("startup_helper_diagnostics");
+                if(inspected&&inspectStartupDecision(id,state,cadence))return status(id);
                 var listener=pipe.call(Map.of("action","listener","port",Integer.parseInt(state.get("port").toString()),"pid",state.get("pid")));
-                if(Boolean.TRUE.equals(listener.get("listening"))){int handshakeBudget;synchronized(lock(id)){handshakeBudget=budget.remainingMillis();if(handshakeBudget==0)break;var current=load(id);DirectClientLifecycle.requireActive(current);if(Boolean.TRUE.equals(current.get("startup_handshake_attempted")))throw new IllegalStateException("Original handshake already claimed; inspect original startup, no reconnect");state.put("startup_handshake_attempted",true);save(id,state);}var connected=pipe.call(Map.of("action","connect","port",Integer.parseInt(state.get("port").toString()),"pid",state.get("pid"),"platform_version",state.get("platform_version"),"process_started_at",state.get("process_started_at"),"startup_timeout_ms",handshakeBudget));
+                if(Boolean.TRUE.equals(listener.get("listening"))){
+                    if(!inspected&&!state.containsKey("startup_helper_diagnostics")&&inspectStartupDecision(id,state,cadence))return status(id);int handshakeBudget;synchronized(lock(id)){handshakeBudget=budget.remainingMillis();if(handshakeBudget==0)break;var current=load(id);DirectClientLifecycle.requireActive(current);if(Boolean.TRUE.equals(current.get("startup_handshake_attempted")))throw new IllegalStateException("Original handshake already claimed; inspect original startup, no reconnect");state.put("startup_handshake_attempted",true);save(id,state);}var connected=pipe.call(Map.of("action","connect","port",Integer.parseInt(state.get("port").toString()),"pid",state.get("pid"),"platform_version",state.get("platform_version"),"process_started_at",state.get("process_started_at"),"startup_timeout_ms",handshakeBudget));
                     if(!Boolean.TRUE.equals(connected.get("success"))){state.put("startup_phase","handshake_outcome_unknown");state.put("startup_diagnostics",connected);save(id,state);return status(id);}
                     state.put("protocol_connected",true);save(id,state);break;
                 }
@@ -340,6 +343,18 @@ public final class DirectTestClientService {
         if(!Boolean.TRUE.equals(ready.get("success"))){var question=inspectStartupWhileWaiting(id,state);if(Boolean.TRUE.equals(question.get("success"))||Boolean.TRUE.equals(question.get("platform_question_present"))){state.put("startup_phase","awaiting_platform_consent");state.put("startup_decision",question);}else state.put("startup_phase",waitingStartupPhase(state));save(id,state);return status(id);}
         state.remove("startup_decision");timeline.finish("ready");state.put("startup_timeline",timeline.snapshot());state.put("ui_ready",true);state.put("startup_phase","ready");state.put("state","running");verifyTarget(state);save(id,state);return status(id);
     }
+    private boolean inspectStartupDecision(String id,Map<String,Object> state,DirectClientStartup.InspectionCadence cadence)throws Exception{
+        long started=System.nanoTime();
+        var question=inspectStartupWhileWaiting(id,state);
+        cadence.inspected(started);
+        state.put("startup_inspections",cadence.timing());
+        if(!Boolean.TRUE.equals(question.get("success"))&&!Boolean.TRUE.equals(question.get("platform_question_present")))return false;
+        state.put("startup_phase","awaiting_platform_consent");
+        state.put("startup_decision",question);
+        save(id,state);
+        return true;
+    }
+
     private Map<String,Object> inspectStartupWhileWaiting(String id,Map<String,Object> state)throws Exception {
         if (state.containsKey("startup_helper_diagnostics")) return Map.of();
         var inspection=startupInspect(id);
@@ -374,7 +389,7 @@ public final class DirectTestClientService {
         } catch(java.nio.file.NoSuchFileException unavailable) {
             return unavailableStatus(id);
         }
-        var out=new LinkedHashMap<String,Object>();for(String key:List.of("client_id","start_job_id","project","base_uuid","base_identity_sha256","state","platform_version","pid","process_started_at","cleaned","environment_id","ui_ready","client_kind","startup_phase","protocol_connected","startup_diagnostics","last_failure","startup_timeline","startup_error_type","startup_observation","startup_failure","startup_helper_diagnostics","consent_lease","startup_decision","startup_handshake_attempted"))if(state.containsKey(key))out.put(key,state.get(key));out.put("transport","testclient");
+        var out=new LinkedHashMap<String,Object>();for(String key:List.of("client_id","start_job_id","project","base_uuid","base_identity_sha256","state","platform_version","pid","process_started_at","cleaned","environment_id","ui_ready","client_kind","startup_phase","protocol_connected","startup_diagnostics","last_failure","startup_timeline","startup_error_type","startup_observation","startup_failure","startup_helper_diagnostics","startup_inspections","consent_lease","startup_decision","startup_handshake_attempted"))if(state.containsKey(key))out.put(key,state.get(key));out.put("transport","testclient");
         if(state.get("startup_timeline") instanceof Map<?,?>)out.put("startup_timeline",StartupTimeline.live(TaskSessionService.object(state.get("startup_timeline")),System.currentTimeMillis()));boolean verified=false;if(PIPES.containsKey(id))try{verifyTarget(state);verified=true;}catch(Exception unavailable){}out.put("live_client_binding_verified",verified);Pipe current=PIPES.get(id);boolean connected=verified&&current!=null&&current.available()&&"running".equals(state.get("state"));out.put("connected",connected);effectiveReadiness(out,state,connected);boolean blocked=false;if(!Boolean.TRUE.equals(state.get("cleaned"))){var barrier=journal(id).blockingOperation();blocked=barrier.isPresent();barrier.ifPresent(value->out.put("blocking_operation_id",value));if(blocked){var blockedRecord=journal(id).read(barrier.orElseThrow());if("outcome_unknown".equals(blockedRecord.get("state")))out.put("ui_ready",false);out.put("mutation_barrier_reason","active_or_unknown_operation");}}out.put("mutation_blocked",blocked);boolean consentValid=false;if(!Set.of("stopped","cleaned").contains(state.get("state")))try{requireConsent(state);StartupConsentService.requireNoUnknown(dir(id));consentValid=true;}catch(Exception invalid){}out.put("consent_valid",consentValid);out.put("can_observe",connected);out.put("can_mutate",connected&&!blocked&&consentValid);
         if("starting".equals(out.get("state"))&&"awaiting_manual_startup".equals(out.get("startup_phase"))){
             out.put("user_action","Inspect the existing owned 1C client for a startup prompt. Resolve it manually before resuming this client.");
