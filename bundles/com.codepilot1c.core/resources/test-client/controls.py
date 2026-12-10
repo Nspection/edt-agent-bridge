@@ -65,6 +65,26 @@ class ControlEngine:
         if len(current) != 1: raise self.Rejected("Current page is absent or ambiguous")
         return (current[0].get("key"), current[0].get("handle")) == (item["key"], item["handle"])
 
+    def on_active_page(self, item, by_key, selected=None):
+        seen = set()
+        parent = by_key.get(item.get("parent"))
+        while parent:
+            if parent["key"] in seen:
+                raise self.Rejected("Cyclic control parent chain")
+            seen.add(parent["key"])
+            if parent.get("class") == "Group" and parent.get("type") == "Page":
+                key = parent["key"]
+                if selected is None:
+                    active = self.page_selected(parent, by_key)
+                else:
+                    if key not in selected:
+                        selected[key] = self.page_selected(parent, by_key)
+                    active = selected[key]
+                if not active:
+                    return False
+            parent = by_key.get(parent.get("parent"))
+        return True
+
     def ready(self, item, by_key, signature, editable=False):
         for guid in (self.w.guids.CURRENT_VISIBLE, self.w.guids.CURRENT_ENABLE):
             flag = self.flag(guid, item)
@@ -80,14 +100,8 @@ class ControlEngine:
                 if readonly is True:
                     error.control_unavailable = True
                 raise error
-        seen = set()
-        parent = by_key.get(item.get("parent"))
-        while parent:
-            if parent["key"] in seen: raise self.Rejected("Cyclic control parent chain")
-            seen.add(parent["key"])
-            if parent.get("class") == "Group" and parent.get("type") == "Page" and not self.page_selected(parent, by_key):
-                raise self.Rejected("Control belongs to an inactive page; activate its page first")
-            parent = by_key.get(parent.get("parent"))
+        if not self.on_active_page(item, by_key):
+            raise self.Rejected("Control belongs to an inactive page; activate its page first")
         self.guard(signature)
 
     def choices(self, item):

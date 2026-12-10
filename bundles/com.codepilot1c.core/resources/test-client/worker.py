@@ -261,6 +261,53 @@ class Worker:
                     pending.append((item["key"], depth + 1))
         return found
 
+    def table_commands(self, elements):
+        """Table command panels are derived objects, outside the ordinary children."""
+        engine = ControlEngine(self, Rejected)
+        commands = []
+        by_key = {item["key"]: item for item in elements}
+        selected_pages = {}
+        for table in elements:
+            if (table["class"] != "Table" or not table.get("handle")
+                    or engine.flag(self.guids.CURRENT_VISIBLE, table) is not True):
+                continue
+            try:
+                if not engine.on_active_page(table, by_key, selected_pages):
+                    continue
+            except Rejected:
+                # Without a verified active page its commands cannot be addressed safely.
+                continue
+            panels = engine.objects(self.guids.GET_COMMAND_BAR, table)
+            panel_key = table["key"] + ".CommandPanel"
+            if (len(panels) != 1 or panels[0].get("key") != panel_key
+                    or panels[0].get("class") != "CommandPanel" or not panels[0].get("handle")):
+                continue
+            panel = panels[0]
+            table_enabled = engine.flag(self.guids.CURRENT_ENABLE, table)
+            for button in self.collection(self.guids.GET_CHILD_OBJECTS, panel_key):
+                name = button.get("name")
+                if (button["class"] != "Button" or not name or not button.get("handle")
+                        or button["key"] != panel_key + ".Button[" + name + "]"):
+                    continue
+                if len(elements) + len(commands) >= 200:
+                    raise Rejected("UI tree exceeds 200 elements; use a simpler form")
+                commands.append(dict(button, table=table.get("name"),
+                    table_command_scope=(table["key"], table["handle"], panel_key, panel["handle"]),
+                    visible=engine.flag(self.guids.CURRENT_VISIBLE, button),
+                    enabled=(engine.flag(self.guids.CURRENT_ENABLE, button)
+                             if table_enabled is True else table_enabled)))
+        return commands
+
+    @staticmethod
+    def public_element(item):
+        result = {key: item.get(key) for key in ("name", "title", "class", "type")}
+        if "table_command_scope" in item:
+            result.update(table=item["table"], visible=item["visible"], enabled=item["enabled"],
+                          potential_actions=["command"] if item["visible"] is True and item["enabled"] is True else [])
+        else:
+            result["potential_actions"] = potential_actions(item)
+        return result
+
     @staticmethod
     def one(elements, name, expected=None):
         matches = [item for item in elements if item.get("name") == name]
@@ -302,6 +349,8 @@ class Worker:
             raise Rejected("Direct stage1 supports elements, values and windows")
         if view == "values" and not names:
             raise Rejected("Explicit fields are required for values")
+        if view == "elements":
+            elements += self.table_commands(elements)
         table = TableEngine(self, Rejected).describe(request) if view == "table" else None
         values = {name: self.value(self.one(elements, name, {"EditField"})) for name in names}
         # Recheck active form after traversal, not just the caption.
@@ -321,7 +370,7 @@ class Worker:
             result["table"] = table
             result["scope"] = "table_columns" if table["scope"] == "column_inventory" else "current_table_row"
         if view == "elements":
-            result["elements"] = [dict({k: item.get(k) for k in ("name", "title", "class", "type")}, potential_actions=potential_actions(item)) for item in elements]
+            result["elements"] = [self.public_element(item) for item in elements]
             if any(item.get("class") == "Group" and item.get("type") == "Popup" for item in elements):
                 result["popup_reveal_supported"] = False
                 result["popup_note"] = "Group/Popup has no supported reveal action. Do not use expand/collapse or execute a child command as a reveal substitute. Process snapshots can observe already open popup windows as separate PNGs."
@@ -336,6 +385,8 @@ class Worker:
             raise Rejected("wait_timeout_ms exceeds the operation budget")
         timeout_ms = int(timeout_ms)
         expect = expect or {}
+        if expect.get("elements"):
+            request = dict(request, view="elements")
         started = time.monotonic()
         deadline = min(started + timeout_ms / 1000, getattr(self, "deadline", float("inf")))
         last = None
@@ -538,6 +589,12 @@ class Worker:
                             postcondition_verified=passed and (bool(expect) or table_result["postcondition_verified"]),table=table_result)
             return observed
         elements = self.elements(form) if action == "command" else None
+        if action == "command":
+            name = request.get("element")
+            prior = None if batch else self.one(snapshot["elements"], name)
+            if ((prior is not None and "table_command_scope" in prior)
+                    or (batch and not any(item.get("name") == name for item in elements))):
+                elements += self.table_commands(elements)
         if action in CONTROL_ACTIONS or (action == "command" and self.one(elements, request.get("element")).get("class") != "Button"):
             if not form: raise Rejected("Managed form is required for control actions")
             if elements is None: elements = self.elements(form)
@@ -565,8 +622,17 @@ class Worker:
             item = self.one(elements, request.get("element"), {"EditField"} if action == "input" else {"Button"})
             if not batch:
                 prior = self.one(snapshot["elements"], request.get("element"))
-                if (prior["key"], prior["handle"]) != (item["key"], item["handle"]):
+                identity = ("key", "handle", "table_command_scope")
+                if any(prior.get(key) != item.get(key) for key in identity):
                     raise Rejected("Element changed since observation")
+            if action == "command" and "table_command_scope" in item:
+                if item["visible"] is not True or item["enabled"] is not True:
+                    raise Rejected("Table command is hidden, disabled or its state is unknown")
+                current_window, current_form, current_public = self.form()
+                if (current_window["key"], (current_form or {}).get("handle"), current_public["title"],
+                        current_public.get("form_name")) != (window["key"], form["handle"], public["title"], public.get("form_name")):
+                    raise Rejected("Active form changed during table command resolution")
+                self.identity()
             if action == "input":
                 text = request.get("value")
                 if not isinstance(text, str) or len(text) > 4096 or item.get("type") != "InputField":
