@@ -520,6 +520,54 @@ class TableCommandContract(unittest.TestCase):
         self.assertFalse(result["outcome_unknown"])
         self.assertFalse(any(c[0] == "CLICK" for c in w.calls))
 
+    def change_context_on_second_panel_read(self, worker, *, page_only):
+        original = worker.send
+        panel_reads = 0
+
+        def send(guid, *args, **kwargs):
+            nonlocal panel_reads
+            if guid == "GET_COMMAND_BAR":
+                panel_reads += 1
+                if panel_reads == 2:
+                    if page_only:
+                        worker.active = "Related"
+                    else:
+                        worker.window = "SecondaryFrame[other]"
+            # Old handles stay readable even when the active context changes.
+            return original(guid, *args, **kwargs)
+
+        worker.send = send
+
+    def test_late_panel_read_cannot_dispatch_after_context_changes(self):
+        for page_only in (False, True):
+            with self.subTest(page_only=page_only):
+                worker = TableCommandProbe()
+                observed = worker.capture({"view": "elements"})
+                worker.calls.clear()
+                self.change_context_on_second_panel_read(worker, page_only=page_only)
+                result = self.click(worker, observed, "ToolsFill")
+                self.assertFalse(result["success"])
+                self.assertFalse(result["action_dispatched"])
+                self.assertFalse(result["outcome_unknown"])
+                scans = [call for call in worker.calls
+                         if call[:2] == ("GET_CHILD_OBJECTS", worker.form_key)]
+                self.assertEqual(len(scans), 2)
+                self.assertFalse(any(call[0] == "CLICK" for call in worker.calls))
+
+    def test_late_panel_read_cannot_satisfy_wait_after_context_changes(self):
+        for page_only in (False, True):
+            with self.subTest(page_only=page_only):
+                worker = TableCommandProbe()
+                self.change_context_on_second_panel_read(worker, page_only=page_only)
+                result = worker.wait_capture({"view": "windows"},
+                    expect={"elements": {"ToolsFill": {"enabled": True}}}, timeout_ms=0)
+                self.assertFalse(result["wait"]["satisfied"])
+                self.assertEqual(result["state"], "condition_timeout")
+                self.assertFalse(result["action_dispatched"])
+                scans = [call for call in worker.calls
+                         if call[:2] == ("GET_CHILD_OBJECTS", worker.form_key)]
+                self.assertEqual(len(scans), 2)
+
     def test_table_command_lost_reply_is_not_replayed(self):
         w=TableCommandProbe()
         observed=w.capture({"view":"elements"})

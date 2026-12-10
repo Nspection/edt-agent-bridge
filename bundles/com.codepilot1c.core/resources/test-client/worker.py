@@ -305,7 +305,23 @@ class Worker:
 
     def command_scope(self, form):
         elements = self.elements(form)
-        return elements + self.table_commands(elements)
+        return elements, elements + self.table_commands(elements)
+
+    def guard_table_command_context(self, signature, elements, commands, error_type):
+        self.identity()
+        window, form, public = self.form()
+        active = (window["key"], (form or {}).get("handle"), public["title"], public.get("form_name"))
+        if active != signature:
+            raise error_type("Active form changed during table command resolution")
+        by_key = {item["key"]: item for item in elements}
+        selected_pages = {}
+        engine = ControlEngine(self, Rejected)
+        for command in commands:
+            table_key, table_handle, _, _ = command["table_command_scope"]
+            table = by_key.get(table_key)
+            if (not table or table.get("handle") != table_handle
+                    or not engine.on_active_page(table, by_key, selected_pages)):
+                raise error_type("Table command is no longer on the active page")
 
     @staticmethod
     def public_element(item):
@@ -449,7 +465,8 @@ class Worker:
                         if after != snapshot["signature"]:
                             raise ConditionPending("Active form instance changed during condition read")
                         if matched and table_conditions:
-                            scope = self.command_scope(form)
+                            current_elements, scope = self.command_scope(form)
+                            confirmed_commands = []
                             for name, prior, states in table_conditions:
                                 item = self.one(scope, name, {"Button"})
                                 if (self.command_identity(item) != self.command_identity(prior)
@@ -459,6 +476,11 @@ class Worker:
                                     actual = (engine.flag(self.guids.CURRENT_READONLY, item)
                                               if state == "readonly" else item[state])
                                     matched = matched and actual is value
+                                confirmed_commands.append(item)
+                            if matched:
+                                signature = (*after, public.get("form_name"))
+                                self.guard_table_command_context(signature, current_elements, confirmed_commands,
+                                                                 ConditionPending)
                     if matched:
                         last.update(wait={"satisfied": True, "attempts": attempts, "elapsed_ms": int((time.monotonic()-started)*1000)})
                         return last
@@ -621,8 +643,10 @@ class Worker:
             prior = None
             if snapshot and (not batch or any(item.get("name") == name for item in snapshot["elements"])):
                 prior = self.one(snapshot["elements"], name)
-            elements = (self.command_scope(form) if batch or (prior is not None and "table_command_scope" in prior)
-                        else self.elements(form))
+            if batch or (prior is not None and "table_command_scope" in prior):
+                _, elements = self.command_scope(form)
+            else:
+                elements = self.elements(form)
             command = self.one(elements, name)
             if prior is not None and self.command_identity(prior) != self.command_identity(command):
                 raise Rejected("Element changed since observation")
@@ -658,17 +682,19 @@ class Worker:
             if action == "command" and "table_command_scope" in item:
                 if item["visible"] is not True or item["enabled"] is not True:
                     raise Rejected("Table command is hidden, disabled or its state is unknown")
+                signature = (window["key"], form["handle"], public["title"], public.get("form_name"))
                 current_window, current_form, current_public = self.form()
                 if (current_window["key"], (current_form or {}).get("handle"), current_public["title"],
-                        current_public.get("form_name")) != (window["key"], form["handle"], public["title"], public.get("form_name")):
+                        current_public.get("form_name")) != signature:
                     raise Rejected("Active form changed during table command resolution")
                 self.identity()
-                # This final read follows the form/client checks, so a same-form
-                # page change cannot leave the earlier panel eligible for CLICK.
-                current = self.one(self.command_scope(current_form), request.get("element"), {"Button"})
+                current_elements, scope = self.command_scope(current_form)
+                current = self.one(scope, request.get("element"), {"Button"})
                 if (self.command_identity(current) != self.command_identity(item)
                         or current["visible"] is not True or current["enabled"] is not True):
                     raise Rejected("Table command changed or became unavailable before dispatch")
+                # A panel can still respond after its window or page lost focus.
+                self.guard_table_command_context(signature, current_elements, (current,), Rejected)
                 item = current
             if action == "input":
                 text = request.get("value")
