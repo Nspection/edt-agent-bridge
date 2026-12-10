@@ -63,11 +63,17 @@ public final class EdtEditorCaptureBatchTool extends AbstractTool {
                 && Boolean.TRUE.equals(tab.get("active")) && "editors.form.pages.main".equals(tab.get("id")));
         if(form){capture.put("mode","refresh");capture.put("capture",true);}
         var snapshot=service.execute(form?"form_preview":"snapshot",capture);
-        if(!Objects.equals(expectedTab,snapshot.get("active_tab_index"))) {
-            snapshot=new LinkedHashMap<>(snapshot);snapshot.put("success",false);
-            var check=new LinkedHashMap<String,Object>();check.put("verified",false);check.put("expected_active_tab_index",expectedTab);
-            check.put("actual_active_tab_index",snapshot.get("active_tab_index"));check.put("reason","editor_tab_changed_during_batch_capture");
-            snapshot.put("capture_tab_verification",check);
+        Object actualTab = snapshot.get("active_tab_index");
+        boolean observed = expectedTab instanceof Number && actualTab instanceof Number;
+        if (!observed || !Objects.equals(expectedTab, actualTab)) {
+            snapshot = new LinkedHashMap<>(snapshot);
+            snapshot.put("success", false);
+            var check = new LinkedHashMap<String,Object>();
+            check.put("verified", false);
+            check.put("expected_active_tab_index", expectedTab);
+            check.put("actual_active_tab_index", actualTab);
+            check.put("reason", observed ? "editor_tab_changed_during_batch_capture" : "editor_tab_unverified_during_batch_capture");
+            snapshot.put("capture_tab_verification", check);
         }
         return snapshot;
     }
@@ -76,7 +82,7 @@ public final class EdtEditorCaptureBatchTool extends AbstractTool {
         for(String key:List.of("image_path","original_image_path","original_sha256","alignment","alignment_error","alignment_applied",
                 "mime_type","width","height","captured_at","capture_method","capture_scope","capture_id","ready","editor_ready",
                 "active_tab_index","success","state","reason","error","projection_freshness","readiness_scope","viewport_equivalence_verified",
-                "visual_correctness_verified","capture_tab_verification","next_call","freshness_call","note"))if(snapshot.containsKey(key))compact.put(key,snapshot.get(key));
+                "visual_correctness_verified","capture_tab_verification","projection_availability","sdk_completion_contract","next_call","freshness_call","note"))if(snapshot.containsKey(key))compact.put(key,snapshot.get(key));
         row.put("snapshot",compact);boolean captured=hasCapture(compact);row.put("captured",captured);
         if(!captured)row.put("error","Capture did not produce an accepted PNG; inspect snapshot diagnostics");
     }

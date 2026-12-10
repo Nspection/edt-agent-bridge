@@ -10,7 +10,6 @@ import java.util.concurrent.*;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.eclipse.core.resources.*;
-import org.eclipse.core.runtime.Platform;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.viewers.*;
@@ -18,7 +17,7 @@ import org.eclipse.swt.widgets.*;
 import org.eclipse.ui.*;
 import com.codepilot1c.core.edt.metadata.EdtMetadataGateway;
 
-/** Versioned SDK completion adapter. Calls the same locked native rebuild as EDT's callback;
+/** Structural SDK completion adapter. Calls the same locked native rebuild as EDT's callback;
  * never replaces renderer fields, switches tabs, saves editors or changes model data.
  */
 final class NativeFormProjection {
@@ -26,17 +25,25 @@ final class NativeFormProjection {
     record Source(String modelHash,String fileRevision){}
     private record Saved(String id,String hash,String revision,WeakReference<Object> input,WeakReference<Object> session,WeakReference<Object> layout){}
     private static final Map<Object,Saved> RECEIPTS=new WeakHashMap<>(); // UI thread only; values never retain the key
-    private static final String PRESENTATION="16.0.2.v202607090722",LAYOUT="15.0.1.v202607090722";
+    private record Completion(Object controller, Method mapping, Method callback, Class<?> mappingClass,
+                              Method allowed, Method rebuild, Method update, Method select) {}
     static final class Context implements FormProjectionGeneration.Backend {
         final IEditorPart editor;final IEditorInput editorInput;final IFile file;
         final long epoch=com.codepilot1c.core.edt.development.RuntimeProcessLifecycle.global().epoch();
         final EdtEditorViewportService.Projection projection;final org.eclipse.emf.common.util.URI uri;
         final Map<String,Object> args;final ReentrantLock nativeLock;Object mapping;
+        private Completion completion;
+        NativeFormRaster.Contract rasterContract;
         Context(IEditorPart editor,IFile file,Map<String,Object> args)throws Exception {
             this.editor=editor;editorInput=editor.getEditorInput();this.args=args;
             projection=EdtEditorViewportService.projection(editor);uri=EcoreUtil.getURI(projection.form());
             this.file=FormSourceBinding.require(sourceLookup().getPlatformResource(projection.form()),file);
-            nativeLock=(ReentrantLock)EdtEditorService.field(projection.representation(),"lock");
+            Object lock = EdtEditorService.field(projection.representation(), "lock");
+            if (!(lock instanceof ReentrantLock guard)) {
+                throw new FormProjectionGeneration.Unverified(NativeFormSdk.COMPLETION,
+                        projection.representation().getClass().getName() + "#lock: java.util.concurrent.locks.ReentrantLock");
+            }
+            nativeLock = guard;
         }
         CompletableFuture<Source> sourceAsync()throws Exception {
             return READS.submit(epoch,this::source);
@@ -55,13 +62,27 @@ final class NativeFormProjection {
             if(!before.equals(revision(file)))throw new FormProjectionGeneration.Unverified("source_changed_during_read");
             return new Source(hash,before);
         }
-        public boolean available(){try{
-            com.codepilot1c.core.edt.development.RuntimeProcessLifecycle.global().require(epoch);
-            var current=EdtEditorViewportService.projection(editor);Object control=EdtEditorService.call(projection.viewer(),"getControl",new Class<?>[0]);
-            return editor.getEditorInput()==editorInput&&current.viewer()==projection.viewer()&&current.representation()==projection.representation()
-                &&control instanceof Control widget&&!widget.isDisposed()&&widget.isVisible()
-                &&editor.getSite().getPage().getActiveEditor()==editor;
-        }catch(Exception error){return false;}}
+        public boolean available() { return unavailableReason() == null; }
+        public String unavailableReason() {
+            try {
+                com.codepilot1c.core.edt.development.RuntimeProcessLifecycle.global().require(epoch);
+            } catch (IllegalStateException error) {
+                return "runtime_lifecycle_changed";
+            }
+            try {
+                if (editor.getEditorInput() != editorInput) return "editor_input_changed";
+                if (editor.getSite().getPage().getActiveEditor() != editor) return "editor_inactive";
+                var current = EdtEditorViewportService.projection(editor);
+                if (current.viewer() != projection.viewer()) return "form_viewer_changed";
+                if (current.representation() != projection.representation()) return "form_representation_changed";
+                Object control = EdtEditorService.call(projection.viewer(), "getControl", new Class<?>[0]);
+                if (!(control instanceof Control widget)) return "form_viewer_control_unavailable";
+                if (widget.isDisposed()) return "form_viewer_control_disposed";
+                return widget.isVisible() ? null : "form_viewer_control_hidden";
+            } catch (Exception error) {
+                return "projection_probe_failed:" + error.getClass().getSimpleName();
+            }
+        }
         public boolean dirty(){return editor.isDirty();}
         public boolean busy(){return nativeLock.isLocked();}
         public Object editor(){return editor;}
@@ -78,47 +99,65 @@ final class NativeFormProjection {
                 &&EdtEditorService.call(session,"getFormImageData",new Class<?>[0])==EdtEditorService.field(projection.representation(),"formImageData");
         }
         public void rebuild(Object mapping)throws Exception {
-            supported();this.mapping=mapping;Object representation=projection.representation();ClassLoader loader=representation.getClass().getClassLoader();
-            if(!Boolean.TRUE.equals(EdtEditorService.call(representation,"isRebuildAllowed",new Class<?>[0])))throw new FormProjectionGeneration.Unverified("native_rebuild_not_ready");
-            Class<?> eventClass=loader.loadClass("com._1c.g5.v8.dt.form.model.NativeRenderEvent");
-            Method rebuild=Arrays.stream(representation.getClass().getDeclaredMethods()).filter(m->m.getName().equals("rebuildInternal")&&m.getParameterCount()==4).findFirst().orElseThrow(()->new FormProjectionGeneration.Unverified("unsupported_native_rebuild_contract"));
-            rebuild.setAccessible(true);
+            this.mapping=mapping;Object representation=projection.representation();
+            if(!Boolean.TRUE.equals(invoke(completion.allowed(),representation)))throw new FormProjectionGeneration.Unverified("native_rebuild_not_ready");
             if(!nativeLock.tryLock())throw new FormProjectionGeneration.Unverified("native_rebuild_busy");
             try{
-                Object update=eventClass.getMethod("buildUpdateEvent").invoke(null);
-                invoke(rebuild,representation,input(),mapping,update,false);
+                Object update=invoke(completion.update(),null);
+                invoke(completion.rebuild(),representation,input(),mapping,update,false);
                 if("select".equals(args.getOrDefault("mode","list"))){
                     EObject target=EdtEditorViewportService.selection((EObject)input(),args);
                     // Preserve native domain selection/property integration. Its asynchronous event
                     // is followed here by our own full (non-cache) render in this causal generation.
                     EdtEditorService.call(projection.viewer(),"setSelection",new Class<?>[]{ISelection.class,boolean.class},new StructuredSelection(target),true);
                     var feature=target.eClass().getEStructuralFeature("id");int id=feature==null?0:((Number)target.eGet(feature)).intValue();
-                    Object select=eventClass.getMethod("buildSelectByIdEvent",long.class,int[].class).invoke(null,0L,new int[]{id});
-                    invoke(rebuild,representation,input(),mapping,select,false);
+                    Object select=invoke(completion.select(),null,0L,new int[]{id});
+                    invoke(completion.rebuild(),representation,input(),mapping,select,false);
                 }
             }finally{nativeLock.unlock();}
         }
     }
     private static com._1c.g5.v8.dt.core.platform.IResourceLookup sourceLookup(){return com._1c.g5.wiring.ServiceAccess.get(com._1c.g5.v8.dt.core.platform.IResourceLookup.class);}
     static void invalidate(Context context){RECEIPTS.remove(context.projection.representation());}
-    static void supported(){
-        var presentation=Platform.getBundle("com._1c.g5.v8.dt.form.presentation");var layout=Platform.getBundle("com._1c.g5.v8.dt.form.layout");
-        if(presentation==null||layout==null||!PRESENTATION.equals(presentation.getVersion().toString())||!LAYOUT.equals(layout.getVersion().toString()))throw new FormProjectionGeneration.Unverified("unsupported_sdk_completion_contract");
+    private static Completion completion(Context context, boolean select) {
+        Object representation = context.projection.representation();
+        Class<?> type = representation.getClass();
+        String reason = NativeFormSdk.COMPLETION;
+        var rebuild = NativeFormSdk.method(type, reason, "rebuildInternal", "void", false,
+                NativeFormSdk.FORM, NativeFormSdk.MAPPING, NativeFormSdk.EVENT, "boolean");
+        var allowed = NativeFormSdk.method(type, reason, "isRebuildAllowed", "boolean", false);
+        var update = NativeFormSdk.method(rebuild.getParameterTypes()[2], reason,
+                "buildUpdateEvent", NativeFormSdk.EVENT, true);
+        var selectEvent = select ? NativeFormSdk.method(rebuild.getParameterTypes()[2], reason,
+                "buildSelectByIdEvent", NativeFormSdk.EVENT, true, "long", "[I") : null;
+        Object controller = EdtEditorService.field(representation, "controller");
+        if (controller == null) {
+            throw new FormProjectionGeneration.Unverified(reason, type.getName() + "#controller");
+        }
+        var mapping = NativeFormSdk.method(controller.getClass(), reason, "getMappingRootAsync", "void", false,
+                "java.lang.Class", "com._1c.g5.v8.dt.form.mapping.core.ICompletedRootHandler");
+        Class<?> mappingClass = rebuild.getParameterTypes()[1];
+        var callback = NativeFormSdk.callback(mapping.getParameterTypes()[1], mappingClass);
+        return new Completion(controller, mapping, callback, mappingClass, allowed, rebuild, update, selectEvent);
     }
-    private static void invoke(Method method,Object receiver,Object...args)throws Exception {
-        try{method.invoke(receiver,args);}catch(InvocationTargetException error){if(error.getCause() instanceof Exception cause)throw cause;throw error;}
+    private static Object invoke(Method method,Object receiver,Object...args)throws Exception {
+        try{return method.invoke(receiver,args);}catch(InvocationTargetException error){if(error.getCause() instanceof Exception cause)throw cause;throw error;}
     }
     static void refresh(Context context,Source source,EdtUiRequest<?> request,Consumer<FormProjectionGeneration.Receipt> complete,Consumer<Throwable> failure)throws Exception {
-        supported();if(!source.modelHash().equals(context.fingerprint()))throw new FormProjectionGeneration.Unverified("editor_model_differs_from_authoritative_bm");
-        if("select".equals(context.args.getOrDefault("mode","list")))EdtEditorViewportService.selection(context.projection.form(),context.args);
+        if(!source.modelHash().equals(context.fingerprint()))throw new FormProjectionGeneration.Unverified("editor_model_differs_from_authoritative_bm");
+        boolean select = "select".equals(context.args.getOrDefault("mode","list"));
+        if (select) EdtEditorViewportService.selection(context.projection.form(),context.args);
         var generation=new FormProjectionGeneration(context,(String)context.args.get("expected_model_sha256"));
-        Object controller=EdtEditorService.field(context.projection.representation(),"controller");
-        Method mapping=Arrays.stream(controller.getClass().getMethods()).filter(m->m.getName().equals("getMappingRootAsync")&&m.getParameterCount()==2&&m.getParameterTypes()[0]==Class.class).findFirst().orElseThrow(()->new FormProjectionGeneration.Unverified("unsupported_mapping_completion_contract"));
-        Class<?> handler=mapping.getParameterTypes()[1],mappingClass=controller.getClass().getClassLoader().loadClass("com._1c.g5.v8.dt.form.mapping.model.CommandInterfaceMapping");
+        context.completion = completion(context, select);
+        if (Boolean.TRUE.equals(context.args.get("capture"))) {
+            context.rasterContract = NativeFormRaster.contract(context.projection.representation().getClass().getClassLoader());
+        }
+        Completion completion = context.completion;
+        Class<?> handler = completion.mapping().getParameterTypes()[1];
         var finished=new java.util.concurrent.atomic.AtomicBoolean();Display display=Display.getCurrent();
         Object callback=Proxy.newProxyInstance(handler.getClassLoader(),new Class<?>[]{handler},(proxy,method,args)->{
             if(method.getDeclaringClass()==Object.class)return switch(method.getName()){case "hashCode"->System.identityHashCode(proxy);case "equals"->proxy==args[0];default->"EDT Bridge owned projection completion";};
-            if(!method.getName().equals("handle")||args==null||args.length!=1||!mappingClass.isInstance(args[0])){failure.accept(new FormProjectionGeneration.Unverified("invalid_mapping_completion"));return null;}
+            if(!method.equals(completion.callback())||args==null||args.length!=1||!completion.mappingClass().isInstance(args[0])){failure.accept(new FormProjectionGeneration.Unverified("invalid_mapping_completion"));return null;}
             Object root=args[0];
             Runnable advance=new Runnable(){public void run(){request.dispatch(()->{
                 if(finished.get())return;
@@ -131,7 +170,7 @@ final class NativeFormProjection {
             });}};
             display.asyncExec(advance);return null;
         });
-        invoke(mapping,controller,mappingClass,callback);
+        invoke(completion.mapping(),completion.controller(),completion.mappingClass(),callback);
     }
     static Map<String,Object> status(Context context,Source source)throws Exception {
         var out=new LinkedHashMap<String,Object>();out.put("scope","authoritative_bm_form_model_and_native_generation");out.put("model_sha256",source.modelHash());out.put("editor_model_sha256",context.fingerprint());out.put("visual_correctness_verified",false);out.put("fingerprint_scope","form_containment_and_reference_uris");out.put("external_dependency_contents_verified",false);

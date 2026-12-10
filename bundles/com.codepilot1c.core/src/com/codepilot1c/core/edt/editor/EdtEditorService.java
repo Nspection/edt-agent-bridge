@@ -129,18 +129,33 @@ public final class EdtEditorService {
             }
             request.complete(result);return request.await();
         }catch(ExecutionException error){
-            if(error.getCause() instanceof FormProjectionGeneration.Unverified unverified)return unverifiedProjection(args,unverified.reason);
+            if(error.getCause() instanceof FormProjectionGeneration.Unverified unverified)return unverifiedProjection(args,unverified);
             if(error.getCause() instanceof Exception cause)throw cause;throw error;
-        }catch(FormProjectionGeneration.Unverified unverified){return unverifiedProjection(args,unverified.reason);}
+        }catch(FormProjectionGeneration.Unverified unverified){return unverifiedProjection(args,unverified);}
     }
     private static void annotateProjection(Map<String,Object> output,Map<String,Object> freshness){
         output.put("editor_ready",output.getOrDefault("editor_ready",output.get("ready")));output.put("readiness_scope","native_projection_generation");
         output.put("projection_freshness",freshness);output.put("ready",Boolean.TRUE.equals(freshness.get("verified")));output.put("success",Boolean.TRUE.equals(freshness.get("verified")));
         output.put("note","A completed native generation with stable BM/model/source is separate from visual correctness. Inspect the image; elapsed delay and pixel equality are not freshness proof.");
     }
-    private static Map<String,Object> unverifiedProjection(Map<String,Object> args,String reason){
-        return new LinkedHashMap<>(Map.of("editor_id",String.valueOf(args.get("editor_id")),"success",false,"ready",false,"state","projection_unverified","reason",reason,
+    private static Map<String,Object> unverifiedProjection(Map<String,Object> args, FormProjectionGeneration.Unverified unverified){
+        String reason = unverified.reason;
+        String editorId = String.valueOf(args.get("editor_id"));
+        var result = new LinkedHashMap<String,Object>(Map.of("editor_id",editorId,"success",false,"ready",false,"state","projection_unverified","reason",reason,
             "projection_freshness",Map.of("verified",false,"state",reason,"visual_correctness_verified",false),"model_mutation_performed",false,"editor_saved",false));
+        if ("projection_unavailable".equals(reason) && unverified.member != null) {
+            result.put("projection_availability", unverified.member);
+            result.put("next_call", Map.of("tool", "edt.inspect", "arguments",
+                    Map.of("op", "edt_editor_tabs", "args", Map.of("editor_id", editorId))));
+        }
+        if (NativeFormSdk.COMPLETION.equals(reason) || NativeFormSdk.RASTER.equals(reason)) {
+            result.put("sdk_completion_contract", Map.of("installed_bundles", NativeFormSdk.versions(),
+                    "unsupported_member", unverified.member));
+            result.put("next_call", Map.of("tool", "edt.inspect", "arguments",
+                    Map.of("op", "edt_editor_tabs", "args", Map.of("editor_id", editorId))));
+            result.put("note", "Report the unsupported SDK member with the installed bundle versions and current editor tabs.");
+        }
+        return result;
     }
 
     private Map<String,Object> listEditors(IWorkbenchPage page) {
