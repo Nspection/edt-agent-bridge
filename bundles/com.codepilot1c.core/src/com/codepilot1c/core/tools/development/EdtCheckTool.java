@@ -4,12 +4,16 @@ package com.codepilot1c.core.tools.development;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import com.google.gson.Gson;
+import com.google.gson.JsonNull;
 import com.codepilot1c.core.tools.*;
 import com.codepilot1c.core.edt.development.*;
 
 @ToolMeta(name="edt_check",category="qa",mutating=true,tags={"workspace","edt"})
 public final class EdtCheckTool extends AbstractTool {
-    public String getDescription(){return "Dynamic checks are data, not Bridge code: rule_create kind=java_source stores target (bsl:<EClass> such as bsl:Module, or metadata:<EClass> such as metadata:Catalog) and Java source (package bridge.dynamic.checks, class Logic implementing com.codepilot1c.core.edt.development.dynamic.spi.CheckLogic); Bridge compiles it against the EDT model, so new check logic never needs a Bridge rebuild or release. The built-in kinds stay: metadata_name_prefix needs object_type, bsl_method_call matches the invoked name. rule_update validates and saves the new logic, source, message, severity or description, then reports restart_required; rule_delete removes the definition and its source and reports restart_required, because running check executors keep using the removed check until EDT restarts. rule_status reports the saved definition state (applied, restart_required, absent, or error), runtime registration separately, and the source hash; include_source=true returns the stored source for editing. A definition that does not compile is rejected before it is saved; a definition that stops compiling later (for example after an EDT update) is kept and reported as error without disabling other rules. rule_settings applies project enabled, severity and parameters. For existing rules pass code and contributor_id from catalog. action=catalog lists registered EDT checks, including plugin contributions, with effective project settings and parameters. Pages use offset and limit; no checks run and no settings change. Inspect changes without database writes: baseline captures current markers; changes returns changed Git files (or explicit files), objects, current errors and diagnostic delta if baseline_id supplied, optionally a correlated existing run_id. details pages a saved check_id. Missing Git/baseline and running builders remain explicit unknowns. These snapshots do not run tests. Individual tools remain available. Short entry to the existing update/debug/Vanessa cycle. start needs project, idempotency_key and explicit update_db; uses a saved runner profile. No base provisioning or automatic data deletion. status needs run_id, returns compact report/checkpoint and <=20 new events; reuse event_cursor. cancel stops owned run only. Full details: edt_development_run_status. Continue visual review via edt_development_run_continue using fresh checkpoint/hash. Interrupted runs are never replayed. Diagnostic pages include optional cached/background v8std standards; missing/unknown rules never mean no violation. action=standards resolves 1..100 exact namespaced bslls:/acc:/v8cs: codes with bounded read-only network/cache; no project code, paths or diagnostic messages are sent.";}
+    private static final Gson CHECK_JSON = new Gson();
+    private static final List<String> NULLABLE_DIAGNOSTIC_FIELDS =
+            List.of("edt_category", "edt_check_code", "source_diagnostic_id", "marker_severity");
+    public String getDescription(){return "Dynamic checks are data, not Bridge code: rule_create kind=java_source stores target (bsl:<EClass> such as bsl:Module, or metadata:<EClass> such as metadata:Catalog) and Java source (package bridge.dynamic.checks, class Logic implementing com.codepilot1c.core.edt.development.dynamic.spi.CheckLogic); Bridge compiles it against the EDT model, so new check logic never needs a Bridge rebuild or release. The built-in kinds stay: metadata_name_prefix needs object_type, bsl_method_call matches the invoked name. rule_update validates and saves the new logic, source, message, severity or description, then reports restart_required; rule_delete removes the definition and its source and reports restart_required, because running check executors keep using the removed check until EDT restarts. rule_status reports the saved definition state (applied, restart_required, absent, or error), runtime registration separately, and the source hash; include_source=true returns the stored source for editing. A definition that does not compile is rejected before it is saved; a definition that stops compiling later (for example after an EDT update) is kept and reported as error without disabling other rules. rule_settings applies project enabled, severity and parameters. For existing rules pass code and contributor_id from catalog. action=catalog lists registered EDT checks, including plugin contributions, with effective project settings and parameters. Pages use offset and limit; no checks run and no settings change. Inspect changes without database writes: baseline captures current markers; changes returns changed Git files (or explicit files), objects, current errors and diagnostic delta if baseline_id supplied, optionally a correlated existing run_id. details pages a saved check_id. diagnostics contains the project configuration problems from EDT, with localized edt_category, edt_check_code, source_diagnostic_id and marker_severity in addition to the existing fields. Missing Git/baseline and running builders remain explicit unknowns. These snapshots do not run tests. Individual tools remain available. Short entry to the existing update/debug/Vanessa cycle. start needs project, idempotency_key and explicit update_db; uses a saved runner profile. No base provisioning or automatic data deletion. status needs run_id, returns compact report/checkpoint and <=20 new events; reuse event_cursor. cancel stops owned run only. Full details: edt_development_run_status. Continue visual review via edt_development_run_continue using fresh checkpoint/hash. Interrupted runs are never replayed. Diagnostic pages include optional cached/background v8std standards; missing/unknown rules never mean no violation. action=standards resolves 1..100 exact namespaced bslls:/acc:/v8cs: codes with bounded read-only network/cache; no project code, paths or diagnostic messages are sent.";}
     public String getParameterSchema(){return """
         {"type":"object","additionalProperties":false,"properties":{
           "action":{"type":"string","enum":["start","status","cancel","baseline","changes","details","receipt","standards","catalog","rule_create","rule_update","rule_settings","rule_status","rule_delete"]},
@@ -32,6 +36,24 @@ public final class EdtCheckTool extends AbstractTool {
           "run_id":{"type":"string"},"after_cursor":{"type":"integer","minimum":0}},
           "required":["action"]}
         """;}
+    public static String serializeSnapshotResult(Map<String,Object> result) {
+        var json = CHECK_JSON.toJsonTree(result).getAsJsonObject();
+        String field = result.containsKey("diagnostics_sample") ? "diagnostics_sample"
+                : result.get("section") instanceof String section && section.startsWith("diagnostics") ? "items"
+                : null;
+        if (field != null && result.get(field) instanceof List<?> rows) {
+            var outputRows = json.getAsJsonArray(field);
+            for (int index = 0; index < rows.size(); index++) {
+                var row = (Map<?,?>) rows.get(index);
+                var output = outputRows.get(index).getAsJsonObject();
+                for (String key : NULLABLE_DIAGNOSTIC_FIELDS) {
+                    if (row.containsKey(key) && row.get(key) == null) output.add(key, JsonNull.INSTANCE);
+                }
+            }
+        }
+        return json.toString();
+    }
+
     protected CompletableFuture<ToolResult> doExecute(ToolParameters p){return CompletableFuture.supplyAsync(()->{
         try {
             var a=new LinkedHashMap<>(p.getRaw());String action=p.requireString("action");
@@ -65,7 +87,7 @@ public final class EdtCheckTool extends AbstractTool {
             if(Set.of("baseline","changes","details").contains(action)) {
                 Set<String> allowed=new HashSet<>(Set.of("action","project"));allowed.addAll(action.equals("baseline")?Set.of("files"):action.equals("changes")?Set.of("files","baseline_id","run_id"):Set.of("check_id","section","offset","limit"));for(String k:a.keySet())if(!allowed.contains(k))throw new IllegalArgumentException(action+" does not accept "+k);
                 var service=ChangeCheckService.workspace();String project=p.requireString("project");List<String> files=null;if(a.containsKey("files")){if(!(a.get("files") instanceof List<?> list))throw new IllegalArgumentException("files must be an array");files=new ArrayList<>();for(Object x:list){if(!(x instanceof String text))throw new IllegalArgumentException("file paths must be strings");files.add(text);}}
-                result=switch(action){case "baseline"->service.baseline(project,files);case "changes"->service.changes(project,files,(String)a.get("baseline_id"),(String)a.get("run_id"));default->service.details(project,p.requireString("check_id"),(String)a.getOrDefault("section","diagnostics"),a.containsKey("offset")?Math.toIntExact(p.requireLong("offset")):0,a.containsKey("limit")?Math.toIntExact(p.requireLong("limit")):50);};return ToolResult.success(new Gson().toJson(result));
+                result=switch(action){case "baseline"->service.baseline(project,files);case "changes"->service.changes(project,files,(String)a.get("baseline_id"),(String)a.get("run_id"));default->service.details(project,p.requireString("check_id"),(String)a.getOrDefault("section","diagnostics"),a.containsKey("offset")?Math.toIntExact(p.requireLong("offset")):0,a.containsKey("limit")?Math.toIntExact(p.requireLong("limit")):50);};return ToolResult.success(serializeSnapshotResult(result));
             }
             for(String key:a.keySet())if(!Set.of("action","project","profile_id","idempotency_key","update_db","manager_mcp_port","feature_paths","visual_checkpoint","timeout_s","run_id","after_cursor").contains(key))throw new IllegalArgumentException(action+" does not accept "+key);
             switch(action) {
