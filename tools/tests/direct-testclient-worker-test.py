@@ -328,6 +328,257 @@ class WaitContracts(unittest.TestCase):
         r=w.handle(self.wait(expect={'elements':{'Save':{'enabled':True}}}));self.assertTrue(r['success'])
 
 
+class TableCommandProbe(module.Worker):
+    def __init__(self):
+        super().__init__()
+        self.window = "SecondaryFrame[owned]"
+        self.form_key = self.window + ".ManagedForm[fixture]"
+        self.form_name = "DataProcessor.Fixture.Form.Card"
+        self.form_handle = "fixture-handle"
+        self.active = "Tools"
+        self.disabled = set()
+        self.tools_table_enabled = True
+        self.form_calls = 0
+        self.switch_on_form_read = None
+        self.panel_handle = "panel-handle"
+        self.foreign_panel = False
+        self.lose_commit = False
+        self.calls = []
+        self.client = types.SimpleNamespace(close=lambda: None)
+        methods = "GET_CHILD_OBJECTS GET_COMMAND_BAR GET_CURRENT_PAGE CURRENT_VISIBLE CURRENT_ENABLE CURRENT_READONLY CLICK"
+        self.guids = types.SimpleNamespace(**{m:m for m in methods.split()})
+        self.wire = types.SimpleNamespace(decode_bool=lambda x:x, decode_collection=lambda raw,parent:raw)
+        self.pages = dict(self.object(self.form_key,"Group","Pages"),type="Pages")
+        self.page = {name:dict(self.object(self.pages["key"],"Group",name+"Page"),type="Page")
+                     for name in ("Tools","Related")}
+        self.tables = {name: self.object(page["key"], "Table", name)
+                       for name,page in self.page.items()}
+        self.extra = []
+
+    @staticmethod
+    def object(parent, cls, name):
+        key = parent + "." + cls + "[" + name + "]"
+        return {"key":key,"handle":key+"-handle","class":cls,"name":name,"title":name}
+
+    def identity(self):
+        if self.broken:
+            raise module.Rejected("Broken")
+
+    def form(self):
+        self.form_calls += 1
+        if self.form_calls == self.switch_on_form_read:
+            self.active = "Related"
+        key = self.window
+        return ({"key":key}, {"key":self.form_key, "handle":self.form_handle},
+                {"title":"Card","form_name":self.form_name, "id":"owned"})
+
+    def send(self, guid, key=None, kind="read", middle=b"", handle=None, **kw):
+        self.calls.append((guid,key,kind,middle,handle))
+        if guid == "GET_COMMAND_BAR":
+            assert middle == module.COLLECTION
+            assert handle == key+"-handle"
+            return [{"key": key + (".ForeignPanel" if self.foreign_panel else ".CommandPanel"),
+                    "handle":self.panel_handle, "class":"CommandPanel"}]
+        if guid == "GET_CURRENT_PAGE":
+            assert key == self.pages["key"]
+            return [self.page[self.active]]
+        if guid == "GET_CHILD_OBJECTS":
+            if key == self.form_key:
+                return [self.pages]+self.extra
+            if key == self.pages["key"]:
+                return list(self.page.values())
+            for name,page in self.page.items():
+                if key == page["key"]:
+                    return [self.tables[name]]
+            assert key.endswith(".CommandPanel")
+            table = next(name for name,t in self.tables.items() if t["key"]+".CommandPanel" == key)
+            return [self.object(key, "Button", table+"Fill"), self.object(key,"EditField","NotACommand")]
+        if guid == "CURRENT_VISIBLE":
+            return True  # platform flag alone does not identify the selected tab
+        if guid == "CURRENT_ENABLE":
+            if key == self.tables["Tools"]["key"]:
+                return self.tools_table_enabled
+            return not any(key.endswith("["+name+"]") for name in self.disabled)
+        if guid == "CLICK":
+            self.dispatched = True
+            if self.lose_commit and kind == "commit":
+                raise TimeoutError("lost command commit")
+            return b""
+        raise AssertionError(guid)
+
+    def postcondition(self, request):
+        return {"success":True, "action_dispatched":self.dispatched, "postcondition_verified":False}
+
+
+class TableCommandContract(unittest.TestCase):
+    def click(self, w, observed, target):
+        return w.handle(dict(operation="action", action="command", element=target,
+                      expected_form=w.form_name, expected_window="Card", snapshot_id=observed["snapshot_id"]))
+
+    def test_reads_visible_table_own_panel_not_columns_or_rows(self):
+        w = TableCommandProbe()
+        window = w.capture({"view":"windows"})
+        self.assertFalse(any(call[0] == "GET_COMMAND_BAR" for call in w.calls))
+        self.assertFalse(self.click(w,window,"ToolsFill")["action_dispatched"])
+        first = w.capture({"view":"elements"})
+        found = {item["name"]:item for item in first["elements"]}
+        self.assertEqual(set(found), {"Pages","ToolsPage","RelatedPage","Tools","Related","ToolsFill"})
+        self.assertEqual(found["ToolsFill"]["table"], "Tools")
+        self.assertIs(found["ToolsFill"]["visible"], True)
+        self.assertIs(found["ToolsFill"]["enabled"], True)
+        self.assertEqual(found["ToolsFill"]["potential_actions"], ["command"])
+        self.assertFalse(self.click(w,first,"RelatedFill")["action_dispatched"])
+        self.assertTrue(self.click(w,first,"ToolsFill")["action_dispatched"])
+        w.active = "Related"
+        second=w.capture({"view":"elements"})
+        self.assertEqual({item["name"] for item in second["elements"]},
+                         {"Pages","ToolsPage","RelatedPage","Tools","Related","RelatedFill"})
+        self.assertFalse(self.click(w,first,"ToolsFill")["action_dispatched"])
+        self.assertTrue(self.click(w,second,"RelatedFill")["action_dispatched"])
+        clicks=[(call[1],call[2]) for call in w.calls if call[0]=="CLICK"]
+        self.assertEqual(len(clicks),4)
+        self.assertEqual([kind for _,kind in clicks],["action","commit","action","commit"])
+
+    def test_checks_disabled_and_replaced_panel_before_dispatch(self):
+        w=TableCommandProbe()
+        observed=w.capture({"view":"elements"})
+        w.disabled.add("ToolsFill")
+        self.assertFalse(self.click(w,observed,"ToolsFill")["action_dispatched"])
+        disabled=next(item for item in w.capture({"view":"elements"})["elements"] if item["name"]=="ToolsFill")
+        self.assertIs(disabled["enabled"],False)
+        self.assertEqual(disabled["potential_actions"],[])
+        w.disabled.clear()
+        w.panel_handle="replacement"
+        self.assertFalse(self.click(w,observed,"ToolsFill")["action_dispatched"])
+        w.panel_handle="panel-handle"
+        w.extra=[w.object(w.form_key,"Button","ToolsFill")]
+        self.assertFalse(self.click(w,observed,"ToolsFill")["action_dispatched"])
+        w.foreign_panel=True
+        w.extra=[]
+        self.assertFalse(self.click(w,observed,"ToolsFill")["action_dispatched"])
+        self.assertFalse(any(call[0]=="CLICK" for call in w.calls))
+
+    def batch_command(self, worker, observed):
+        return worker.handle({
+            "operation": "batch", "action": "batch", "snapshot_id": observed["snapshot_id"],
+            "expected_window": "Card", "expected_form": worker.form_name,
+            "steps": [{"action": "command", "element": "ToolsFill",
+                       "expected_window": "Card", "expected_form": worker.form_name}],
+        })
+
+    def test_wait_elements_and_batch_command_use_the_active_panel(self):
+        w = TableCommandProbe()
+        observed = w.capture({"view": "elements"})
+        state = w.wait_capture({"view": "windows"}, expect={"elements": {"ToolsFill": {"enabled": True}}}, timeout_ms=0)
+        self.assertTrue(state["wait"]["satisfied"])
+        self.assertNotIn("elements", state)
+        result = self.batch_command(w, observed)
+        self.assertTrue(result["success"])
+        self.assertTrue(result["action_dispatched"])
+        clicks = [c for c in w.calls if c[0] == "CLICK"]
+        self.assertEqual([c[2] for c in clicks], ["action", "commit"])
+        self.assertTrue(all(c[1].endswith(".CommandPanel.Button[ToolsFill]") for c in clicks))
+
+    def test_wait_preserves_the_table_view_and_uses_effective_enabled_state(self):
+        for parent, button, effective in [(True, True, True), (False, True, False),
+                                          (None, True, None), (None, False, False)]:
+            with self.subTest(parent=parent, button=button):
+                w = TableCommandProbe()
+                w.tools_table_enabled = parent
+                if not button:
+                    w.disabled.add("ToolsFill")
+                visible = w.capture({"view": "elements"})
+                observed = next(x for x in visible["elements"] if x["name"] == "ToolsFill")
+                self.assertIs(observed["enabled"], effective)
+                for expected in (True, False):
+                    with patch.object(module.TableEngine, "describe", return_value={"scope": "column_inventory"}):
+                        result = w.wait_capture({"view": "table", "table": "Tools"},
+                            expect={"elements": {"ToolsFill": {"enabled": expected}}}, timeout_ms=0)
+                    self.assertIs(result["wait"]["satisfied"], expected is effective)
+                    self.assertEqual(result["scope"], "table_columns")
+
+    def test_batch_never_retargets_named_table_command_to_an_ordinary_button(self):
+        for active in ("Tools", "Related"):
+            with self.subTest(active=active):
+                w = TableCommandProbe()
+                observed = w.capture({"view": "elements"})
+                w.extra = [w.object(w.form_key, "Button", "ToolsFill")]
+                w.active = active
+                result = self.batch_command(w, observed)
+                self.assertFalse(result["success"])
+                self.assertFalse(result["action_dispatched"])
+                self.assertFalse(any(c[0] == "CLICK" for c in w.calls))
+
+    def test_last_form_check_cannot_dispatch_after_same_form_page_change(self):
+        w = TableCommandProbe()
+        observed = w.capture({"view": "elements"})
+        w.switch_on_form_read = w.form_calls + 2
+        result = self.click(w, observed, "ToolsFill")
+        self.assertEqual(w.active, "Related")
+        self.assertFalse(result["success"])
+        self.assertFalse(result["action_dispatched"])
+        self.assertFalse(result["outcome_unknown"])
+        self.assertFalse(any(c[0] == "CLICK" for c in w.calls))
+
+    def change_context_on_second_panel_read(self, worker, *, page_only):
+        original = worker.send
+        panel_reads = 0
+
+        def send(guid, *args, **kwargs):
+            nonlocal panel_reads
+            if guid == "GET_COMMAND_BAR":
+                panel_reads += 1
+                if panel_reads == 2:
+                    if page_only:
+                        worker.active = "Related"
+                    else:
+                        worker.window = "SecondaryFrame[other]"
+            # Old handles stay readable even when the active context changes.
+            return original(guid, *args, **kwargs)
+
+        worker.send = send
+
+    def test_late_panel_read_cannot_dispatch_after_context_changes(self):
+        for page_only in (False, True):
+            with self.subTest(page_only=page_only):
+                worker = TableCommandProbe()
+                observed = worker.capture({"view": "elements"})
+                worker.calls.clear()
+                self.change_context_on_second_panel_read(worker, page_only=page_only)
+                result = self.click(worker, observed, "ToolsFill")
+                self.assertFalse(result["success"])
+                self.assertFalse(result["action_dispatched"])
+                self.assertFalse(result["outcome_unknown"])
+                scans = [call for call in worker.calls
+                         if call[:2] == ("GET_CHILD_OBJECTS", worker.form_key)]
+                self.assertEqual(len(scans), 2)
+                self.assertFalse(any(call[0] == "CLICK" for call in worker.calls))
+
+    def test_late_panel_read_cannot_satisfy_wait_after_context_changes(self):
+        for page_only in (False, True):
+            with self.subTest(page_only=page_only):
+                worker = TableCommandProbe()
+                self.change_context_on_second_panel_read(worker, page_only=page_only)
+                result = worker.wait_capture({"view": "windows"},
+                    expect={"elements": {"ToolsFill": {"enabled": True}}}, timeout_ms=0)
+                self.assertFalse(result["wait"]["satisfied"])
+                self.assertEqual(result["state"], "condition_timeout")
+                self.assertFalse(result["action_dispatched"])
+                scans = [call for call in worker.calls
+                         if call[:2] == ("GET_CHILD_OBJECTS", worker.form_key)]
+                self.assertEqual(len(scans), 2)
+
+    def test_table_command_lost_reply_is_not_replayed(self):
+        w=TableCommandProbe()
+        observed=w.capture({"view":"elements"})
+        w.lose_commit=True
+        result=self.click(w,observed,"ToolsFill")
+        self.assertTrue(result["outcome_unknown"])
+        self.assertTrue(result["mutation_blocked"])
+        self.assertFalse(self.click(w,observed,"ToolsFill")["action_dispatched"])
+        self.assertEqual([call[2] for call in w.calls if call[0]=="CLICK"],["action","commit"])
+
+
 class NotSent(TimeoutError): pass
 class CompleteNegative(RuntimeError): pass
 class WireProbe(module.Worker):
