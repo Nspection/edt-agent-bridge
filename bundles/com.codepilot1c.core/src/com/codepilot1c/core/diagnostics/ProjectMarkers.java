@@ -2,7 +2,9 @@
 package com.codepilot1c.core.diagnostics;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.NoSuchElementException;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -11,13 +13,17 @@ import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
+import org.osgi.framework.FrameworkUtil;
 import com._1c.g5.v8.dt.validation.marker.IExtraInfoMap;
 import com._1c.g5.v8.dt.validation.marker.IMarkerManager;
 import com._1c.g5.v8.dt.validation.marker.Marker;
 import com._1c.g5.v8.dt.validation.marker.MarkerFilter;
 import com._1c.g5.v8.dt.validation.marker.MarkerSeverity;
 import com._1c.g5.v8.dt.validation.marker.StandardExtraInfo;
+import com._1c.g5.v8.dt.validation.marker.v2.IMarkerManagerV2;
 import com.codepilot1c.core.internal.VibeCorePlugin;
+import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
+import com.e1c.g5.v8.dt.check.settings.IssueType;
 
 /**
  * Single source of EDT problems for Bridge tools and MCP resources.
@@ -53,6 +59,77 @@ public final class ProjectMarkers {
     public record Problem(String projectRelativePath, String fullPath, int line, int severity,
             String severityName, String nativeSeverity, String message, String checkId, String contributorId,
             String markerType, String source) {}
+
+    public record ConfigurationProblem(Problem problem, String object, String location, IssueType category,
+            String checkCode, String sourceDiagnosticId) {}
+
+    /**
+     * Reads the same unfiltered project marker stream as EDT's configuration problems export.
+     * The V2 reader sees committed markers without asking the legacy manager to commit pending work.
+     */
+    public static List<ConfigurationProblem> readConfigurationProblems(IProject project) {
+        try {
+            return readConfigurationStore(project);
+        } catch (LinkageError unavailable) {
+            throw new IllegalStateException("EDT configuration problems reader is unavailable", unavailable);
+        }
+    }
+
+    private static List<ConfigurationProblem> readConfigurationStore(IProject project) {
+        var context = FrameworkUtil.getBundle(ProjectMarkers.class).getBundleContext();
+        var reference = context.getServiceReference(IMarkerManagerV2.class);
+        var manager = reference == null ? null : context.getService(reference);
+        if (manager == null) throw new IllegalStateException("EDT configuration problems reader is unavailable");
+        try {
+            var repository = VibeCorePlugin.getDefault().getCheckRepository();
+            if (repository == null) throw new IllegalStateException("EDT check repository is unavailable");
+            var checks = new HashMap<String, CheckLabels>();
+            try (Stream<Marker> stream = manager.createReader(project).markers(MarkerFilter.createProjectFilter(project))) {
+                return stream.map(marker -> configurationProblem(marker, project, repository, checks)).toList();
+            }
+        } finally {
+            context.ungetService(reference);
+        }
+    }
+
+    record CheckLabels(String code, String contributor, IssueType type) {}
+
+    static ConfigurationProblem configurationProblem(Marker marker, IProject project,
+            ICheckRepository repository, Map<String, CheckLabels> checks) {
+        String rawId = marker.getCheckId();
+        CheckLabels labels = rawId == null || rawId.isEmpty() ? new CheckLabels(null, null, null)
+                : checks.computeIfAbsent(rawId, id -> checkLabels(repository, project, id));
+        MarkerSeverity markerSeverity = marker.getSeverity();
+        IssueType type = labels.type();
+        if (type == null) type = markerSeverity == MarkerSeverity.ERRORS ? IssueType.ERROR : IssueType.WARNING;
+        String location = marker.getLocation();
+        IExtraInfoMap extra = marker.getExtraInfo();
+        Problem problem = fromMarker(marker, project, labels.contributor(), extra, location,
+                java.util.Objects.toString(marker.getMessage(), ""), markerSeverity);
+        // Preserve EDT's project-local marker identifier (for example SU196) before the
+        // check repository resolves it to the displayed code. Model diagnostics may carry
+        // an original code in extra info even when no check UID was assigned.
+        String sourceId = problem.checkId();
+        if (sourceId == null && extra != null) {
+            String modelCode = extra.get(StandardExtraInfo.MODEL_CODE.getKey());
+            if (modelCode != null && !modelCode.isBlank()) sourceId = modelCode;
+        }
+        return new ConfigurationProblem(problem, marker.getObjectPresentation(), location, type, labels.code(),
+                sourceId);
+    }
+
+    private static CheckLabels checkLabels(ICheckRepository repository, IProject project, String id) {
+        var uid = repository.getUidForShortUid(id, project);
+        if (uid == null) return new CheckLabels(id, null, null);
+        IssueType type = null;
+        try {
+            var settings = repository.getSettings(uid, project);
+            if (settings != null) type = settings.getType();
+        } catch (NoSuchElementException missingSettings) {
+            // EDT falls back to the marker's issue type when active settings are unavailable.
+        }
+        return new CheckLabels(uid.getCheckId(), uid.getContributorId(), type);
+    }
 
     /** Reads problems of one project; empty list when the project is inaccessible. */
     public static List<Problem> readProject(IProject project) {
@@ -108,28 +185,33 @@ public final class ProjectMarkers {
         } catch (RuntimeException unavailable) {
             extra = null;
         }
-        String uri = extra == null ? "" : text(StandardExtraInfo.TEXT_URI_TO_PROBLEM.get(extra));
-        int line = extra == null ? -1 : intOr(extra, StandardExtraInfo.TEXT_LINE, -1);
         String location = "";
         try {
             location = text(marker.getLocation());
         } catch (RuntimeException unavailable) {
             // Markers created without a project have no location; the URI remains the primary source.
         }
-        if (line < 0) line = lineFromLocation(location);
-        String relative = relativePath(uri, project);
-        if (relative.isEmpty()) relative = relativeFromLocation(location, project);
         String checkId = text(marker.getCheckId());
-        MarkerSeverity severity = null;
+        MarkerSeverity severity;
         try {
             severity = marker.getSeverity();
         } catch (RuntimeException unavailable) {
             severity = null;
         }
-        String markerType = text(marker.getSourceType());
-        return problem(relative, project, line, severity == null ? IMarker.SEVERITY_INFO : fromRuntimeSeverity(severity),
-                severity == null ? null : severity.name(), message, checkId,
-                checkId.isEmpty() ? null : contributors.get(checkId), markerType, "marker_manager");
+        return fromMarker(marker, project, checkId.isEmpty() ? null : contributors.get(checkId), extra, location,
+                message, severity);
+    }
+
+    private static Problem fromMarker(Marker marker, IProject project, String contributor, IExtraInfoMap extra,
+            String location, String message, MarkerSeverity severity) {
+        String uri = extra == null ? "" : text(StandardExtraInfo.TEXT_URI_TO_PROBLEM.get(extra));
+        int line = extra == null ? -1 : intOr(extra, StandardExtraInfo.TEXT_LINE, -1);
+        if (line < 0) line = lineFromLocation(location);
+        String relative = relativePath(uri, project);
+        if (relative.isEmpty()) relative = relativeFromLocation(location, project);
+        return problem(relative, project, line, fromRuntimeSeverity(severity),
+                severity == null ? null : severity.name(), message, text(marker.getCheckId()), contributor,
+                text(marker.getSourceType()), "marker_manager");
     }
 
     /** Eclipse resource fallback: the legacy subset, used only when the DT store is unavailable. */

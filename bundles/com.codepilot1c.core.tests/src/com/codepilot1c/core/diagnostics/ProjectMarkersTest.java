@@ -3,7 +3,10 @@ package com.codepilot1c.core.diagnostics;
 
 import static org.junit.Assert.*;
 
+import java.lang.reflect.Proxy;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.Map;
 import org.eclipse.core.resources.IMarker;
 import org.junit.Test;
@@ -11,6 +14,10 @@ import com._1c.g5.v8.dt.validation.marker.IExtraInfoMap;
 import com._1c.g5.v8.dt.validation.marker.Marker;
 import com._1c.g5.v8.dt.validation.marker.MarkerSeverity;
 import com._1c.g5.v8.dt.validation.marker.StandardExtraInfo;
+import com.e1c.g5.v8.dt.check.settings.CheckUid;
+import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
+import com.e1c.g5.v8.dt.check.settings.ICheckSettings;
+import com.e1c.g5.v8.dt.check.settings.IssueType;
 
 /**
  * Mapping rules of the shared problem adapter (issue #143 review defect D1). The live wiring with
@@ -30,6 +37,16 @@ public class ProjectMarkersTest {
         @Override
         public IExtraInfoMap getExtraInfo() {
             return extra;
+        }
+
+        @Override
+        public String getLocation() {
+            return "Module.bsl:5";
+        }
+
+        @Override
+        public String getObjectPresentation() {
+            return "Common module Example";
         }
 
         @Override
@@ -102,9 +119,58 @@ public class ProjectMarkersTest {
         assertNotNull(problem);
         assertNull(problem.checkId());
         assertNull(problem.contributorId());
-        assertEquals(-1, problem.line());
+        assertEquals(5, problem.line());
         assertEquals(IMarker.SEVERITY_WARNING, problem.severity());
         assertEquals("MINOR", problem.nativeSeverity());
+    }
+
+    @Test public void resolvesCheckPresentationAndSourceCodeIndependently() {
+        Info info = new Info();
+        TestMarker marker = new TestMarker(info);
+        marker.setCheckId("SU196");
+        marker.setMessage(" Query diagnostic ");
+        marker.setSeverity(MarkerSeverity.MAJOR);
+        var settings = (ICheckSettings) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] { ICheckSettings.class }, (proxy, method, args) -> {
+                    assertEquals("getType", method.getName());
+                    return IssueType.ERROR;
+                });
+        var reads = new AtomicInteger();
+        var repository = (ICheckRepository) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] { ICheckRepository.class }, (proxy, method, args) -> switch (method.getName()) {
+                    case "getUidForShortUid" -> {
+                        assertEquals("SU196", args[0]);
+                        reads.incrementAndGet();
+                        yield new CheckUid("displayed-check-code", "test.contributor");
+                    }
+                    case "getSettings" -> settings;
+                    default -> throw new AssertionError(method);
+                });
+        var cache = new HashMap<String, ProjectMarkers.CheckLabels>();
+        var problem = ProjectMarkers.configurationProblem(marker, null, repository, cache);
+        assertEquals("displayed-check-code", problem.checkCode());
+        assertEquals("SU196", problem.problem().checkId());
+        assertEquals("SU196", problem.sourceDiagnosticId());
+        assertEquals("test.contributor", problem.problem().contributorId());
+        assertEquals(IssueType.ERROR, problem.category());
+        assertEquals(IMarker.SEVERITY_ERROR, problem.problem().severity());
+        assertEquals("MAJOR", problem.problem().nativeSeverity());
+        assertEquals(" Query diagnostic ", problem.problem().message());
+        assertEquals("Common module Example", problem.object());
+        assertEquals("Module.bsl:5", problem.location());
+        assertEquals(problem, ProjectMarkers.configurationProblem(marker, null, repository, cache));
+        assertEquals(1, reads.get());
+    }
+
+    @Test public void preservesConfigurationMarkerWithoutAnAssignedCheckCodeOrMessage() {
+        var marker = new TestMarker(new Info());
+        marker.setMessage("");
+        marker.setSeverity(MarkerSeverity.ERRORS);
+        var problem = ProjectMarkers.configurationProblem(marker, null, null, new HashMap<>());
+        assertNull(problem.checkCode());
+        assertNull(problem.sourceDiagnosticId());
+        assertEquals("", problem.problem().message());
+        assertEquals(IssueType.ERROR, problem.category());
     }
 
     @Test public void skipsMarkersWithoutMessage() {
