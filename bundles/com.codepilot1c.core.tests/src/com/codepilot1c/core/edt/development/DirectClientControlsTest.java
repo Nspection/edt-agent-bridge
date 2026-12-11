@@ -17,4 +17,36 @@ public class DirectClientControlsTest {
   action.put("x",40);
   assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(action));
  }
+
+ @Test public void exactObservationPathsRequireDistinctTerminalsAndLiveOrdinaryView(){
+  var paths=List.of(List.of("Root","Code"),List.of("Contacts"));
+  var request=new LinkedHashMap<String,Object>(Map.of("view","values","element_paths",paths,"fields",List.of("Code")));
+  DirectTestClientService.validateObservationPaths(request);
+  request.put("fields",List.of("Unknown"));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateObservationPaths(request));
+  request.put("fields",List.of("Code"));
+  request.put("element_paths",List.of(List.of("Root","Code"),List.of("AnotherGroup","Code")));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateObservationPaths(request));
+  request.put("element_paths",paths);
+  request.put("snapshot_id","saved");
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateObservationPaths(request));
+  request.remove("snapshot_id");
+  request.put("view","windows");
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateObservationPaths(request));
+ }
+
+ @Test public void resultingFormIsValidatedBeforeDispatch(){
+  var command=action("command");
+  command.put("expect",Map.of("form","Fixture.Contacts"));
+  DirectTestClientService.validateAction(command);
+  for(Object bad:List.of("",42,"a".repeat(1025))){
+   command.put("expect",Map.of("form",bad));
+   assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(command));
+  }
+  var wait=action("wait");
+  wait.remove("element");
+  wait.put("expected_form","Fixture.Card");
+  wait.put("expect",Map.of("form","Fixture.Contacts"));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(wait));
+ }
 }
