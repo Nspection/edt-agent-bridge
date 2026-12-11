@@ -17,4 +17,65 @@ public class DirectClientControlsTest {
   action.put("x",40);
   assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(action));
  }
+
+ @Test public void exactObservationPathsRequireDistinctTerminalsAndLiveOrdinaryView(){
+  var paths=List.of(List.of("Root","Code"),List.of("Contacts"));
+  var request=new LinkedHashMap<String,Object>(Map.of("view","values","element_paths",paths,"fields",List.of("Code")));
+  DirectTestClientService.validateObservationPaths(request);
+  request.put("fields",List.of("Unknown"));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateObservationPaths(request));
+  request.put("fields",List.of("Code"));
+  request.put("element_paths",List.of(List.of("Root","Code"),List.of("AnotherGroup","Code")));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateObservationPaths(request));
+  request.put("element_paths",paths);
+  request.put("snapshot_id","saved");
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateObservationPaths(request));
+  request.remove("snapshot_id");
+  request.put("view","windows");
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateObservationPaths(request));
+ }
+
+ @Test public void resultingFormIsValidatedBeforeDispatch(){
+  var command=action("command");
+  command.put("expect",Map.of("form","Fixture.Contacts"));
+  DirectTestClientService.validateAction(command);
+  for(Object bad:List.of("",42,"a".repeat(1025))){
+   command.put("expect",Map.of("form",bad));
+   assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(command));
+  }
+  var wait=action("wait");
+  wait.remove("element");
+  wait.put("expected_form","Fixture.Card");
+  wait.put("expect",Map.of("form","Fixture.Contacts"));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(wait));
+  var choice=action("open_choice_form");
+  choice.put("expected_form","Fixture.Card");
+  choice.put("target_form","Fixture.Choice");
+  choice.put("expect",Map.of("form","Fixture.Contacts"));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(choice));
+  var viewport=new LinkedHashMap<String,Object>(Map.of("action","table_reveal_column",
+          "snapshot_id","owned","expected_window","Card","expected_form","Fixture.Card","table","Lines","column","Code"));
+  DirectTestClientService.validateAction(viewport);
+  viewport.put("expect",Map.of("form","Fixture.Contacts"));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(viewport));
+ }
+
+ @Test public void windowOnlyResultOffersAnExecutableControlReadIncludingInSummary(){
+  var observed=new LinkedHashMap<String,Object>(Map.of("success",true,"scope","active_window","transport_state","usable"));
+  DirectTestClientService.describeElementObservation(observed,"owned-client",Map.of());
+  var next=Map.of("tool","edt.status","arguments",Map.of("op","edt_form_state","args",
+          Map.of("transport","testclient","client_id","owned-client","view","elements")));
+  assertEquals(next,observed.get("next_call"));
+  String group=com.codepilot1c.core.mcp.host.McpCompactSurface.group(Map.of("name","edt_form_state",
+          "annotations",Map.of("readOnlyHint",true)));
+  assertEquals("edt."+group,next.get("tool"));
+  var summary=DirectTestClientService.present(observed,Map.of("response_mode","summary","action","open"),"original");
+  assertEquals(next,summary.get("next_call"));
+  assertEquals("active_window",summary.get("scope"));
+  var rejected=new LinkedHashMap<String,Object>(Map.of("success",false,"action_dispatched",false,
+          "reason","element_snapshot_required","transport_state","usable"));
+  DirectTestClientService.describeElementObservation(rejected,"owned-client",Map.of("table","Lines"));
+  assertEquals(Map.of("tool","edt.status","arguments",Map.of("op","edt_form_state","args",
+          Map.of("transport","testclient","client_id","owned-client","view","table","table","Lines"))),rejected.get("next_call"));
+ }
 }

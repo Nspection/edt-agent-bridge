@@ -436,7 +436,7 @@ public final class DirectTestClientService {
     }
     public Map<String,Object> observe(Map<String,Object> args)throws Exception {
         String id=required(args,"client_id");var state=load(id);if(!"running".equals(state.get("state")))throw new IllegalStateException("Direct client is not running");verifyTarget(state);
-        var payload=new LinkedHashMap<>(args);payload.remove("transport");payload.remove("client_id");if(!Set.of("view","fields","snapshot_id","table","columns","wait_timeout_ms","operation_timeout_s","first_rpc_timeout_s").containsAll(payload.keySet()))throw new IllegalArgumentException("Direct observation accepts only view/fields/snapshot_id/table/columns/wait_timeout_ms/operation_timeout_s; max_depth/group/only_visible/endpoint/delta/pagination are Vanessa options");if("table".equals(payload.get("view"))){required(payload,"table");if(payload.containsKey("columns"))validateColumns(payload.get("columns"));}else if(payload.containsKey("table")||payload.containsKey("columns"))throw new IllegalArgumentException("table/columns require view=table");DirectClientTiming.validate(payload);if(payload.containsKey("wait_timeout_ms")||payload.containsKey("first_rpc_timeout_s")){if(payload.containsKey("snapshot_id"))throw new IllegalArgumentException("Saved details do not wait");}payload.put("operation",payload.containsKey("snapshot_id")?"details":"observe");DirectClientTransport.validatePayload(payload);
+        var payload=new LinkedHashMap<>(args);payload.remove("transport");payload.remove("client_id");if(!Set.of("view","fields","element_paths","snapshot_id","table","columns","wait_timeout_ms","operation_timeout_s","first_rpc_timeout_s").containsAll(payload.keySet()))throw new IllegalArgumentException("Direct observation accepts only view/fields/element_paths/snapshot_id/table/columns/wait_timeout_ms/operation_timeout_s; max_depth/group/only_visible/endpoint/delta/pagination are Vanessa options");if("table".equals(payload.get("view"))){required(payload,"table");if(payload.containsKey("columns"))validateColumns(payload.get("columns"));}else if(payload.containsKey("table")||payload.containsKey("columns"))throw new IllegalArgumentException("table/columns require view=table");if(payload.containsKey("element_paths"))validateObservationPaths(payload);DirectClientTiming.validate(payload);if(payload.containsKey("wait_timeout_ms")||payload.containsKey("first_rpc_timeout_s")){if(payload.containsKey("snapshot_id"))throw new IllegalArgumentException("Saved details do not wait");}payload.put("operation",payload.containsKey("snapshot_id")?"details":"observe");DirectClientTransport.validatePayload(payload);
         boolean live="observe".equals(payload.get("operation"));
         Map<String,Object> evidence;
         var began=Instant.now();
@@ -454,9 +454,25 @@ public final class DirectTestClientService {
             DirectClientTransport.describeRecovery(result,id);
             result.put("message","No response bytes arrived for the GET_ACTIVE_WINDOW read before its deadline. Application-side cause is not established. Inspect client status before restarting the owned client.");
         }
+        describeElementObservation(result,id,payload);
         try{noteFailure(id,result,null);}catch(Exception diagnosticUnavailable){/* The actual observation remains authoritative. */}
         result.put("client_id",id);result.put("live_client_binding_verified",true);return result;
     }
+    static void describeElementObservation(Map<String,Object> result,String clientId,Map<String,Object> request) {
+        if (result.containsKey("next_call") || !"usable".equals(result.get("transport_state"))) return;
+        boolean windowOnly = Boolean.TRUE.equals(result.get("success")) && "active_window".equals(result.get("scope"));
+        boolean missingTarget = "element_snapshot_required".equals(result.get("reason"))
+                && Boolean.FALSE.equals(result.get("action_dispatched"));
+        if (!windowOnly && !missingTarget) return;
+        var args = new LinkedHashMap<String,Object>(Map.of("transport","testclient","client_id",clientId,"view","elements"));
+        if (missingTarget && request.get("table") instanceof String table) {
+            args.put("view","table");
+            args.put("table",table);
+        }
+        result.put("next_call",Map.of("tool","edt.status","arguments",Map.of("op","edt_form_state","args",args)));
+        result.put("scope_note","An active_window snapshot proves window and form identity. Read controls before acting. For large ordinary forms pass the exact root-relative element_paths you need to the elements read.");
+    }
+
     private void noteFailure(String id,Map<String,Object> result,String operation)throws Exception {
         if(Boolean.TRUE.equals(result.get("success"))||!result.containsKey("diagnostics"))return;
         synchronized(lock(id)){var fresh=load(id);if(Boolean.TRUE.equals(fresh.get("cleaned")))return;var failure=new LinkedHashMap<String,Object>();for(String key:List.of("state","reason","stage","failed_step_index","transport_state","execution_state","action_dispatched","outcome_unknown","diagnostics","observation_evidence","next_call"))if(result.containsKey(key))failure.put(key,result.get(key));failure.put("recorded_at",Instant.now().toString());failure.put("historical",true);if(operation!=null)failure.put("operation_id",operation);fresh.put("last_failure",failure);saveDiagnostic(id,fresh);}
@@ -568,6 +584,7 @@ public final class DirectTestClientService {
                 try{result=pipe(id).call(wirePayload);}catch(Exception unavailable){result=DirectClientTransport.failure(unavailable,true);}
                 if(!dialog&&Boolean.TRUE.equals(result.get("dialog_available")))result.put("next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_test_client","args",Map.of("action","dialog_inspect","client_id",id,"blocking_operation_id",operation))));
                 DirectClientTransport.describeRecovery(result,id);
+                describeElementObservation(result,id,payload);
                 var primary=result;
                 java.util.concurrent.Callable<Map<String,Object>> optionalCapture="menu_open".equals(payload.get("action"))&&!Boolean.FALSE.equals(payload.get("capture"))&&Boolean.TRUE.equals(primary.get("success"))
                     ?()->NativeUiCapture.observe(state,primary,()->{verifyTarget(load(id));return pipe(id).call(Map.of("operation","observe","view","menu","operation_timeout_s",30));}):null;
@@ -701,6 +718,24 @@ public final class DirectTestClientService {
         }
         if(args.keySet().stream().anyMatch(k->Set.of("element","value","navigation_link","steps","position","date").contains(k)))throw new IllegalArgumentException("Field does not apply to table action");
     }
+    static void validateObservationPaths(Map<String,Object> args) {
+        Object view = args.getOrDefault("view", "elements");
+        if (!("elements".equals(view) || "values".equals(view)) || args.containsKey("snapshot_id"))
+            throw new IllegalArgumentException("element_paths requires a live view=elements or view=values");
+        if (!(args.get("element_paths") instanceof List<?> paths) || paths.isEmpty() || paths.size() > 16)
+            throw new IllegalArgumentException("element_paths requires 1..16 exact paths");
+        var terminals = new HashSet<>();
+        for (Object value : paths) {
+            if (!(value instanceof List<?> path) || path.isEmpty() || path.size() > 10
+                    || path.stream().anyMatch(part -> !(part instanceof String name) || name.isBlank() || name.length() > 128))
+                throw new IllegalArgumentException("Each element path requires 1..10 exact names");
+            if (!terminals.add(path.get(path.size() - 1)))
+                throw new IllegalArgumentException("element_paths requires distinct terminal names");
+        }
+        if (args.containsKey("fields") && (!(args.get("fields") instanceof List<?> fields) || !terminals.containsAll(fields)))
+            throw new IllegalArgumentException("Each requested field requires an exact element path");
+    }
+
     public static void validateAction(Map<String,Object> args){
         if(JSON.toJson(args).getBytes(StandardCharsets.UTF_8).length>128*1024)throw new IllegalArgumentException("Action exceeds 128 KiB");
         var allowed=new HashSet<>(Set.of("action","expected_window","expected_form","snapshot_id","element","value","navigation_link","expect","steps","wait_timeout_ms","operation_timeout_s","first_rpc_timeout_s","response_mode","position","date","ui_backend","return_form","capture"));allowed.addAll(TABLE_FIELDS);allowed.addAll(VIEWPORT_FIELDS);
@@ -765,13 +800,13 @@ public final class DirectTestClientService {
             if(!(e.get("elements") instanceof Map<?,?> elements)||elements.isEmpty()||elements.size()>16)throw new IllegalArgumentException("expect.elements requires 1..16 exact names");
             for(var entry:elements.entrySet())if(!(entry.getKey() instanceof String name)||name.isBlank()||name.length()>128||!(entry.getValue() instanceof Map<?,?> states)||states.isEmpty()||!Set.of("visible","enabled","readonly").containsAll(states.keySet())||states.values().stream().anyMatch(v->!(v instanceof Boolean)))throw new IllegalArgumentException("Element conditions require exact boolean visible/enabled/readonly states");
         }
-        if(args.containsKey("expect")){if(!(args.get("expect") instanceof Map<?,?> expected)||!Set.of("window","fields","elements").containsAll(expected.keySet())||expected.isEmpty())throw new IllegalArgumentException("Invalid expect");if(expected.containsKey("window")&&!(expected.get("window") instanceof String))throw new IllegalArgumentException("Expected window must be text");if(expected.containsKey("fields")){if(!(expected.get("fields") instanceof Map<?,?> fields)||fields.isEmpty()||fields.size()>16||fields.entrySet().stream().anyMatch(e->!(e.getKey() instanceof String)||!(e.getValue() instanceof String)))throw new IllegalArgumentException("Expected fields must be 1..16 exact text values");}}
+        if(args.containsKey("expect")){if(!(args.get("expect") instanceof Map<?,?> expected)||!Set.of("window","form","fields","elements").containsAll(expected.keySet())||expected.isEmpty())throw new IllegalArgumentException("Invalid expect");if(expected.containsKey("window")&&!(expected.get("window") instanceof String))throw new IllegalArgumentException("Expected window must be text");if(expected.containsKey("form")){if(!(expected.get("form") instanceof String target)||target.isBlank()||target.length()>1024)throw new IllegalArgumentException("Expected result form requires an exact name");if("wait".equals(action)&&args.containsKey("expected_form")&&!target.equals(args.get("expected_form")))throw new IllegalArgumentException("Wait form conditions conflict");if("table_open".equals(action)&&!target.equals(args.get("target_form")))throw new IllegalArgumentException("Table open form conditions conflict");}if(expected.containsKey("fields")){if(!(expected.get("fields") instanceof Map<?,?> fields)||fields.isEmpty()||fields.size()>16||fields.entrySet().stream().anyMatch(e->!(e.getKey() instanceof String)||!(e.getValue() instanceof String)))throw new IllegalArgumentException("Expected fields must be 1..16 exact text values");}}
     }
     static Map<String,Object> correlatedResult(Map<String,Object> full,Map<String,Object> request,String operation){var out=new LinkedHashMap<>(present(full,request,operation));out.put("operation_id",operation);return out;}
     static Map<String,Object> present(Map<String,Object> full,Map<String,Object> request,String operation){
         if(!"summary".equals(request.get("response_mode")))return full;
         var out=new LinkedHashMap<String,Object>();
-        for(String key:List.of("success","state","outcome_unknown","action_dispatched","postcondition_verified","message","reason","recovery","help_text","element","stage","failed_step_index","wait","transport_state","execution_state","action_dispatch_state","retry_safe","diagnostics","mutation_blocked","payload_truncated","execution_success","original_state","dialog_available","next_call","ui_backend","native_capture","native_dialog_close","viewport"))if(full.containsKey(key))out.put(key,full.get(key));
+        for(String key:List.of("success","state","outcome_unknown","action_dispatched","postcondition_verified","message","reason","recovery","help_text","element","stage","failed_step_index","wait","transport_state","execution_state","action_dispatch_state","retry_safe","diagnostics","mutation_blocked","payload_truncated","execution_success","original_state","dialog_available","next_call","scope","scope_note","ui_backend","native_capture","native_dialog_close","viewport"))if(full.containsKey(key))out.put(key,full.get(key));
         out.put("operation_id",operation);out.put("details_tool","edt_test_client");out.put("details_action","result");
         Object results=full.get("results");var steps=new ArrayList<Map<String,Object>>();
         List<?> entries="batch".equals(request.get("action"))?(results instanceof List<?> list?list:List.of()):List.of(full);

@@ -36,6 +36,191 @@ class Fake(module.Worker):
     def capture(self, request):
         return {"success": True, "window": {"title": self.title}, "values": {}}
 
+class LargeFormProbe(module.Worker):
+    def __init__(self):
+        super().__init__()
+        self.client = types.SimpleNamespace()
+        self.guids = types.SimpleNamespace(GET_CHILD_OBJECTS="children", EXECUTE_COMMAND="open",
+                CLICK="click", CURRENT_VISIBLE="visible", CURRENT_ENABLE="enabled",
+                GET_CURRENT_PAGE="current_page")
+        self.wire = types.SimpleNamespace(mk_command=lambda x: x, decode_bool=lambda x: x,
+                decode_collection=lambda value, parent: value)
+        self.screen = "Start"
+        self.form_key = "window.ManagedForm[card]"
+        self.calls, self.effects = [], []
+        self.button_handle = "contacts-button"
+        self.active_page = True
+        self.button_enabled = True
+        self.ambiguous = False
+        self.wrong_dialog = False
+
+    def form(self):
+        if self.screen != "Card":
+            return {"key": self.screen}, {"handle": self.screen, "key": self.screen}, {
+                "title": self.screen, "form_name": "Fixture." + self.screen}
+        return {"key": "window"}, {"handle": "card", "key": self.form_key}, {
+            "title": "Card", "form_name": "Fixture.Card"}
+
+    def identity(self):
+        pass
+
+    def item(self, name, cls, kind=None, handle=None):
+        return {"key": f"{self.form_key}.{cls}[{name}]", "name": name, "handle": handle or name,
+                "class": cls, "type": kind}
+
+    def collection(self, guid, parent, middle=None):
+        self.calls.append(parent)
+        if parent == self.form_key:
+            return [self.item("Tabs", "Group", "Pages")] + [
+                self.item(f"Filler{n}", "EditField", "InputField") for n in range(230)]
+        if parent.endswith("[Tabs]"):
+            return [self.item("Main", "Group", "Page"), self.item("Other", "Group", "Page")]
+        if parent.endswith("[Main]"):
+            items = [self.item("ProbeField", "EditField", "InputField"),
+                     self.item("LaunchContacts", "Button", "UsualButton", self.button_handle)]
+            if self.ambiguous:
+                items.append(self.item("LaunchContacts", "Button", "UsualButton", "duplicate"))
+            return items
+        return []
+
+    def value(self, item):
+        return "owned-value"
+
+    def send(self, guid, key=None, kind="read", middle=b"", handle=None):
+        if guid == "current_page":
+            return [self.item("Main" if self.active_page else "Other", "Group", "Page")]
+        if guid == "enabled":
+            return self.button_enabled
+        if guid == "visible":
+            return True
+        raise AssertionError(guid)
+
+    def mutate(self, guid, key, middle=b"", handle=None):
+        self.dispatched = True
+        self.effects.append((guid, key, handle))
+        self.screen = "Card" if guid == "open" else "Wrong" if self.wrong_dialog else "Contacts"
+
+
+class LargeFormContract(unittest.TestCase):
+    paths = [["Tabs", "Main", "ProbeField"], ["Tabs", "Main", "LaunchContacts"]]
+
+    def run_action(self, worker, observed, action, **args):
+        window = observed["window"]
+        return worker.handle(dict(operation="action", action=action, snapshot_id=observed["snapshot_id"],
+                                  expected_window=window["title"], expected_form=window["form_name"],
+                                  wait_timeout_ms=0, **args))
+
+    def test_opens_large_card_and_verifies_exact_contacts_form_without_full_tree(self):
+        worker = LargeFormProbe()
+        start = worker.capture({"view": "windows"})
+        opened = self.run_action(worker, start, "open", navigation_link="e1cib/app/Fixture",
+                                 expect={"form": "Fixture.Card"})
+        self.assertTrue(opened["postcondition_verified"])
+        self.assertEqual(worker.calls, [])
+        self.assertEqual(opened["scope"], "active_window")
+        broad = worker.handle({"operation": "observe", "view": "elements", "wait_timeout_ms": 0})
+        self.assertFalse(broad["success"])
+        self.assertFalse(broad["outcome_unknown"])
+        self.assertEqual(broad["transport_state"], "usable")
+        self.assertIn("exceeds 200", broad["message"])
+        worker.calls.clear()
+        selected = worker.capture({"view": "elements", "element_paths": self.paths, "fields": ["ProbeField"]})
+        self.assertEqual(selected["values"], {"ProbeField": "owned-value"})
+        self.assertEqual(selected["scope"], "exact_element_paths")
+        self.assertEqual([item["name"] for item in selected["elements"]], ["ProbeField", "LaunchContacts"])
+        self.assertEqual(len(worker.calls), 3)
+        worker.calls.clear()
+        result = self.run_action(worker, selected, "command", element="LaunchContacts",
+                                 expect={"form": "Fixture.Contacts"})
+        self.assertTrue(result["postcondition_verified"])
+        self.assertEqual(len(worker.calls), 3)
+        self.assertEqual([effect[0] for effect in worker.effects], ["open", "click"])
+
+    def test_scope_refuses_changed_ambiguous_inactive_or_disabled_target_before_dispatch(self):
+        for attribute, value in (("button_handle", "different"), ("ambiguous", True),
+                                 ("active_page", False), ("button_enabled", False)):
+            with self.subTest(attribute=attribute):
+                worker = LargeFormProbe()
+                worker.screen = "Card"
+                selected = worker.capture({"view": "elements", "element_paths": self.paths})
+                setattr(worker, attribute, value)
+                result = self.run_action(worker, selected, "command", element="LaunchContacts")
+                self.assertFalse(result["success"])
+                self.assertFalse(result["action_dispatched"])
+                self.assertFalse(result["outcome_unknown"])
+                self.assertEqual(result["transport_state"], "usable")
+                self.assertEqual(worker.effects, [])
+
+    def test_scoped_page_switch_during_final_form_read_refuses_before_dispatch(self):
+        worker = LargeFormProbe()
+        worker.screen = "Card"
+        selected = worker.capture({"view": "elements", "element_paths": self.paths})
+        original_form = worker.form
+        reads = 0
+        def switch_page():
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                # Keep the same window and form handles while the final identity read runs.
+                worker.active_page = False
+            return original_form()
+        with patch.object(worker, "form", side_effect=switch_page):
+            failed = self.run_action(worker, selected, "command", element="LaunchContacts")
+        self.assertFalse(failed["action_dispatched"])
+        self.assertFalse(failed["outcome_unknown"])
+        self.assertFalse(failed["mutation_blocked"])
+        self.assertEqual(failed["transport_state"], "usable")
+        self.assertIn("inactive page", failed["message"])
+        self.assertEqual(worker.effects, [])
+
+    def test_scope_advertises_only_actions_supported_by_that_snapshot(self):
+        worker = LargeFormProbe()
+        worker.screen = "Card"
+        selected = worker.capture({"view": "elements", "element_paths": self.paths + [["Tabs","Main"]]})
+        actions = {item["name"]: item["potential_actions"] for item in selected["elements"]}
+        self.assertEqual(actions, {"ProbeField": ["input"], "LaunchContacts": ["command"], "Main": []})
+        self.assertIn("tab", worker.public_element(worker.item("Main","Group","Page"))["potential_actions"])
+        failure = self.run_action(worker, selected, "activate", element="LaunchContacts")
+        self.assertFalse(failure["action_dispatched"])
+        self.assertEqual(failure["transport_state"], "usable")
+
+    def test_window_only_snapshot_and_scoped_value_assertion_are_rejected_before_effect(self):
+        worker = LargeFormProbe()
+        worker.screen = "Card"
+        window = worker.capture({"view": "windows"})
+        failed = self.run_action(worker, window, "command", element="LaunchContacts")
+        self.assertEqual(failed["reason"], "element_snapshot_required")
+        self.assertFalse(failed["action_dispatched"])
+        self.assertEqual(worker.calls, [])
+        failed = self.run_action(worker, window, "table_read", table="Lines", columns=["Code"])
+        self.assertEqual(failed["reason"], "element_snapshot_required")
+        self.assertEqual(worker.calls, [])
+        selected = worker.capture({"view": "values", "fields": ["ProbeField"], "element_paths": self.paths})
+        failed = self.run_action(worker, selected, "command", element="LaunchContacts",
+                                 expect={"fields": {"ProbeField": "old"}})
+        self.assertIn("window/form conditions", failed["message"])
+        self.assertFalse(failed["action_dispatched"])
+        self.assertFalse(failed["outcome_unknown"])
+        self.assertFalse(worker.mutations_blocked)
+        self.assertEqual(worker.effects, [])
+
+    def test_exact_target_mismatch_after_click_preserves_mutation_barrier(self):
+        worker = LargeFormProbe()
+        worker.screen = "Card"
+        selected = worker.capture({"view": "elements", "element_paths": self.paths})
+        worker.wrong_dialog = True
+        result = self.run_action(worker, selected, "command", element="LaunchContacts",
+                                 expect={"form": "Fixture.Contacts"})
+        self.assertFalse(result["success"])
+        self.assertTrue(result["action_dispatched"])
+        self.assertTrue(result["outcome_unknown"])
+        self.assertTrue(result["mutation_blocked"])
+        self.assertEqual(result["transport_state"], "usable")
+        self.assertEqual(worker.capture({"view": "windows"})["window"]["form_name"], "Fixture.Wrong")
+        self.assertFalse(self.run_action(worker, selected, "command", element="LaunchContacts")["action_dispatched"])
+        self.assertEqual(len(worker.effects), 1)
+
+
 class Contract(unittest.TestCase):
     def table_open(self, **args):
         return dict(operation="action",action="table_open",table="Rows",row_match={"Code":"B"},expected_window="Card",expected_form="Catalog.Items.Object",target_form="Catalog.Items.Target",snapshot_id="owned",wait_timeout_ms=0,**args)

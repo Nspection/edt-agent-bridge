@@ -85,7 +85,7 @@ class ControlEngine:
             parent = by_key.get(parent.get("parent"))
         return True
 
-    def ready(self, item, by_key, signature, editable=False):
+    def require_available(self, item, editable=False):
         for guid in (self.w.guids.CURRENT_VISIBLE, self.w.guids.CURRENT_ENABLE):
             flag = self.flag(guid, item)
             if flag is not True:
@@ -100,6 +100,9 @@ class ControlEngine:
                 if readonly is True:
                     error.control_unavailable = True
                 raise error
+
+    def ready(self, item, by_key, signature, editable=False):
+        self.require_available(item, editable)
         if not self.on_active_page(item, by_key):
             raise self.Rejected("Control belongs to an inactive page; activate its page first")
         self.guard(signature)
