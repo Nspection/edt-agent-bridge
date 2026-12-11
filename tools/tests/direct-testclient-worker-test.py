@@ -151,12 +151,50 @@ class LargeFormContract(unittest.TestCase):
                 self.assertEqual(result["transport_state"], "usable")
                 self.assertEqual(worker.effects, [])
 
+    def test_scoped_page_switch_during_final_form_read_refuses_before_dispatch(self):
+        worker = LargeFormProbe()
+        worker.screen = "Card"
+        selected = worker.capture({"view": "elements", "element_paths": self.paths})
+        original_form = worker.form
+        reads = 0
+        def switch_page():
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                # Keep the same window and form handles while the final identity read runs.
+                worker.active_page = False
+            return original_form()
+        with patch.object(worker, "form", side_effect=switch_page):
+            failed = self.run_action(worker, selected, "command", element="LaunchContacts")
+        self.assertFalse(failed["action_dispatched"])
+        self.assertFalse(failed["outcome_unknown"])
+        self.assertFalse(failed["mutation_blocked"])
+        self.assertEqual(failed["transport_state"], "usable")
+        self.assertIn("inactive page", failed["message"])
+        self.assertEqual(worker.effects, [])
+
+    def test_scope_advertises_only_actions_supported_by_that_snapshot(self):
+        worker = LargeFormProbe()
+        worker.screen = "Card"
+        selected = worker.capture({"view": "elements", "element_paths": self.paths + [["Tabs","Main"]]})
+        actions = {item["name"]: item["potential_actions"] for item in selected["elements"]}
+        self.assertEqual(actions, {"ProbeField": ["input"], "LaunchContacts": ["command"], "Main": []})
+        self.assertIn("tab", worker.public_element(worker.item("Main","Group","Page"))["potential_actions"])
+        failure = self.run_action(worker, selected, "activate", element="LaunchContacts")
+        self.assertFalse(failure["action_dispatched"])
+        self.assertEqual(failure["transport_state"], "usable")
+
     def test_window_only_snapshot_and_scoped_value_assertion_are_rejected_before_effect(self):
         worker = LargeFormProbe()
         worker.screen = "Card"
         window = worker.capture({"view": "windows"})
         failed = self.run_action(worker, window, "command", element="LaunchContacts")
-        self.assertIn("Observe the target", failed["message"])
+        self.assertEqual(failed["reason"], "element_snapshot_required")
+        self.assertFalse(failed["action_dispatched"])
+        self.assertEqual(worker.calls, [])
+        failed = self.run_action(worker, window, "table_read", table="Lines", columns=["Code"])
+        self.assertEqual(failed["reason"], "element_snapshot_required")
+        self.assertEqual(worker.calls, [])
         selected = worker.capture({"view": "values", "fields": ["ProbeField"], "element_paths": self.paths})
         failed = self.run_action(worker, selected, "command", element="LaunchContacts",
                                  expect={"fields": {"ProbeField": "old"}})

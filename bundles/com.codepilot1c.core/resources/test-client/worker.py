@@ -38,6 +38,10 @@ class Rejected(ValueError):
     pass
 
 
+class ElementSnapshotRequired(Rejected):
+    pass
+
+
 def port_owner(port):
     """TCP_TABLE_OWNER_PID_LISTENER, IPv4 loopback only; never accept another PID."""
     size = wintypes.ULONG(0)
@@ -301,6 +305,14 @@ class Worker:
     def path_identity(chain):
         return [(item["key"], item["handle"], item["class"], item.get("type")) for item in chain]
 
+    @staticmethod
+    def scoped_control_actions(item):
+        if item["class"] == "Button":
+            return ["command"]
+        if item["class"] == "EditField" and item.get("type") == "InputField":
+            return ["input"]
+        return []
+
     def scoped_action(self, request, snapshot, form, public, signature):
         if (not form or not public.get("form_name") or request.get("expected_form") != public["form_name"]
                 or snapshot["window"].get("form_name") != public["form_name"]):
@@ -311,17 +323,17 @@ class Worker:
         path, prior = selection
         _, chain = self.scoped_paths(form, [path])[path[-1]]
         item = chain[-1]
-        expected = "Button" if request["action"] == "command" else "EditField"
-        if item["class"] != expected or self.path_identity(chain) != self.path_identity(prior):
+        if request["action"] not in self.scoped_control_actions(item) or self.path_identity(chain) != self.path_identity(prior):
             raise Rejected("Exact element path, type or live identity changed since observation")
         engine = ControlEngine(self, Rejected)
-        engine.ready(item, {parent["key"]: parent for parent in chain}, signature[:2],
-                     editable=request["action"] == "input")
-        # Include the metadata name and visibility context in addition to the live window/form pair.
+        engine.require_available(item, editable=request["action"] == "input")
         window, current, active = self.form()
         if (window["key"], (current or {}).get("handle"), active["title"], active["form_name"]) != (
                 *signature, public["form_name"]):
             raise Rejected("Active form changed during exact element resolution")
+        # Page changes can leave the same form handle and title. No further read follows this guard.
+        if not engine.on_active_page(item, {ancestor["key"]: ancestor for ancestor in chain}):
+            raise Rejected("Control belongs to an inactive page; activate its page first")
         return item
 
     def table_commands(self, elements):
@@ -386,10 +398,11 @@ class Worker:
                     or not engine.on_active_page(table, by_key, selected_pages)):
                 raise error_type("Table command is no longer on the active page")
 
-    @staticmethod
-    def public_element(item):
+    def public_element(self, item, scoped=False):
         result = {key: item.get(key) for key in ("name", "title", "class", "type")}
-        if "table_command_scope" in item:
+        if scoped:
+            result["potential_actions"] = self.scoped_control_actions(item)
+        elif "table_command_scope" in item:
             result.update(table=item["table"], visible=item["visible"], enabled=item["enabled"],
                           potential_actions=["command"] if item["visible"] is True and item["enabled"] is True else [])
         else:
@@ -472,13 +485,13 @@ class Worker:
                   "live_state": True}
         if scoped is not None:
             result["scope"] = "exact_element_paths"
-        elif view == "windows" and not elements and not names:
+        elif view == "windows" and not names and not request.get("_observe_table_commands"):
             result["scope"] = "active_window"
         if table is not None:
             result["table"] = table
             result["scope"] = "table_columns" if table["scope"] == "column_inventory" else "current_table_row"
         if view == "elements":
-            result["elements"] = [self.public_element(item) for item in elements]
+            result["elements"] = [self.public_element(item, scoped is not None) for item in elements]
             if any(item.get("class") == "Group" and item.get("type") == "Popup" for item in elements):
                 result["popup_reveal_supported"] = False
                 result["popup_note"] = "Group/Popup has no supported reveal action. Do not use expand/collapse or execute a child command as a reveal substitute. Process snapshots can observe already open popup windows as separate PNGs."
@@ -645,9 +658,9 @@ class Worker:
                 scoped_item = self.scoped_action(request, snapshot, form, public, signature)
         elif scoped:
             raise Rejected("This action requires a different observation scope")
-        if (not batch and action in {"command", "input"} and not scoped
-                and snapshot.get("result", {}).get("scope") == "active_window"):
-            raise Rejected("Observe the target with view=elements or explicit element_paths before acting")
+        if (not batch and snapshot.get("result", {}).get("scope") == "active_window"
+                and action not in {"open", "close"} | WINDOW_ACTIONS):
+            raise ElementSnapshotRequired("Observe the target using the suggested read call before acting")
         self.stage = "dispatch"
         if action == "open_choice_form":
             target_form = request.get("target_form")
@@ -1036,12 +1049,15 @@ class Worker:
             any_action = self.dispatched or any(r.get("action_dispatched") for r in self.partial)
             state = ("outcome_unknown" if unknown else "operation_timeout" if local_expiry
                      else "operation_rejected" if protocol_rejection else "rejected" if logical else "transport_failed")
+            reason = ("choice_list_unavailable" if getattr(error, "choice_list_unavailable", False)
+                      else "element_snapshot_required" if isinstance(error, ElementSnapshotRequired)
+                      else type(error).__name__)
             return {"success": False, "outcome_unknown": unknown, "action_dispatched": any_action,
                     "execution_state": "not_proven" if unknown else "not_dispatched" if not any_action else "partial_completed",
                     "transport_state": "broken" if broken else "usable", "retry_safe": not any_action and not broken and not self.mutations_blocked,
                     "mutation_blocked": self.mutations_blocked,
                     "dialog_available": bool(getattr(self, "blocked_dialog", None)) and not self.blocked_dialog.get("answer_attempted", False) and not broken,
-                    "state": state, "reason": "choice_list_unavailable" if getattr(error, "choice_list_unavailable", False) else type(error).__name__,
+                    "state": state, "reason": reason,
                     "diagnostics": diagnostics,
                     "results": self.partial, "stage": self.stage, "failed_step_index": self.step_index,
                     "message": str(error)[:400] if logical else "Inspect original operation and diagnostics; no action was automatically replayed"}

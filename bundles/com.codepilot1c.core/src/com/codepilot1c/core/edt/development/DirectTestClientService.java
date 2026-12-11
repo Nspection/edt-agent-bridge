@@ -454,9 +454,25 @@ public final class DirectTestClientService {
             DirectClientTransport.describeRecovery(result,id);
             result.put("message","No response bytes arrived for the GET_ACTIVE_WINDOW read before its deadline. Application-side cause is not established. Inspect client status before restarting the owned client.");
         }
+        describeElementObservation(result,id,payload);
         try{noteFailure(id,result,null);}catch(Exception diagnosticUnavailable){/* The actual observation remains authoritative. */}
         result.put("client_id",id);result.put("live_client_binding_verified",true);return result;
     }
+    static void describeElementObservation(Map<String,Object> result,String clientId,Map<String,Object> request) {
+        if (result.containsKey("next_call") || !"usable".equals(result.get("transport_state"))) return;
+        boolean windowOnly = Boolean.TRUE.equals(result.get("success")) && "active_window".equals(result.get("scope"));
+        boolean missingTarget = "element_snapshot_required".equals(result.get("reason"))
+                && Boolean.FALSE.equals(result.get("action_dispatched"));
+        if (!windowOnly && !missingTarget) return;
+        var args = new LinkedHashMap<String,Object>(Map.of("transport","testclient","client_id",clientId,"view","elements"));
+        if (missingTarget && request.get("table") instanceof String table) {
+            args.put("view","table");
+            args.put("table",table);
+        }
+        result.put("next_call",Map.of("tool","edt.inspect","arguments",Map.of("op","edt_form_state","args",args)));
+        result.put("scope_note","An active_window snapshot proves window and form identity. Read controls before acting. For large ordinary forms pass the exact root-relative element_paths you need to the elements read.");
+    }
+
     private void noteFailure(String id,Map<String,Object> result,String operation)throws Exception {
         if(Boolean.TRUE.equals(result.get("success"))||!result.containsKey("diagnostics"))return;
         synchronized(lock(id)){var fresh=load(id);if(Boolean.TRUE.equals(fresh.get("cleaned")))return;var failure=new LinkedHashMap<String,Object>();for(String key:List.of("state","reason","stage","failed_step_index","transport_state","execution_state","action_dispatched","outcome_unknown","diagnostics","observation_evidence","next_call"))if(result.containsKey(key))failure.put(key,result.get(key));failure.put("recorded_at",Instant.now().toString());failure.put("historical",true);if(operation!=null)failure.put("operation_id",operation);fresh.put("last_failure",failure);saveDiagnostic(id,fresh);}
@@ -568,6 +584,7 @@ public final class DirectTestClientService {
                 try{result=pipe(id).call(wirePayload);}catch(Exception unavailable){result=DirectClientTransport.failure(unavailable,true);}
                 if(!dialog&&Boolean.TRUE.equals(result.get("dialog_available")))result.put("next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_test_client","args",Map.of("action","dialog_inspect","client_id",id,"blocking_operation_id",operation))));
                 DirectClientTransport.describeRecovery(result,id);
+                describeElementObservation(result,id,payload);
                 var primary=result;
                 java.util.concurrent.Callable<Map<String,Object>> optionalCapture="menu_open".equals(payload.get("action"))&&!Boolean.FALSE.equals(payload.get("capture"))&&Boolean.TRUE.equals(primary.get("success"))
                     ?()->NativeUiCapture.observe(state,primary,()->{verifyTarget(load(id));return pipe(id).call(Map.of("operation","observe","view","menu","operation_timeout_s",30));}):null;
@@ -789,7 +806,7 @@ public final class DirectTestClientService {
     static Map<String,Object> present(Map<String,Object> full,Map<String,Object> request,String operation){
         if(!"summary".equals(request.get("response_mode")))return full;
         var out=new LinkedHashMap<String,Object>();
-        for(String key:List.of("success","state","outcome_unknown","action_dispatched","postcondition_verified","message","reason","recovery","help_text","element","stage","failed_step_index","wait","transport_state","execution_state","action_dispatch_state","retry_safe","diagnostics","mutation_blocked","payload_truncated","execution_success","original_state","dialog_available","next_call","ui_backend","native_capture","native_dialog_close","viewport"))if(full.containsKey(key))out.put(key,full.get(key));
+        for(String key:List.of("success","state","outcome_unknown","action_dispatched","postcondition_verified","message","reason","recovery","help_text","element","stage","failed_step_index","wait","transport_state","execution_state","action_dispatch_state","retry_safe","diagnostics","mutation_blocked","payload_truncated","execution_success","original_state","dialog_available","next_call","scope","scope_note","ui_backend","native_capture","native_dialog_close","viewport"))if(full.containsKey(key))out.put(key,full.get(key));
         out.put("operation_id",operation);out.put("details_tool","edt_test_client");out.put("details_action","result");
         Object results=full.get("results");var steps=new ArrayList<Map<String,Object>>();
         List<?> entries="batch".equals(request.get("action"))?(results instanceof List<?> list?list:List.of()):List.of(full);

@@ -59,4 +59,20 @@ public class DirectClientControlsTest {
   viewport.put("expect",Map.of("form","Fixture.Contacts"));
   assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(viewport));
  }
+
+ @Test public void windowOnlyResultOffersAnExecutableControlReadIncludingInSummary(){
+  var observed=new LinkedHashMap<String,Object>(Map.of("success",true,"scope","active_window","transport_state","usable"));
+  DirectTestClientService.describeElementObservation(observed,"owned-client",Map.of());
+  var next=Map.of("tool","edt.inspect","arguments",Map.of("op","edt_form_state","args",
+          Map.of("transport","testclient","client_id","owned-client","view","elements")));
+  assertEquals(next,observed.get("next_call"));
+  var summary=DirectTestClientService.present(observed,Map.of("response_mode","summary","action","open"),"original");
+  assertEquals(next,summary.get("next_call"));
+  assertEquals("active_window",summary.get("scope"));
+  var rejected=new LinkedHashMap<String,Object>(Map.of("success",false,"action_dispatched",false,
+          "reason","element_snapshot_required","transport_state","usable"));
+  DirectTestClientService.describeElementObservation(rejected,"owned-client",Map.of("table","Lines"));
+  assertEquals(Map.of("tool","edt.inspect","arguments",Map.of("op","edt_form_state","args",
+          Map.of("transport","testclient","client_id","owned-client","view","table","table","Lines"))),rejected.get("next_call"));
+ }
 }
