@@ -63,16 +63,19 @@ public class DirectClientControlsTest {
  @Test public void windowOnlyResultOffersAnExecutableControlReadIncludingInSummary(){
   var observed=new LinkedHashMap<String,Object>(Map.of("success",true,"scope","active_window","transport_state","usable"));
   DirectTestClientService.describeElementObservation(observed,"owned-client",Map.of());
-  var next=Map.of("tool","edt.inspect","arguments",Map.of("op","edt_form_state","args",
+  var next=Map.of("tool","edt.status","arguments",Map.of("op","edt_form_state","args",
           Map.of("transport","testclient","client_id","owned-client","view","elements")));
   assertEquals(next,observed.get("next_call"));
+  String group=com.codepilot1c.core.mcp.host.McpCompactSurface.group(Map.of("name","edt_form_state",
+          "annotations",Map.of("readOnlyHint",true)));
+  assertEquals("edt."+group,next.get("tool"));
   var summary=DirectTestClientService.present(observed,Map.of("response_mode","summary","action","open"),"original");
   assertEquals(next,summary.get("next_call"));
   assertEquals("active_window",summary.get("scope"));
   var rejected=new LinkedHashMap<String,Object>(Map.of("success",false,"action_dispatched",false,
           "reason","element_snapshot_required","transport_state","usable"));
   DirectTestClientService.describeElementObservation(rejected,"owned-client",Map.of("table","Lines"));
-  assertEquals(Map.of("tool","edt.inspect","arguments",Map.of("op","edt_form_state","args",
+  assertEquals(Map.of("tool","edt.status","arguments",Map.of("op","edt_form_state","args",
           Map.of("transport","testclient","client_id","owned-client","view","table","table","Lines"))),rejected.get("next_call"));
  }
 }

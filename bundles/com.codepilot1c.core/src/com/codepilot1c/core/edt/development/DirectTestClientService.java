@@ -469,7 +469,7 @@ public final class DirectTestClientService {
             args.put("view","table");
             args.put("table",table);
         }
-        result.put("next_call",Map.of("tool","edt.inspect","arguments",Map.of("op","edt_form_state","args",args)));
+        result.put("next_call",Map.of("tool","edt.status","arguments",Map.of("op","edt_form_state","args",args)));
         result.put("scope_note","An active_window snapshot proves window and form identity. Read controls before acting. For large ordinary forms pass the exact root-relative element_paths you need to the elements read.");
     }
 
