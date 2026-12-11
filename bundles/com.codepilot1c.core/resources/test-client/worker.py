@@ -423,6 +423,8 @@ class Worker:
 
     def capture(self, request):
         window, form, public = self.form()
+        if request.get("_expected_form") is not None and public["form_name"] != request["_expected_form"]:
+            raise ConditionPending("Expected managed form is not present yet")
         original_dialog = getattr(self, "window_ui_source", None)
         if original_dialog and public.get("id") != original_dialog.get("dialog_window_id"):
             self.window_ui_source = None
@@ -495,6 +497,8 @@ class Worker:
         if expected_form is not None and expected_result != expected_form:
             raise Rejected("Expected form conditions conflict")
         expected_form = expected_result
+        if expected_form is not None:
+            request = dict(request, _expected_form=expected_form)
         if expect.get("elements"):
             request = dict(request, _observe_table_commands=True)
         started = time.monotonic()
@@ -513,13 +517,6 @@ class Worker:
                 self.client._io_deadline = getattr(self, "deadline", started + DEFAULT_OPERATION_SECONDS)
                 attempts += 1
                 try:
-                    # Do not inspect controls on the source or an unrelated destination
-                    # while waiting for a named form to appear.
-                    if expected_form is not None and (request.get("view", "elements") != "windows"
-                                                      or request.get("_observe_table_commands")):
-                        identity = self.capture({"view": "windows"})
-                        if identity["window"].get("form_name") != expected_form:
-                            raise ConditionPending("Expected managed form is not present yet")
                     last = self.capture(request)
                     ready = bool(last["window"]["title"])
                     matched = ready and (expected_form is None or last["window"].get("form_name") == expected_form)
@@ -603,7 +600,9 @@ class Worker:
         observed = self.wait_capture({"view": "values" if expect.get("fields") else "windows",
                                       "fields": list(expect.get("fields", {}))}, expect,
                                      request.get("wait_timeout_ms", 10000 if expect else 1500))
-        if self.dispatched and expect.get("form") and not observed["success"]:
+        destination = expect.get("form")
+        if (self.dispatched and destination is not None
+                and (observed.get("window") or {}).get("form_name") != destination):
             raise Rejected("Action acknowledged but the exact resulting form was not verified; inspect before retrying")
         observed.update(action=request["action"], action_dispatched=self.dispatched,
                         postcondition_verified=observed["success"] and bool(expect))
@@ -639,10 +638,16 @@ class Worker:
         action = request.get("action")
         scoped = snapshot is not None and snapshot.get("scoped_paths") is not None
         scoped_item = None
-        if scoped and action in {"command", "input"}:
-            scoped_item = self.scoped_action(request, snapshot, form, public, signature)
-        elif scoped and action not in {"open", "close", "menu_open", "menu_close", "system_dialog_close"}:
+        if scoped and action in {"command", "input", "open", "close"}:
+            if {"fields", "elements"} & request.get("expect", {}).keys():
+                raise Rejected("Use only window/form conditions with an exact path snapshot; read the resulting controls separately")
+            if action in {"command", "input"}:
+                scoped_item = self.scoped_action(request, snapshot, form, public, signature)
+        elif scoped:
             raise Rejected("This action requires a different observation scope")
+        if (not batch and action in {"command", "input"} and not scoped
+                and snapshot.get("result", {}).get("scope") == "active_window"):
+            raise Rejected("Observe the target with view=elements or explicit element_paths before acting")
         self.stage = "dispatch"
         if action == "open_choice_form":
             target_form = request.get("target_form")
@@ -800,11 +805,12 @@ class Worker:
                 text = request.get("value")
                 if not isinstance(text, str) or len(text) > 4096 or item.get("type") != "InputField":
                     raise Rejected("Only ordinary InputField text up to 4096 characters is supported")
-                for guid in (self.guids.CURRENT_VISIBLE, self.guids.CURRENT_ENABLE):
-                    if self.wire.decode_bool(self.send(guid, item["key"], middle=b"\xe1", handle=item["handle"])) is not True:
-                        raise Rejected("Input field is not visible/enabled")
-                if self.wire.decode_bool(self.send(self.guids.CURRENT_READONLY, item["key"], middle=b"\xe1", handle=item["handle"])) is not False:
-                    raise Rejected("Input field is read-only or unknown")
+                if scoped_item is None:
+                    for guid in (self.guids.CURRENT_VISIBLE, self.guids.CURRENT_ENABLE):
+                        if self.wire.decode_bool(self.send(guid, item["key"], middle=b"\xe1", handle=item["handle"])) is not True:
+                            raise Rejected("Input field is not visible/enabled")
+                    if self.wire.decode_bool(self.send(self.guids.CURRENT_READONLY, item["key"], middle=b"\xe1", handle=item["handle"])) is not False:
+                        raise Rejected("Input field is read-only or unknown")
                 self.mutate(self.guids.INPUT_TEXT if text else self.guids.CLEAR, item["key"],
                             self.wire.mk_input_text(text) if text else b"", item["handle"])
                 self.mutate(self.guids.FORM_GOTO_NEXT_ITEM, form["key"], handle=form["handle"])

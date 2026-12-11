@@ -151,6 +151,21 @@ class LargeFormContract(unittest.TestCase):
                 self.assertEqual(result["transport_state"], "usable")
                 self.assertEqual(worker.effects, [])
 
+    def test_window_only_snapshot_and_scoped_value_assertion_are_rejected_before_effect(self):
+        worker = LargeFormProbe()
+        worker.screen = "Card"
+        window = worker.capture({"view": "windows"})
+        failed = self.run_action(worker, window, "command", element="LaunchContacts")
+        self.assertIn("Observe the target", failed["message"])
+        selected = worker.capture({"view": "values", "fields": ["ProbeField"], "element_paths": self.paths})
+        failed = self.run_action(worker, selected, "command", element="LaunchContacts",
+                                 expect={"fields": {"ProbeField": "old"}})
+        self.assertIn("window/form conditions", failed["message"])
+        self.assertFalse(failed["action_dispatched"])
+        self.assertFalse(failed["outcome_unknown"])
+        self.assertFalse(worker.mutations_blocked)
+        self.assertEqual(worker.effects, [])
+
     def test_exact_target_mismatch_after_click_preserves_mutation_barrier(self):
         worker = LargeFormProbe()
         worker.screen = "Card"

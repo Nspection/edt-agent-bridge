@@ -48,5 +48,15 @@ public class DirectClientControlsTest {
   wait.put("expected_form","Fixture.Card");
   wait.put("expect",Map.of("form","Fixture.Contacts"));
   assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(wait));
+  var choice=action("open_choice_form");
+  choice.put("expected_form","Fixture.Card");
+  choice.put("target_form","Fixture.Choice");
+  choice.put("expect",Map.of("form","Fixture.Contacts"));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(choice));
+  var viewport=new LinkedHashMap<String,Object>(Map.of("action","table_reveal_column",
+          "snapshot_id","owned","expected_window","Card","expected_form","Fixture.Card","table","Lines","column","Code"));
+  DirectTestClientService.validateAction(viewport);
+  viewport.put("expect",Map.of("form","Fixture.Contacts"));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(viewport));
  }
 }
