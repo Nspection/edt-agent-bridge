@@ -104,6 +104,36 @@ public class QlValidationService {
         });
     }
 
+    /** Delete exactly one projected column using native Xtext node offsets, never a textual alias search. */
+    public String withoutColumn(IProject project, String query, String field) {
+        return onUiThread(() -> inspect(project, query, true, (resource, services) -> {
+            if (!resource.getErrors().isEmpty()) throw new IllegalArgumentException("Invalid source DCS query");
+            var operators = new ArrayList<com._1c.g5.v8.dt.ql.model.QuerySchemaOperator>();
+            resource.getAllContents().forEachRemaining(node -> {
+                if (node instanceof com._1c.g5.v8.dt.ql.model.QuerySchemaOperator op) operators.add(op);
+            });
+            if (operators.size() != 1) throw new IllegalArgumentException("Expected one SELECT operator");
+            var columns = operators.get(0).getSelectFields();
+            var nodes = columns.stream().map(org.eclipse.xtext.nodemodel.util.NodeModelUtils::getNode).toList();
+            int index = -1;
+            for (int i = 0; i < columns.size(); i++) {
+                String alias = columns.get(i).getAlias();
+                if (alias == null || alias.isBlank()) {
+                    String path = org.eclipse.xtext.nodemodel.util.NodeModelUtils.getTokenText(nodes.get(i)).trim();
+                    if (!path.matches("[\\p{L}_][\\p{L}\\p{N}_.]*")) continue;
+                    alias = path.substring(path.lastIndexOf('.') + 1);
+                }
+                if (!field.equalsIgnoreCase(alias)) continue;
+                if (index >= 0) throw new IllegalArgumentException("Ambiguous SELECT column " + field);
+                index = i;
+            }
+            if (index < 0 || columns.size() < 2) throw new IllegalArgumentException("Missing or last SELECT column " + field);
+            int start = index == 0 ? nodes.get(0).getOffset() : nodes.get(index - 1).getEndOffset();
+            int end = index == 0 ? nodes.get(1).getOffset() : nodes.get(index).getEndOffset();
+            return query.substring(0, start) + query.substring(end);
+        }));
+    }
+
     public record References(List<Integer> lines, boolean complete) { }
 
     public References references(IProject project, String queryText, boolean dcsMode, String target) {

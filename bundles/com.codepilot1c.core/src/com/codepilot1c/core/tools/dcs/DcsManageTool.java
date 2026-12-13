@@ -71,7 +71,7 @@ public class DcsManageTool extends AbstractTool {
                 },
                 "owner_fqn": {
                   "type": "string",
-                  "description": "Owner FQN for the report or external report that owns the DCS schema"
+                  "description": "Owner FQN such as Report.Sales, DataProcessor.Tools or Enum.TestDataSources"
                 },
                 "node_kind": {
                   "type": "string",
@@ -91,11 +91,15 @@ public class DcsManageTool extends AbstractTool {
                 },
                 "template_name": {
                   "type": "string",
-                  "description": "(create_schema) Optional DCS template name"
+                  "description": "Exact DCS template name for get_summary, list_nodes, upsert_dataset or create_schema. Required for enumeration owners."
                 },
                 "force_replace": {
                   "type": "boolean",
                   "description": "(create_schema) Replace binding if schema exists"
+                },
+                "remove_field": {
+                  "type": "string",
+                  "description": "(upsert_dataset) Remove one data path, its SELECT column and default selection in a named native template. Do not supply query or dataset replacements."
                 },
                 "dataset_name": {
                   "type": "string",
@@ -200,6 +204,12 @@ public class DcsManageTool extends AbstractTool {
                 return invalidCommand(command);
             }
             try {
+                if (p.containsKey("remove_field") && !"upsert_dataset".equals(command)
+                        || p.containsKey("template_name") && Set.of("upsert_param", "upsert_field").contains(command)) {
+                    throw new MetadataOperationException(
+                            com.codepilot1c.core.edt.metadata.MetadataOperationCode.INVALID_METADATA_CHANGE,
+                            "Unsupported DCS template or field selector for " + command, false);
+                }
                 return switch (command) {
                     case "get_summary" -> doGetSummary(p); //$NON-NLS-1$
                     case "list_nodes" -> doListNodes(p); //$NON-NLS-1$
@@ -251,7 +261,8 @@ public class DcsManageTool extends AbstractTool {
     private ToolResult doGetSummary(Map<String, Object> p) throws MetadataOperationException {
         DcsGetSummaryRequest request = new DcsGetSummaryRequest(
                 asString(p.get("project")), //$NON-NLS-1$
-                asString(p.get("owner_fqn"))); //$NON-NLS-1$
+                asString(p.get("owner_fqn")),
+                asOptionalString(p.get("template_name"))); //$NON-NLS-1$
         DcsSummaryResult result = service.getSummary(request);
         return ToolResult.success(GSON.toJson(result), ToolResult.ToolResultType.SEARCH_RESULTS);
     }
@@ -263,7 +274,8 @@ public class DcsManageTool extends AbstractTool {
                 asOptionalString(p.get("node_kind")), //$NON-NLS-1$
                 asOptionalString(p.get("name_contains")), //$NON-NLS-1$
                 asOptionalInteger(p.get("limit")), //$NON-NLS-1$
-                asOptionalInteger(p.get("offset"))); //$NON-NLS-1$
+                asOptionalInteger(p.get("offset")),
+                asOptionalString(p.get("template_name"))); //$NON-NLS-1$
         DcsListNodesResult result = service.listNodes(request);
         return ToolResult.success(GSON.toJson(result), ToolResult.ToolResultType.SEARCH_RESULTS);
     }
@@ -302,11 +314,12 @@ public class DcsManageTool extends AbstractTool {
         Boolean useGroup = asOptionalBoolean(p.get("use_query_group_if_possible")); //$NON-NLS-1$
         String validationToken = asString(p.get("validation_token")); //$NON-NLS-1$
 
-        validationService.normalizeDcsUpsertQueryDatasetPayload(
-                project, ownerFqn, datasetName, query, dataSource, autoFill, useGroup);
+        Map<String, Object> normalized = validationService.normalizeDcsUpsertQueryDatasetPayload(
+                project, ownerFqn, datasetName, query, dataSource, autoFill, useGroup,
+                asOptionalString(p.get("template_name")), asOptionalString(p.get("remove_field")));
 
         Map<String, Object> v = validationService.consumeToken(
-                validationToken, ValidationOperation.DCS_UPSERT_QUERY_DATASET, project);
+                validationToken, ValidationOperation.DCS_UPSERT_QUERY_DATASET, project, normalized);
 
         DcsUpsertQueryDatasetRequest request = new DcsUpsertQueryDatasetRequest(
                 asString(v.get("project")), //$NON-NLS-1$
@@ -315,7 +328,8 @@ public class DcsManageTool extends AbstractTool {
                 asOptionalString(v.get("query")), //$NON-NLS-1$
                 asOptionalString(v.get("data_source")), //$NON-NLS-1$
                 asOptionalBoolean(v.get("auto_fill_available_fields")), //$NON-NLS-1$
-                asOptionalBoolean(v.get("use_query_group_if_possible"))); //$NON-NLS-1$
+                asOptionalBoolean(v.get("use_query_group_if_possible")),
+                asOptionalString(v.get("template_name")), asOptionalString(v.get("remove_field"))); //$NON-NLS-1$
         DcsUpsertQueryDatasetResult result = service.upsertQueryDataset(request);
         return ToolResult.success(GSON.toJson(result), ToolResult.ToolResultType.CONFIRMATION);
     }

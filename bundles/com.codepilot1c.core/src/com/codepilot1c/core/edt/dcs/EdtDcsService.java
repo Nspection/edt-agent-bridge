@@ -47,6 +47,9 @@ import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import com._1c.g5.v8.dt.metadata.mdclass.DataProcessor;
 import com._1c.g5.v8.dt.metadata.mdclass.ExternalDataProcessor;
 import com._1c.g5.v8.dt.metadata.mdclass.ExternalReport;
+import com._1c.g5.v8.dt.metadata.mdclass.Enum;
+import com.codepilot1c.core.edt.ql.QlValidationRequest;
+import com.codepilot1c.core.edt.ql.QlValidationService;
 import com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory;
 import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
 import com._1c.g5.v8.dt.metadata.mdclass.Report;
@@ -89,7 +92,7 @@ public class EdtDcsService {
         readinessChecker.ensureReady(project);
 
         MdObject owner = resolveOwner(request.normalizedProjectName(), request.normalizedOwnerFqn());
-        SchemaResolution schemaResolution = resolveSchema(project, owner);
+        SchemaResolution schemaResolution = resolveSchema(project, owner, request.templateName());
         DataCompositionSchema schema = schemaResolution.schema();
         int templateCount = countDcsTemplates(owner);
 
@@ -103,7 +106,7 @@ public class EdtDcsService {
                 schemaResolution.parametersCount(),
                 schemaResolution.calculatedFieldsCount(),
                 schema != null ? schema.getSettingsVariants().size() : schemaResolution.settingsVariantsCount(),
-                templateCount);
+                templateCount, schemaResolution.templateName());
     }
 
     public DcsListNodesResult listNodes(DcsListNodesRequest request) {
@@ -113,7 +116,7 @@ public class EdtDcsService {
         readinessChecker.ensureReady(project);
 
         MdObject owner = resolveOwner(request.normalizedProjectName(), request.normalizedOwnerFqn());
-        SchemaResolution schemaResolution = resolveSchema(project, owner);
+        SchemaResolution schemaResolution = resolveSchema(project, owner, request.templateName());
         DataCompositionSchema schema = schemaResolution.schema();
         if (!schemaResolution.schemaPresent()) {
             throw new MetadataOperationException(
@@ -127,7 +130,7 @@ public class EdtDcsService {
         List<DcsNodeItem> all = new ArrayList<>();
         if (schema == null && schemaResolution.externalSchema() != null) {
             all.addAll(schemaResolution.externalSchema().nodes(nodeKind));
-            return pageNodes(request, nodeKind, nameFilter, all);
+            return pageNodes(request, schemaResolution.templateName(), nodeKind, nameFilter, all);
         }
         if ("all".equals(nodeKind) || "dataset".equals(nodeKind)) { //$NON-NLS-1$ //$NON-NLS-2$
             for (DataSet dataSet : schema.getDataSets()) {
@@ -173,11 +176,12 @@ public class EdtDcsService {
             }
         }
 
-        return pageNodes(request, nodeKind, nameFilter, all);
+        return pageNodes(request, schemaResolution.templateName(), nodeKind, nameFilter, all);
     }
 
     private DcsListNodesResult pageNodes(
             DcsListNodesRequest request,
+            String templateName,
             String nodeKind,
             String nameFilter,
             List<DcsNodeItem> all
@@ -207,7 +211,7 @@ public class EdtDcsService {
                 start,
                 limit,
                 end < total,
-                page);
+                page, templateName);
     }
 
     public DcsCreateMainSchemaResult createMainSchema(DcsCreateMainSchemaRequest request) {
@@ -218,6 +222,10 @@ public class EdtDcsService {
         readinessChecker.ensureReady(project);
         Configuration configuration = gateway.getConfigurationProvider().getConfiguration(project);
         MdObject ownerForPath = resolveOwner(project, configuration, request.normalizedOwnerFqn());
+        if (ownerForPath instanceof Enum) {
+            throw new MetadataOperationException(MetadataOperationCode.DCS_OWNER_KIND_UNSUPPORTED,
+                    "Enumerations support named DCS templates but have no main schema", false);
+        }
         SchemaResolution existingBefore = resolveSchema(project, ownerForPath);
         Holder<DcsCreateMainSchemaResult> holder = new Holder<>();
         if (existingBefore.schemaPresent() && !request.shouldForceReplace()) {
@@ -304,7 +312,7 @@ public class EdtDcsService {
         readinessChecker.ensureReady(project);
         Configuration configuration = gateway.getConfigurationProvider().getConfiguration(project);
         MdObject readOwner = resolveOwner(project, configuration, request.normalizedOwnerFqn());
-        SchemaResolution readResolution = resolveSchema(project, readOwner);
+        SchemaResolution readResolution = resolveSchema(project, readOwner, request.templateName());
         if (readResolution.schema() == null && readResolution.externalSchema() != null) {
             return upsertExternalQueryDataset(request, readResolution.externalSchema());
         }
@@ -316,7 +324,11 @@ public class EdtDcsService {
                     project,
                     configuration,
                     request.normalizedOwnerFqn());
-            DataCompositionSchema schema = requireSchema(project, owner, request.normalizedOwnerFqn());
+            DataCompositionSchema schema = resolveSchema(project, owner, request.templateName()).schema();
+            if (schema == null || request.removeField() != null) {
+                throw new MetadataOperationException(MetadataOperationCode.DCS_SCHEMA_NOT_FOUND,
+                        "A persisted DCS template is required for this operation", false);
+            }
 
             DataCompositionSchemaDataSetQuery dataset = findQueryDataset(schema, request.normalizedDatasetName());
             boolean created = false;
@@ -635,12 +647,11 @@ public class EdtDcsService {
             return null;
         }
         String[] parts = ownerFqn.split("\\."); //$NON-NLS-1$
-        if (parts.length < 2) {
-            return null;
-        }
+        if (parts.length != 2 || ownerFqn.endsWith(".")) return null;
         String type = normalizeToken(parts[0]);
         String name = parts[1];
         List<? extends MdObject> candidates = switch (type) {
+            case "enum", "перечисление" -> configuration.getEnums();
             case "report", "отчет", "отчёт" -> configuration.getReports(); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             case "dataprocessor", "обработка" -> configuration.getDataProcessors(); //$NON-NLS-1$ //$NON-NLS-2$
             default -> List.of();
@@ -651,6 +662,23 @@ public class EdtDcsService {
             }
         }
         return null;
+    }
+
+    private SchemaResolution resolveSchema(IProject project, MdObject owner, String templateName) {
+        if (templateName == null && !(owner instanceof Enum)) return resolveSchema(project, owner);
+        OwnerTemplates templates = resolveOwnerTemplates(owner);
+        Template selected = templates == null || templateName == null ? null
+                : findDcsTemplateByName(templates.templates(), templateName.trim());
+        if (selected == null) {
+            throw new MetadataOperationException(MetadataOperationCode.DCS_SCHEMA_NOT_FOUND,
+                    "Exact DCS template_name required for " + owner.getName() + ": " + templateName, false);
+        }
+        SchemaResolution schema = resolveFromTemplateList(project, owner, List.of(selected));
+        if (!schema.schemaPresent()) {
+            throw new MetadataOperationException(MetadataOperationCode.DCS_SCHEMA_NOT_FOUND,
+                    "No readable DCS content in template " + templateName, false);
+        }
+        return schema;
     }
 
     private SchemaResolution resolveSchema(IProject project, MdObject owner) {
@@ -704,6 +732,7 @@ public class EdtDcsService {
     }
 
     private OwnerTemplates resolveOwnerTemplates(MdObject owner) {
+        if (owner instanceof Enum enumeration) return new OwnerTemplates(enumeration.getTemplates());
         if (owner instanceof Report report) {
             return new OwnerTemplates(report.getTemplates());
         }
@@ -888,7 +917,7 @@ public class EdtDcsService {
     private List<ExternalDcsNode> nodesFrom(Element root, String elementName) {
         List<ExternalDcsNode> result = new ArrayList<>();
         for (Node child = root.getFirstChild(); child != null; child = child.getNextSibling()) {
-            if (child instanceof Element element && elementName.equals(localName(element))) {
+            if (child instanceof Element element && DcsFieldRemoval.matches(element, elementName)) {
                 result.add(new ExternalDcsNode(
                         elementName,
                         attr(element, "name"), //$NON-NLS-1$
@@ -914,9 +943,28 @@ public class EdtDcsService {
             ExternalDcsSchema externalSchema
     ) {
         try {
+            long stamp = externalSchema.file().getModificationStamp();
             Document document = readDcsDocument(externalSchema.file());
             Element root = document.getDocumentElement();
             Element dataset = findChildByKey(root, "dataSets", "name", request.normalizedDatasetName()); //$NON-NLS-1$ //$NON-NLS-2$
+            if (DcsFieldRemoval.nativeSchema(root)) {
+                if (dataset == null || request.removeField() == null) {
+                    throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,
+                            "Native schema requires an existing dataset and remove_field", false);
+                }
+                var validator = new QlValidationService();
+                String query = DcsFieldRemoval.apply(root, dataset, request.removeField(),
+                        (text, field) -> validator.withoutColumn(externalSchema.file().getProject(), text, field));
+                var check = validator.validate(
+                        new QlValidationRequest(request.normalizedProjectName(), query, true));
+                if (!check.valid()) {
+                    throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,
+                            "Invalid DCS query: " + check.issues(), false);
+                }
+            } else if (request.removeField() != null) {
+                throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,
+                        "remove_field requires a native Template.dcs", false);
+            }
             boolean created = false;
             if (dataset == null) {
                 dataset = document.createElementNS(DCS_SCHEMA_NS, "dataSets"); //$NON-NLS-1$
@@ -929,6 +977,11 @@ public class EdtDcsService {
             setOptional(dataset, "dataSource", request.normalizedDataSource()); //$NON-NLS-1$
             setOptional(dataset, "autoFillAvailableFields", request.autoFillAvailableFields()); //$NON-NLS-1$
             setOptional(dataset, "useQueryGroupIfPossible", request.useQueryGroupIfPossible()); //$NON-NLS-1$
+            if (stamp != externalSchema.file().getModificationStamp()
+                    || !externalSchema.file().isSynchronized(IResource.DEPTH_ZERO)) {
+                throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,
+                        "Template changed during validation. Read the current template before editing.", false);
+            }
             writeDcsDocument(externalSchema.file(), document);
             return new DcsUpsertQueryDatasetResult(
                     request.normalizedProjectName(),
@@ -1049,6 +1102,7 @@ public class EdtDcsService {
     }
 
     private String topFolderForOwner(MdObject owner) {
+        if (owner instanceof Enum) return "Enums";
         if (owner instanceof Report || owner instanceof ExternalReport) {
             return "Reports"; //$NON-NLS-1$
         }
@@ -1081,7 +1135,7 @@ public class EdtDcsService {
     private void writeDcsDocument(IFile file, Document document) {
         try {
             Element root = document.getDocumentElement();
-            if (root != null) {
+            if (root != null && !DcsFieldRemoval.nativeSchema(root)) {
                 root.setAttribute("xmlns:schema", DCS_SCHEMA_NS); //$NON-NLS-1$
                 root.setAttribute("xmlns:xsi", XSI_NS); //$NON-NLS-1$
             }
@@ -1089,7 +1143,7 @@ public class EdtDcsService {
             factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
             var transformer = factory.newTransformer();
             transformer.setOutputProperty(OutputKeys.ENCODING, StandardCharsets.UTF_8.name());
-            transformer.setOutputProperty(OutputKeys.INDENT, "yes"); //$NON-NLS-1$
+            transformer.setOutputProperty(OutputKeys.INDENT, DcsFieldRemoval.nativeSchema(root) ? "no" : "yes"); //$NON-NLS-1$
             StringWriter writer = new StringWriter();
             transformer.transform(new DOMSource(document), new StreamResult(writer));
             writeDcsText(file, writer.toString());
@@ -1143,7 +1197,7 @@ public class EdtDcsService {
         String token = normalize(value);
         for (Node child = root.getFirstChild(); child != null; child = child.getNextSibling()) {
             if (child instanceof Element element
-                    && elementName.equals(localName(element))
+                    && DcsFieldRemoval.matches(element, elementName)
                     && normalize(attr(element, key)).equals(token)) {
                 return element;
             }
@@ -1167,11 +1221,13 @@ public class EdtDcsService {
         if ("type".equals(name) && element.hasAttributeNS(XSI_NS, "type")) { //$NON-NLS-1$ //$NON-NLS-2$
             return element.getAttributeNS(XSI_NS, "type"); //$NON-NLS-1$
         }
+        if (DcsFieldRemoval.nativeSchema(element)) return DcsFieldRemoval.text(element, name);
         return element.hasAttribute(name) ? element.getAttribute(name) : ""; //$NON-NLS-1$
     }
 
     private boolean boolAttr(Element element, String name, boolean defaultValue) {
-        return element.hasAttribute(name) ? Boolean.parseBoolean(element.getAttribute(name)) : defaultValue;
+        String value = attr(element, name);
+        return value.isBlank() ? defaultValue : Boolean.parseBoolean(value);
     }
 
     private String localName(Node node) {

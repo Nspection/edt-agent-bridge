@@ -14,8 +14,13 @@ public record DcsListNodesRequest(
         String nodeKind,
         String nameContains,
         Integer limit,
-        Integer offset
+        Integer offset,
+        String templateName
 ) {
+    public DcsListNodesRequest(String projectName, String ownerFqn, String nodeKind,
+            String nameContains, Integer limit, Integer offset) {
+        this(projectName, ownerFqn, nodeKind, nameContains, limit, offset, null);
+    }
 
     private static final int DEFAULT_LIMIT = 100;
     private static final int MAX_LIMIT = 1000;
