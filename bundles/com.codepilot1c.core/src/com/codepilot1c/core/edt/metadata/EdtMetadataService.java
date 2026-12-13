@@ -603,7 +603,7 @@ public class EdtMetadataService {
                             if(FormItemTree.find(model,null,renamed)!=null||propertyCopies.values().stream().anyMatch(copy->renamed.equalsIgnoreCase(copy.getName())))
                                 throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,"Form item name already exists: " + renamed,false);
                         }
-                        applyFormPropertySet(item,patch);
+                        applyFormPropertySet(item, patch, model);
                         if(item.getName()!=null)propertyCopies.put(item.getName().toLowerCase(java.util.Locale.ROOT),item);
                         checks.add("Existing form item property names and values validated on a detached native model copy.");
                     }
@@ -1541,6 +1541,12 @@ public class EdtMetadataService {
             collectEditableScalars(target, "", properties);
             EObject extension = formExtension(target);
             if (extension != null) collectEditableScalars(extension, "extInfo.", properties);
+            if (extension instanceof PopupGroupExtInfo popup) {
+                String reference = popup.getCommandSource() instanceof Table table && !table.eIsProxy()
+                        ? "Item." + table.getName() : "";
+                properties.put("extInfo.commandSource", Map.of("key", "extInfo.commandSource",
+                        "type", "Item.<existing table name>", "current", reference));
+            }
             if (target instanceof Titled titled) {
                 properties.put("title", Map.of("key", "title", "type", "string or language map",
                         "current", new LinkedHashMap<>(titled.getTitle().map())));
@@ -1933,7 +1939,7 @@ public class EdtMetadataService {
                                 "set_item operation requires non-empty 'set' or 'properties' map", false); //$NON-NLS-1$
                     }
                     rejectTableAsSetItemType(operation, set, item);
-                    applyFormPropertySet(item, set);
+                    applyFormPropertySet(item, set, formModel);
                     if (item instanceof FormField) {
                         ensureFormFieldExtInfo((FormField) item);
                     }
@@ -1959,8 +1965,18 @@ public class EdtMetadataService {
                                 "Cannot move root form container item", false); //$NON-NLS-1$
                     }
                     FormItemContainer target = resolveTargetContainer(formModel, operation);
+                    // Resolve typed references before detaching a table from the BM containment tree.
+                    var sources = new java.util.IdentityHashMap<PopupGroupExtInfo, Table>();
+                    formModel.eAllContents().forEachRemaining(node -> {
+                        if (node instanceof PopupGroupExtInfo popup && popup.getCommandSource() instanceof Table table
+                                && !table.eIsProxy()
+                                && (EcoreUtil.isAncestor(item, table) || EcoreUtil.isAncestor(item, popup))) {
+                            sources.put(popup, table);
+                        }
+                    });
                     source.getItems().remove(item);
                     insertItemIntoContainer(target, item, asOptionalInteger(operation.get("index"), "index")); //$NON-NLS-1$ //$NON-NLS-2$
+                    sources.forEach(PopupGroupExtInfo::setCommandSource);
                     summaries.add("move_item[" + operationIndex + "]: id=" + item.getId()); //$NON-NLS-1$ //$NON-NLS-2$
                 }
                 case "addcommand", "createcommand" -> {
@@ -3216,6 +3232,10 @@ public class EdtMetadataService {
     }
 
     private void applyFormPropertySet(EObject target, Map<String, Object> set) {
+        applyFormPropertySet(target, set, null);
+    }
+
+    private void applyFormPropertySet(EObject target, Map<String, Object> set, Form context) {
         for (Map.Entry<String, Object> entry : set.entrySet()) {
             String key = entry.getKey();
             if (key == null || key.isBlank()) {
@@ -3228,12 +3248,21 @@ public class EdtMetadataService {
                 if (extension == null) throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,"Form item has no supported extInfo",false);
                 if ("extinfo".equals(normalized)) {
                     if (!(value instanceof Map<?,?>)) throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,"extInfo requires a property map",false);
-                    applyFormPropertySet(extension,asMap(value));
+                    applyFormPropertySet(extension, asMap(value), context);
                 } else {
                     String property=key.substring(8);
                     if (property.isBlank() || property.contains(".")) throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,"Only direct extInfo properties are supported",false);
-                    applyFormPropertySet(extension,java.util.Collections.singletonMap(property,value));
+                    applyFormPropertySet(extension, java.util.Collections.singletonMap(property, value), context);
                 }
+                continue;
+            }
+            if ("commandsource".equals(normalized) && target instanceof PopupGroupExtInfo popup) {
+                if (!(value instanceof String reference) || !reference.startsWith("Item.")
+                        || !(FormItemTree.find(context, null, reference.substring(5)) instanceof Table table)) {
+                    throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,
+                            "commandSource requires Item.<existing table name> in this form", false);
+                }
+                popup.setCommandSource(table);
                 continue;
             }
             if ("title".equals(normalized) && target instanceof Titled titled) { //$NON-NLS-1$
@@ -4653,6 +4682,11 @@ public class EdtMetadataService {
             }
             Object value = object.eGet(feature);
             if (value == null) {
+                continue;
+            }
+            if (object instanceof PopupGroupExtInfo && "commandSource".equals(feature.getName())
+                    && value instanceof Table table && !table.eIsProxy()) {
+                result.put(feature.getName(), "Item." + table.getName());
                 continue;
             }
             Object simplified = simplifyFeatureValue(value);

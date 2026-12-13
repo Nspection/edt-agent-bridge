@@ -81,6 +81,7 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/dcs/DcsUpsertParameter
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/dcs/DcsUpsertParameterResult.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/dcs/DcsUpsertQueryDatasetRequest.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/dcs/DcsUpsertQueryDatasetResult.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/dcs/DcsFieldRemoval.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/dcs/EdtDcsService.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/debug/EdtDebugService.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/DevelopmentRunService.java

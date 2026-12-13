@@ -58,4 +58,34 @@ public class FormItemTreeTest {
   var f=FormFactory.eINSTANCE;var form=f.createForm();var a=f.createFormGroup();a.setName("A");a.setId(1);var b=f.createFormGroup();b.setName("B");b.setId(2);form.getItems().add(a);form.getItems().add(b);var before=FormItemTree.snapshot(form);b.setName("a");assertThrows(MetadataOperationException.class,()->FormItemTree.verifyAllocation(form,before));
   var legacy=FormItemTree.snapshot(form);FormItemTree.verifyAllocation(form,legacy);b.setName("C");FormItemTree.verifyAllocation(form,legacy);
  }
+
+ @Test public void popupSourceIsTypedAndMustResolveToATableOfThisForm() throws Exception {
+  var factory = FormFactory.eINSTANCE;
+  var model = factory.createForm();
+  var nodes = factory.createTable();
+  nodes.setName("Nodes");
+  model.getItems().add(nodes);
+  var menu = factory.createFormGroup();
+  menu.setName("AddMenu");
+  var popup = factory.createPopupGroupExtInfo();
+  menu.setExtInfo(popup);
+  model.getItems().add(menu);
+  var service = new EdtMetadataService();
+  var apply = EdtMetadataService.class.getDeclaredMethod("applyFormPropertySet",
+          org.eclipse.emf.ecore.EObject.class, java.util.Map.class, Form.class);
+  apply.setAccessible(true);
+  apply.invoke(service, menu, java.util.Map.of("extInfo.commandSource", "Item.Nodes"), model);
+  assertSame(nodes, popup.getCommandSource());
+  var inspect = EdtMetadataService.class.getDeclaredMethod("collectScalarProperties",
+          org.eclipse.emf.ecore.EObject.class, boolean.class);
+  inspect.setAccessible(true);
+  var props = (java.util.Map<?, ?>) inspect.invoke(service, popup, false);
+  assertEquals("Item.Nodes", props.get("commandSource"));
+  for (String bad : java.util.List.of("Nodes", "Item.AddMenu", "Item.Missing")) {
+   var ex = assertThrows(java.lang.reflect.InvocationTargetException.class,
+           () -> apply.invoke(service, menu, java.util.Map.of("extInfo.commandSource", bad), model));
+   assertTrue(ex.getCause() instanceof MetadataOperationException);
+   assertSame(nodes, popup.getCommandSource());
+  }
+ }
 }

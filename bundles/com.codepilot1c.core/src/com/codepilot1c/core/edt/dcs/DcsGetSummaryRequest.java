@@ -8,8 +8,12 @@ import com.codepilot1c.core.edt.metadata.MetadataOperationException;
  */
 public record DcsGetSummaryRequest(
         String projectName,
-        String ownerFqn
+        String ownerFqn,
+        String templateName
 ) {
+    public DcsGetSummaryRequest(String projectName, String ownerFqn) {
+        this(projectName, ownerFqn, null);
+    }
 
     public void validate() {
         if (projectName == null || projectName.isBlank()) {

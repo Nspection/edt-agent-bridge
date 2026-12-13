@@ -13,10 +13,22 @@ public record DcsUpsertQueryDatasetRequest(
         String query,
         String dataSource,
         Boolean autoFillAvailableFields,
-        Boolean useQueryGroupIfPossible
+        Boolean useQueryGroupIfPossible,
+        String templateName,
+        String removeField
 ) {
+    public DcsUpsertQueryDatasetRequest(String projectName, String ownerFqn, String datasetName,
+            String query, String dataSource, Boolean autoFillAvailableFields, Boolean useQueryGroupIfPossible) {
+        this(projectName, ownerFqn, datasetName, query, dataSource,
+                autoFillAvailableFields, useQueryGroupIfPossible, null, null);
+    }
 
     public void validate() {
+        if (removeField != null && (removeField.isBlank() || templateName == null || templateName.isBlank()
+                || query != null || dataSource != null || autoFillAvailableFields != null || useQueryGroupIfPossible != null)) {
+            throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,
+                    "remove_field requires template_name and cannot be combined with dataset replacements", false);
+        }
         if (projectName == null || projectName.isBlank()) {
             throw new MetadataOperationException(
                     MetadataOperationCode.KNOWLEDGE_REQUIRED,

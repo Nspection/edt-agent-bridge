@@ -541,6 +541,21 @@ public class MetadataRequestValidationService {
             Boolean autoFillAvailableFields,
             Boolean useQueryGroupIfPossible
     ) {
+        return normalizeDcsUpsertQueryDatasetPayload(projectName, ownerFqn, datasetName, query,
+                dataSource, autoFillAvailableFields, useQueryGroupIfPossible, null, null);
+    }
+
+    public Map<String, Object> normalizeDcsUpsertQueryDatasetPayload(
+            String projectName,
+            String ownerFqn,
+            String datasetName,
+            String query,
+            String dataSource,
+            Boolean autoFillAvailableFields,
+            Boolean useQueryGroupIfPossible,
+            String templateName,
+            String removeField
+    ) {
         DcsUpsertQueryDatasetRequest request = new DcsUpsertQueryDatasetRequest(
                 projectName,
                 ownerFqn,
@@ -548,12 +563,14 @@ public class MetadataRequestValidationService {
                 query,
                 dataSource,
                 autoFillAvailableFields,
-                useQueryGroupIfPossible);
+                useQueryGroupIfPossible, templateName, removeField);
         request.validate();
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("project", request.normalizedProjectName()); //$NON-NLS-1$
         payload.put("owner_fqn", request.normalizedOwnerFqn()); //$NON-NLS-1$
+        if (templateName != null) payload.put("template_name", templateName.trim());
+        if (removeField != null) payload.put("remove_field", removeField.trim());
         payload.put("dataset_name", request.normalizedDatasetName()); //$NON-NLS-1$
         if (request.normalizedQuery() != null) {
             payload.put("query", request.normalizedQuery()); //$NON-NLS-1$
@@ -1340,7 +1357,9 @@ public class MetadataRequestValidationService {
                         asOptionalString(request.payload().get("query")), //$NON-NLS-1$
                         asOptionalString(request.payload().get("data_source")), //$NON-NLS-1$
                         asOptionalBoolean(request.payload().get("auto_fill_available_fields")), //$NON-NLS-1$
-                        asOptionalBoolean(request.payload().get("use_query_group_if_possible"))); //$NON-NLS-1$
+                        asOptionalBoolean(request.payload().get("use_query_group_if_possible")),
+                        asOptionalString(request.payload().get("template_name")),
+                        asOptionalString(request.payload().get("remove_field"))); //$NON-NLS-1$
                 checks.add("Операция dcs_upsert_query_dataset валидирована по обязательным полям."); //$NON-NLS-1$
                 yield payload;
             }
