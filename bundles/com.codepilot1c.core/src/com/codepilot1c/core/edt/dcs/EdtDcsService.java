@@ -999,42 +999,56 @@ public class EdtDcsService {
         }
     }
 
+    private static Element requireAttributeSchema(Document document, String command) {
+        Element root = document.getDocumentElement();
+        if (DcsFieldRemoval.nativeSchema(root)) {
+            throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,
+                    command + " is unsupported for native Template.dcs. No changes written.", false);
+        }
+        return root;
+    }
+
     private DcsUpsertParameterResult upsertExternalParameter(
             DcsUpsertParameterRequest request,
             ExternalDcsSchema externalSchema
     ) {
         try {
             Document document = readDcsDocument(externalSchema.file());
-            Element root = document.getDocumentElement();
-            Element parameter = findChildByKey(root, "parameters", "name", request.normalizedParameterName()); //$NON-NLS-1$ //$NON-NLS-2$
-            boolean created = false;
-            if (parameter == null) {
-                parameter = document.createElementNS(DCS_SCHEMA_NS, "parameters"); //$NON-NLS-1$
-                parameter.setAttribute("name", request.normalizedParameterName()); //$NON-NLS-1$
-                root.appendChild(parameter);
-                created = true;
-            }
-            setOptional(parameter, "expression", request.normalizedExpression()); //$NON-NLS-1$
-            setOptional(parameter, "availableAsField", request.availableAsField()); //$NON-NLS-1$
-            setOptional(parameter, "valueListAllowed", request.valueListAllowed()); //$NON-NLS-1$
-            setOptional(parameter, "denyIncompleteValues", request.denyIncompleteValues()); //$NON-NLS-1$
-            setOptional(parameter, "useRestriction", request.useRestriction()); //$NON-NLS-1$
+            var result = updateParameter(document, request);
             writeDcsDocument(externalSchema.file(), document);
-            return new DcsUpsertParameterResult(
-                    request.normalizedProjectName(),
-                    request.normalizedOwnerFqn(),
-                    attr(parameter, "name"), //$NON-NLS-1$
-                    created,
-                    attr(parameter, "expression"), //$NON-NLS-1$
-                    boolAttr(parameter, "availableAsField", true), //$NON-NLS-1$
-                    boolAttr(parameter, "valueListAllowed", false), //$NON-NLS-1$
-                    boolAttr(parameter, "denyIncompleteValues", false), //$NON-NLS-1$
-                    boolAttr(parameter, "useRestriction", false)); //$NON-NLS-1$
+            return result;
         } catch (MetadataOperationException e) {
             throw e;
         } catch (RuntimeException e) {
             throw externalDcsMutationFailed(externalSchema.file(), e);
         }
+    }
+
+    DcsUpsertParameterResult updateParameter(Document document, DcsUpsertParameterRequest request) {
+        Element root = requireAttributeSchema(document, "upsert_param");
+        Element parameter = findChildByKey(root, "parameters", "name", request.normalizedParameterName()); //$NON-NLS-1$ //$NON-NLS-2$
+        boolean created = false;
+        if (parameter == null) {
+            parameter = document.createElementNS(DCS_SCHEMA_NS, "parameters"); //$NON-NLS-1$
+            parameter.setAttribute("name", request.normalizedParameterName()); //$NON-NLS-1$
+            root.appendChild(parameter);
+            created = true;
+        }
+        setOptional(parameter, "expression", request.normalizedExpression()); //$NON-NLS-1$
+        setOptional(parameter, "availableAsField", request.availableAsField()); //$NON-NLS-1$
+        setOptional(parameter, "valueListAllowed", request.valueListAllowed()); //$NON-NLS-1$
+        setOptional(parameter, "denyIncompleteValues", request.denyIncompleteValues()); //$NON-NLS-1$
+        setOptional(parameter, "useRestriction", request.useRestriction()); //$NON-NLS-1$
+        return new DcsUpsertParameterResult(
+                request.normalizedProjectName(),
+                request.normalizedOwnerFqn(),
+                attr(parameter, "name"), //$NON-NLS-1$
+                created,
+                attr(parameter, "expression"), //$NON-NLS-1$
+                boolAttr(parameter, "availableAsField", true), //$NON-NLS-1$
+                boolAttr(parameter, "valueListAllowed", false), //$NON-NLS-1$
+                boolAttr(parameter, "denyIncompleteValues", false), //$NON-NLS-1$
+                boolAttr(parameter, "useRestriction", false)); //$NON-NLS-1$
     }
 
     private DcsUpsertCalculatedFieldResult upsertExternalCalculatedField(
@@ -1043,30 +1057,35 @@ public class EdtDcsService {
     ) {
         try {
             Document document = readDcsDocument(externalSchema.file());
-            Element root = document.getDocumentElement();
-            Element field = findChildByKey(root, "calculatedFields", "dataPath", request.normalizedDataPath()); //$NON-NLS-1$ //$NON-NLS-2$
-            boolean created = false;
-            if (field == null) {
-                field = document.createElementNS(DCS_SCHEMA_NS, "calculatedFields"); //$NON-NLS-1$
-                field.setAttribute("dataPath", request.normalizedDataPath()); //$NON-NLS-1$
-                root.appendChild(field);
-                created = true;
-            }
-            setOptional(field, "expression", request.normalizedExpression()); //$NON-NLS-1$
-            setOptional(field, "presentationExpression", request.normalizedPresentationExpression()); //$NON-NLS-1$
+            var result = updateCalculatedField(document, request);
             writeDcsDocument(externalSchema.file(), document);
-            return new DcsUpsertCalculatedFieldResult(
-                    request.normalizedProjectName(),
-                    request.normalizedOwnerFqn(),
-                    attr(field, "dataPath"), //$NON-NLS-1$
-                    created,
-                    attr(field, "expression"), //$NON-NLS-1$
-                    attr(field, "presentationExpression")); //$NON-NLS-1$
+            return result;
         } catch (MetadataOperationException e) {
             throw e;
         } catch (RuntimeException e) {
             throw externalDcsMutationFailed(externalSchema.file(), e);
         }
+    }
+
+    DcsUpsertCalculatedFieldResult updateCalculatedField(Document document, DcsUpsertCalculatedFieldRequest request) {
+        Element root = requireAttributeSchema(document, "upsert_field");
+        Element field = findChildByKey(root, "calculatedFields", "dataPath", request.normalizedDataPath()); //$NON-NLS-1$ //$NON-NLS-2$
+        boolean created = false;
+        if (field == null) {
+            field = document.createElementNS(DCS_SCHEMA_NS, "calculatedFields"); //$NON-NLS-1$
+            field.setAttribute("dataPath", request.normalizedDataPath()); //$NON-NLS-1$
+            root.appendChild(field);
+            created = true;
+        }
+        setOptional(field, "expression", request.normalizedExpression()); //$NON-NLS-1$
+        setOptional(field, "presentationExpression", request.normalizedPresentationExpression()); //$NON-NLS-1$
+        return new DcsUpsertCalculatedFieldResult(
+                request.normalizedProjectName(),
+                request.normalizedOwnerFqn(),
+                attr(field, "dataPath"), //$NON-NLS-1$
+                created,
+                attr(field, "expression"), //$NON-NLS-1$
+                attr(field, "presentationExpression")); //$NON-NLS-1$
     }
 
     private MetadataOperationException externalDcsMutationFailed(IFile file, RuntimeException e) {
