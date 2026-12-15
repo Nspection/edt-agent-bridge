@@ -3,8 +3,8 @@
     ".nojekyll": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "LICENSE": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0",
     "THIRD_PARTY_NOTICES.md": "5794297f6002a2d28c9a566df9f707f3b76bcc2f7bc226b6df1cc1dbb67139d5",
-    "artifacts.jar": "88a791882c7777c910a8cf83eb925c6db746e74cb7c9d07b1ba5ad5a4a356554",
-    "content.jar": "2c9ae902c5472aaec0bfc48a858385f5193ec23b339820c4b0ae1e69e5621b37",
+    "artifacts.jar": "6a0cbf6d4e9129838148a8e383f6fe991d858c67375a8c4a2235422d60e59f60",
+    "content.jar": "22006ef35f64428eb05b091650b12bb053487d73859038696df345c3385cd431",
     "downloads/AgentHost.epf": "acee865f2a5e7ea51876300839241c340248c9ad5a3663c35f6239e2d55b6986",
     "downloads/SHA256SUMS.txt": "bb1a93d1fd2c662a9afad5afed3cba8d67991cd8a334642a35d9df74244d7520",
     "downloads/agent-host-native-windows-x64.zip": "607d0bad5847594d067cb9a360464e4747eb03e140dce881fbcf2e80a7e9a214",
@@ -145,27 +145,26 @@
     "downloads/edt-agent-bridge-1.4.0.20261209zbridge5a4-update-site.zip": "d9b5c75e38eaf303e68adc80ceec44f4b6499726b51e5a0e2f73a312a10c18f1",
     "downloads/edt-agent-bridge-1.4.0.20261210zbridge8r1-update-site.zip": "444fa9c6b5dcde068d95f797eb29ac68c9ee4bf2e98168defed90d18efed2d46",
     "downloads/edt-agent-bridge-1.4.0.20261213zbridge11r1-update-site.zip": "19271317cc1d0f2043457f6da4903de8852e0b17e628f7d29c2979900e3149f3",
-    "features/com.codepilot1c.feature_1.4.0.20261213zbridge11r1.jar": "f68361047e2d05f8d774de3306fe8170ac5bddc90ce087bf95695219887f04ac",
-    "index.html": "e03214f2c471f0309d1aad69aa3b287279782d8d901e3c98cf80595af319c493",
-    "plugins/com.codepilot1c.core_1.4.0.20261213zbridge11r1.jar": "69d61a851f92b5b2df3e3e5b329a82388900dcf76587879aad1ff3c9e9446b7f",
-    "plugins/com.codepilot1c.ui_1.4.0.20261213zbridge11r1.jar": "bad74f41012b056bf32ca08f1969e6701d4c3bfa304b4ee7507f1b89fa410e87"
+    "downloads/edt-agent-bridge-1.4.0.20261215zbridge15r1-update-site.zip": "bcc2a60624a89fdcaea53ef8e618e996cc379541d54fe5f1f086d742f02bedec",
+    "features/com.codepilot1c.feature_1.4.0.20261215zbridge15r1.jar": "12370a8a5adc57b63a7cecea9b41392683586ff6601d72af080ec2c76b232007",
+    "index.html": "7863d40ebe554571d7660263a7cdcdea256bd0bcde650e9a1e3643f0e609e93d",
+    "plugins/com.codepilot1c.core_1.4.0.20261215zbridge15r1.jar": "138076e105c51eb7ba40c0dfa52b67ebaebb4f1b14227590302cab63f6716a82",
+    "plugins/com.codepilot1c.ui_1.4.0.20261215zbridge15r1.jar": "a8e5c7ae49377063669e63c7cccbbd8b933d7b3f9c6666fb29e5286d1f58e4c9"
   },
   "license": "AGPL-3.0",
   "product": "EDT Agent Bridge",
-  "source": "https://github.com/Nspection/edt-agent-bridge/tree/561383bc1f4ff35fe34d9eda8ac9ab184b97583d",
-  "source_commit": "561383bc1f4ff35fe34d9eda8ac9ab184b97583d",
-  "source_tree": "6f827be8e291915974b0c2efa7a265aee0fb105e",
+  "source": "https://github.com/Nspection/edt-agent-bridge/tree/9bb24696b40bc95f8b8e8ef015cba3f730e95882",
+  "source_commit": "9bb24696b40bc95f8b8e8ef015cba3f730e95882",
+  "source_tree": "2be9a0ab08ccc072d7a4a22a70209736a706082d",
   "validation": {
-    "java_tests_passed": 1850,
+    "java_tests_passed": 1858,
     "merged_tree_identical": true,
     "native_windows_contract": "passed",
-    "package_archive_sha256": "19271317cc1d0f2043457f6da4903de8852e0b17e628f7d29c2979900e3149f3",
-    "targeted_java_tests_passed": 30,
-    "verification_run_id": "4a2cc9292e334388a5f706297979f4c9",
+    "package_archive_sha256": "bcc2a60624a89fdcaea53ef8e618e996cc379541d54fe5f1f086d742f02bedec",
+    "verification_run_id": "4f3dc66ea12e48b19432f27f9000a996",
     "verified_squash_trees": [
-      152,
-      154
+      156
     ]
   },
-  "version": "1.4.0.20261213zbridge11r1"
+  "version": "1.4.0.20261215zbridge15r1"
 }
