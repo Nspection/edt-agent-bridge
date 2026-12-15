@@ -589,18 +589,11 @@ public final class DirectTestClientService {
             String job=queueAction(BackgroundJobRegistry.getInstance(),journal,record,()->{
                 Map<String,Object> result;
                 try{var currentState=load(id);verifyTarget(currentState);requireConsent(currentState);}catch(Exception unavailable){var rejected=new LinkedHashMap<String,Object>(Map.of("success",false,"outcome_unknown",false,"action_dispatched",false,"state","rejected","message","Live client binding changed before dispatch"));var completed=journal.read(operation);completed.put("result",rejected);completed.put("state","failed");journal.write(operation,completed);return JSON.toJson(correlatedResult(rejected,payload,operation));}
-                if(("table_read".equals(payload.get("action"))||"table_set".equals(payload.get("action")))
-                        && payload.get("expected_form") instanceof String form && payload.get("table") instanceof String table) {
-                    try {
-                        String project=String.valueOf(state.get("project"));
-                        if("EQUAL".equals(runtime.synchronizationState(project).get("equality"))) {
-                            var metadata=new com.codepilot1c.core.edt.metadata.EdtMetadataService();
-                            wirePayload.put("_selection_mode",metadata.tableSelectionMode(project,form,table));
-                        }
-                    } catch(RuntimeException unavailable) {
-                        // Unknown model capability never authorizes navigation without a current row.
-                    }
-                }
+                DirectClientTransport.attachTableModes(wirePayload,(form,table)->{
+                    String project=String.valueOf(state.get("project"));
+                    if(!"EQUAL".equals(runtime.synchronizationState(project).get("equality")))return "unknown";
+                    return new com.codepilot1c.core.edt.metadata.EdtMetadataService().tableSelectionMode(project,form,table);
+                });
                 try{result=pipe(id).call(wirePayload);}catch(Exception unavailable){result=DirectClientTransport.failure(unavailable,true);}
                 if(!dialog&&Boolean.TRUE.equals(result.get("dialog_available")))result.put("next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_test_client","args",Map.of("action","dialog_inspect","client_id",id,"blocking_operation_id",operation))));
                 DirectClientTransport.describeRecovery(result,id);

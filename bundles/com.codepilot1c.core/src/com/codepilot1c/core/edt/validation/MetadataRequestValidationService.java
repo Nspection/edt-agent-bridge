@@ -1276,11 +1276,17 @@ public class MetadataRequestValidationService {
                         asListOfMaps(request.payload().get("layout"))); //$NON-NLS-1$
                 checks.add("Операция apply_form_recipe валидирована по обязательным полям."); //$NON-NLS-1$
                 if(gateway.isEdtAvailable()){
-                    var service=new com.codepilot1c.core.edt.metadata.EdtMetadataService(gateway);var layout=asListOfMaps(payload.get("layout"));service.validateNewGroupProperties(layout);
-                    String existing=asString(payload.get("form_fqn"));var recipeMode=FormRecipeMode.fromOptionalString(asString(payload.get("mode")));
-                    if(existing!=null&&!existing.isBlank()&&recipeMode!=FormRecipeMode.CREATE) {
+                    var service=new com.codepilot1c.core.edt.metadata.EdtMetadataService(gateway);
+                    var layout=asListOfMaps(payload.get("layout"));
+                    var recipeMode=FormRecipeMode.fromOptionalString(asString(payload.get("mode")));
+                    if(recipeMode==FormRecipeMode.CREATE) {
+                        service.validateNewGroupProperties(layout);
+                    }else{
+                        var target=service.resolveRecipeTarget(asString(payload.get("form_fqn")),
+                                asString(payload.get("owner_fqn")),asString(payload.get("name")),
+                                FormUsage.fromOptionalString(asString(payload.get("usage"))));
                         checks.addAll(service.validateFormModelContext(new UpdateFormModelRequest(
-                                coalesceProject(request.projectName(),payload),existing,layout),
+                                coalesceProject(request.projectName(),payload),target.fqn(),layout),
                                 asListOfMaps(payload.get("attributes")),recipeMode));
                     }
                 }

@@ -69,4 +69,18 @@ public class DirectClientTransportTest {
   record.put("outcome_unknown",true);
   assertTrue(DirectClientTransport.shouldClose(record));
  }
+
+ @Test public void batchTableModesAreScopedToEachFormAndNeverWrittenToTheJournal(){
+  var read=Map.<String,Object>of("action","table_read","table","Lines","expected_form","First");
+  var set=Map.<String,Object>of("action","table_set","table","Lines","expected_form","Second");
+  var inherited=Map.<String,Object>of("action","table_read","table","Lines");
+  var payload=Map.<String,Object>of("action","batch","expected_form","First","steps",List.of(read,set,inherited));
+  var wire=DirectClientTransport.wirePayload(payload,"id");
+  DirectClientTransport.attachTableModes(wire,(form,table)->form.equals("First")?"MULTI_ROW":"SINGLE_ROW");
+  var steps=(List<?>)wire.get("steps");
+  assertEquals("MULTI_ROW",((Map<?,?>)steps.get(0)).get("_selection_mode"));
+  assertEquals("SINGLE_ROW",((Map<?,?>)steps.get(1)).get("_selection_mode"));
+  assertEquals("First",((Map<?,?>)steps.get(2)).get("_selection_form"));
+  assertFalse(AgentResponses.JSON.toJson(payload).contains("_selection"));
+ }
 }

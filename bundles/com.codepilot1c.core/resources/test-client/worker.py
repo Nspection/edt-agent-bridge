@@ -734,6 +734,9 @@ class Worker:
             return WindowEngine(self, Rejected).scroll_table(
                 request, public, (*signature, public["title"]), titles, column_title)
         if action in {"table_read", "table_select", "table_add", "table_set", "table_open"}:
+            # A preceding batch step can navigate away from the initial form.
+            if "_selection_form" in request and request["_selection_form"] != public.get("form_name"):
+                request = dict(request, _selection_mode=None)
             table_result = TableEngine(self, Rejected).run(request, None if batch else snapshot)
             if not table_result["success"]:
                 return dict(success=False,action=action,action_dispatched=self.dispatched,postcondition_verified=False,reason=table_result.get("reason","table_postcondition_failed"),table=table_result)

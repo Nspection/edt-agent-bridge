@@ -12,6 +12,34 @@ public final class DirectClientTransport {
  static Map<String,Object> wirePayload(Map<String,Object> payload,String operationId){
   var wire=new LinkedHashMap<>(payload);wire.put("_operation_id",operationId);validatePayload(wire);return wire;
  }
+ @FunctionalInterface interface SelectionMode { String resolve(String form,String table) throws Exception; }
+
+ // The journal hashes the original request. Only enrich copies sent to the worker.
+ static void attachTableModes(Map<String,Object> wire,SelectionMode resolver){
+  if("batch".equals(wire.get("action")) && wire.get("steps") instanceof List<?> steps){
+   var copies=new ArrayList<Map<String,Object>>(steps.size());
+   for(Object value:steps){
+    var step=new LinkedHashMap<String,Object>();
+    ((Map<?,?>)value).forEach((key,item)->step.put(String.valueOf(key),item));
+    attachTableMode(step,wire.get("expected_form"),resolver);
+    copies.add(step);
+   }
+   wire.put("steps",copies);
+  }else attachTableMode(wire,null,resolver);
+ }
+ private static void attachTableMode(Map<String,Object> step,Object initialForm,SelectionMode resolver){
+  if(!"table_read".equals(step.get("action"))&&!"table_set".equals(step.get("action")))return;
+  if(!(step.getOrDefault("expected_form",initialForm) instanceof String form)||form.isBlank()
+      ||!(step.get("table") instanceof String table))return;
+  try{
+   String mode=resolver.resolve(form,table);
+   if(!"SINGLE_ROW".equals(mode)&&!"MULTI_ROW".equals(mode))return;
+   step.put("_selection_mode",mode);
+   if(!step.containsKey("expected_form"))step.put("_selection_form",form);
+  }catch(Exception unavailable){
+   // An unknown design-time capability cannot authorize a scan without a current row.
+  }
+ }
  static boolean canReconnect(Map<String,Object> result){
   return activeWindowWithoutReply(result) && Boolean.FALSE.equals(result.get("action_dispatched"))
     && Boolean.FALSE.equals(result.get("outcome_unknown")) && "not_dispatched".equals(result.get("execution_state"))

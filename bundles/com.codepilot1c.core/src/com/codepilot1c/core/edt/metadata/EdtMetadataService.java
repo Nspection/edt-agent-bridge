@@ -1350,6 +1350,15 @@ public class EdtMetadataService {
         return false;
     }
 
+    public record RecipeTarget(String fqn,String name,FormUsage usage) {}
+
+    public RecipeTarget resolveRecipeTarget(String formFqn,String ownerFqn,String name,FormUsage usage) {
+        if(formFqn!=null&&!formFqn.isBlank())return new RecipeTarget(formFqn,name,usage);
+        FormUsage effectiveUsage=resolveEffectiveFormUsage(ownerFqn,name,usage);
+        String effectiveName=resolveEffectiveFormName(ownerFqn,name,effectiveUsage);
+        return new RecipeTarget(ownerFqn+".Form."+effectiveName,effectiveName,effectiveUsage);
+    }
+
     public FormRecipeResult applyFormRecipe(FormRecipeRequest request) {
         String opId = LogSanitizer.newId("edt-form-recipe"); //$NON-NLS-1$
         long startedAt = System.currentTimeMillis();
@@ -1384,14 +1393,10 @@ public class EdtMetadataService {
                     opId, request.projectName(), requestedFormFqn);
         }
 
-        String formFqn = requestedFormFqn;
-        FormUsage effectiveUsage = usage;
-        String effectiveName = requestedName;
-        if (formFqn == null || formFqn.isBlank()) {
-            effectiveUsage = resolveEffectiveFormUsage(ownerFqn, requestedName, usage);
-            effectiveName = resolveEffectiveFormName(ownerFqn, requestedName, effectiveUsage);
-            formFqn = ownerFqn + ".Form." + effectiveName; //$NON-NLS-1$
-        }
+        var target=resolveRecipeTarget(requestedFormFqn,ownerFqn,requestedName,usage);
+        String formFqn=target.fqn();
+        FormUsage effectiveUsage=target.usage();
+        String effectiveName=target.name();
         FormUsage usageForDefault = effectiveUsage != null
                 ? effectiveUsage
                 : resolveEffectiveFormUsage(ownerFqn, effectiveName, usage);

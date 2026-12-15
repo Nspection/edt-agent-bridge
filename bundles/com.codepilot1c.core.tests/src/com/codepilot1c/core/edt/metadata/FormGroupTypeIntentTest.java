@@ -231,4 +231,13 @@ public class FormGroupTypeIntentTest {
     ()->service.validateAttributeSequence(model,java.util.List.of(create,create)));
   assertTrue(model.getAttributes().isEmpty());
  }
+
+ @Test public void ownerAndNameResolveTheSameRecipeTargetAsAnExplicitForm(){
+  var service=new EdtMetadataService();
+  String owner="DataProcessor.Fixture";
+  String fqn="DataProcessor.Fixture.Form.FixtureForm";
+  assertEquals(fqn,service.resolveRecipeTarget(null,owner,"FixtureForm",null).fqn());
+  assertEquals(fqn,service.resolveRecipeTarget(fqn,null,null,null).fqn());
+  assertEquals("Catalog.Person.Form.ФормаЭлемента",service.resolveRecipeTarget(null,"Catalog.Person",null,null).fqn());
+ }
 }
