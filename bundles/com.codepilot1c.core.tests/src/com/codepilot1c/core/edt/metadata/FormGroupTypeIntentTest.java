@@ -202,4 +202,42 @@ public class FormGroupTypeIntentTest {
         assertFalse("must not include 'item_id=' when id is blank:\n" + msg, //$NON-NLS-1$
                 msg.contains("item_id=")); //$NON-NLS-1$
     }
+
+ @Test public void validationFollowsNewPictureFieldBeforeApply(){
+  var service=new EdtMetadataService();
+  var field=Map.<String,Object>of("op","add_field","name","Icon","field_type","PICTURE_FIELD","parent_item_id",22);
+  var patch=Map.<String,Object>of("op","set_item","item_name","Icon","set",Map.of("extInfo.valuesPicture","CommonPicture.Icon"));
+  var failure=org.junit.Assert.assertThrows(MetadataOperationException.class,
+    ()->service.validateNewGroupProperties(java.util.List.of(field,patch)));
+  assertTrue(failure.getMessage(),failure.getMessage().contains("operations[1] set_item"));
+  assertTrue(failure.getMessage(),failure.getMessage().contains("valuesPicture"));
+  failure=org.junit.Assert.assertThrows(MetadataOperationException.class,
+    ()->service.validateNewGroupProperties(java.util.List.of(Map.of("op","add_decoration"))));
+  assertTrue(failure.getMessage(),failure.getMessage().contains("operations[0] add_decoration"));
+  service.validateNewGroupProperties(java.util.List.of(Map.of("op","add_field","name","Days","field_type","INPUT_FIELD","data_path","Days")));
+ }
+
+ @Test public void recipeAttributeActionsFollowPreviousSteps(){
+  var service=new EdtMetadataService();
+  var model=com._1c.g5.v8.dt.form.model.FormFactory.eINSTANCE.createForm();
+  var create=Map.<String,Object>of("action","create","name","Days","type","ValueList");
+  var update=Map.<String,Object>of("action","update","name","Days");
+  var upsert=Map.<String,Object>of("action","upsert","name","Days","type","ValueList");
+  service.validateAttributeSequence(model,java.util.List.of(create,update));
+  service.validateAttributeSequence(model,java.util.List.of(upsert,update));
+  org.junit.Assert.assertThrows(MetadataOperationException.class,
+    ()->service.validateAttributeSequence(model,java.util.List.of(update)));
+  org.junit.Assert.assertThrows(MetadataOperationException.class,
+    ()->service.validateAttributeSequence(model,java.util.List.of(create,create)));
+  assertTrue(model.getAttributes().isEmpty());
+ }
+
+ @Test public void ownerAndNameResolveTheSameRecipeTargetAsAnExplicitForm(){
+  var service=new EdtMetadataService();
+  String owner="DataProcessor.Fixture";
+  String fqn="DataProcessor.Fixture.Form.FixtureForm";
+  assertEquals(fqn,service.resolveRecipeTarget(null,owner,"FixtureForm",null).fqn());
+  assertEquals(fqn,service.resolveRecipeTarget(fqn,null,null,null).fqn());
+  assertEquals("Catalog.Person.Form.ФормаЭлемента",service.resolveRecipeTarget(null,"Catalog.Person",null,null).fqn());
+ }
 }

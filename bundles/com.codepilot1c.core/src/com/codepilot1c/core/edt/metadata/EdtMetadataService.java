@@ -550,30 +550,119 @@ public class EdtMetadataService {
     }
 
     public void validateNewGroupProperties(List<Map<String,Object>> operations) {
-        var drafts = new java.util.HashMap<String,FormGroup>();
+        var drafts = new java.util.HashMap<String,FormItem>();
+        int index=0;
         for (var operation : operations) {
-            String kind=normalizeToken(asString(operation.get("op")));
-            if (java.util.Set.of("addgroup","creategroup").contains(kind)) {
-                var set=extractOperationSet(operation);var group=FormFactory.eINSTANCE.createFormGroup();group.setName(asString(operation.get("name")));group.setType(resolveRequestedGroupType(operation,set));ensureFormGroupExtInfo(group);
-                applyFormPropertySet(group,stripMapKeysIgnoreCase(set,"name","title","group_type","type"));
-                if(group.getName()!=null)drafts.put(group.getName().toLowerCase(java.util.Locale.ROOT),group);
-            } else if (java.util.Set.of("setitemprops","setitem","updateitem","set").contains(kind)) {
-                String target=asString(getMapValueIgnoreCase(operation,"item_name"));var group=target==null?null:drafts.get(target.toLowerCase(java.util.Locale.ROOT));
-                if(group!=null){applyFormPropertySet(group,extractOperationSet(operation));drafts.put(group.getName().toLowerCase(java.util.Locale.ROOT),group);}
+            try {
+                validateFormOperationParams(operation,asString(operation.get("op")));
+                String kind=normalizeToken(asString(operation.get("op")));
+                if(!FORM_OPERATIONS.contains(kind))throw new MetadataOperationException(
+                        MetadataOperationCode.INVALID_METADATA_CHANGE,"Unsupported form operation: "+operation.get("op"),false);
+                if (java.util.Set.of("addgroup","creategroup").contains(kind)) {
+                    var set=extractOperationSet(operation);var group=FormFactory.eINSTANCE.createFormGroup();group.setName(asString(operation.get("name")));group.setType(resolveRequestedGroupType(operation,set));ensureFormGroupExtInfo(group);
+                    applyFormPropertySet(group,stripMapKeysIgnoreCase(set,"name","title","group_type","type"));
+                    if(group.getName()!=null)drafts.put(group.getName().toLowerCase(java.util.Locale.ROOT),group);
+                } else if (java.util.Set.of("addfield","createfield").contains(kind)) {
+                    var field=FormFactory.eINSTANCE.createFormField();
+                    field.setName(asString(operation.get("name")));
+                    applyFormPropertySet(field,stripMapKeysIgnoreCase(extractAddFieldSet(operation),"name","title","data_path","dataPath"));
+                    ensureFormFieldExtInfo(field);
+                    if(field.getName()!=null)drafts.put(field.getName().toLowerCase(java.util.Locale.ROOT),field);
+                } else if (java.util.Set.of("setitemprops","setitem","updateitem","set").contains(kind)) {
+                    String target=asString(getMapValueIgnoreCase(operation,"item_name"));var draft=target==null?null:drafts.get(target.toLowerCase(java.util.Locale.ROOT));
+                    if(draft!=null){
+                        var patch=extractOperationSet(operation);
+                        rejectTableAsSetItemType(operation,patch,draft);
+                        applyFormPropertySet(draft,patch);
+                        drafts.remove(target.toLowerCase(java.util.Locale.ROOT));
+                        if(draft.getName()!=null)drafts.put(draft.getName().toLowerCase(java.util.Locale.ROOT),draft);
+                    }
+                }
+            } catch(MetadataOperationException invalid) {
+                throw new MetadataOperationException(invalid.getCode(),"operations["+index+"] "+operation.get("op")+": "+invalid.getMessage(),false);
             }
+            index++;
         }
     }
 
+    private static final java.util.Set<String> FORM_OPERATIONS=java.util.Set.of(
+            "setformprops","setformproperties","setform","addgroup","creategroup",
+            "addfield","createfield","addtable","createtable","setitemprops",
+            "setitem","updateitem","set","removeitem","deleteitem",
+            "moveitem","addcommand","createcommand","removecommand","removecolumn",
+            "addbutton","createbutton","addeventhandler","seteventhandler","removeeventhandler");
+
+    /** Design-time selection capability only. Live row identity and values still require TestClient proof. */
+    public String tableSelectionMode(String projectName,String runtimeForm,String tableName) {
+        String[] parts=runtimeForm.split("[.]",-1);
+        if(parts.length!=4 || !("Форма".equals(parts[2])||"Form".equals(parts[2])))return "unknown";
+        String owner=switch(parts[0]){
+            case "Обработка" -> "DataProcessor";
+            case "Документ" -> "Document";
+            case "Справочник" -> "Catalog";
+            case "Отчет" -> "Report";
+            default -> parts[0];
+        };
+        String fqn=owner+"."+parts[1]+".Form."+parts[3];
+        IProject project=requireProject(projectName);
+        Configuration configuration=gateway.getConfigurationProvider().getConfiguration(project);
+        return executeRead(project,tx->{
+            MdObject object=resolveObjectForTransaction(project,asPlatformTransaction(tx),
+                    toTransactionConfigurationOrNull(tx,configuration),fqn);
+            if(!(object instanceof BasicForm form))return "unknown";
+            var item=findFormItem(resolveManagedFormModel(form,fqn),null,tableName);
+            if(!(item instanceof Table table)||table.getSelectionMode()==null)return "unknown";
+            return table.getSelectionMode().name();
+        });
+    }
+
     public List<String> validateFormModelContext(UpdateFormModelRequest request) {
+        return validateFormModelContext(request,List.of(),FormRecipeMode.UPDATE);
+    }
+
+    void validateAttributeSequence(Form model,List<Map<String,Object>> attributes) {
+        var names=new java.util.HashSet<String>();
+        var ids=new java.util.HashMap<Integer,String>();
+        for(var attribute:model.getAttributes()){
+            var name=normalizeToken(attribute.getName());
+            names.add(name);
+            ids.put(attribute.getId(),name);
+        }
+        for(int i=0;i<attributes.size();i++){
+            var descriptor=attributes.get(i);
+            String action=resolveFormAttributeAction(descriptor);
+            Integer id=asOptionalInteger(getMapValueIgnoreCase(descriptor,"id"),"attribute.id");
+            if(id==null)id=asOptionalInteger(getMapValueIgnoreCase(descriptor,"attribute_id"),"attribute.id");
+            String name=asString(getMapValueIgnoreCase(descriptor,"name"));
+            if(name==null)name=asString(getMapValueIgnoreCase(descriptor,"attribute_name"));
+            if(name==null)name=asString(getMapValueIgnoreCase(descriptor,"attribute"));
+            String key=ids.getOrDefault(id,normalizeToken(name));
+            boolean exists=names.contains(key);
+            if(exists&&"create".equals(action)||!exists&&"update".equals(action))
+                throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,
+                    "attributes["+i+"] "+action+": form attribute "+(exists?"already exists: ":"not found: ")+(name!=null?name:id),false);
+            if("remove".equals(action)){
+                names.remove(key);
+                ids.values().remove(key);
+            }else names.add(key);
+        }
+    }
+
+    public List<String> validateFormModelContext(UpdateFormModelRequest request,
+            List<Map<String,Object>> attributes,FormRecipeMode mode) {
         validateNewGroupProperties(request.operations());
-        if (request.operations().isEmpty()) return java.util.List.of();
+        if (request.operations().isEmpty()&&attributes.isEmpty()) return java.util.List.of();
         IProject project = requireProject(request.projectName());
         Configuration configuration = gateway.getConfigurationProvider().getConfiguration(project);
         return executeRead(project, tx -> {
             IBmPlatformTransaction platform = asPlatformTransaction(tx);
             MdObject object = resolveObjectForTransaction(project, platform, toTransactionConfigurationOrNull(tx, configuration), request.formFqn());
-            if (!(object instanceof BasicForm basic)) throw new MetadataOperationException(MetadataOperationCode.METADATA_NOT_FOUND, "Form metadata not found", false);
+            if (!(object instanceof BasicForm basic)) {
+                if(mode==FormRecipeMode.UPSERT)return List.of("New form placement will be checked when the form is created.");
+                throw new MetadataOperationException(MetadataOperationCode.METADATA_NOT_FOUND, "Form metadata not found", false);
+            }
             Form model = resolveManagedFormModel(basic, request.formFqn());
+            if(!attributes.isEmpty())validateAttributeSequence(model,attributes);
             var checks = new java.util.ArrayList<String>();var created = new java.util.HashSet<String>();var propertyCopies = new java.util.HashMap<String,FormItem>();boolean changedContext = false;
             boolean precedingOperation = false;
             for (var op : request.operations()) {
@@ -593,7 +682,7 @@ public class EdtMetadataService {
                 }
                 if (java.util.Set.of("setitemprops", "setitem", "updateitem", "set").contains(kind)) {
                     String targetName=asString(getMapValueIgnoreCase(op,"item_name"));
-                    if(targetName!=null&&created.contains(targetName.toLowerCase(java.util.Locale.ROOT)))checks.add("Created group properties validated on detached typed drafts; final parent context checked atomically.");
+                    if(targetName!=null&&created.contains(targetName.toLowerCase(java.util.Locale.ROOT)))checks.add("New group and field properties checked on typed drafts. Final parent context checked atomically.");
                     else {
                         FormItem item=targetName==null?null:propertyCopies.get(targetName.toLowerCase(java.util.Locale.ROOT));
                         if(item==null)item=EcoreUtil.copy(resolveRequiredItem(model,op));
@@ -1261,6 +1350,15 @@ public class EdtMetadataService {
         return false;
     }
 
+    public record RecipeTarget(String fqn,String name,FormUsage usage) {}
+
+    public RecipeTarget resolveRecipeTarget(String formFqn,String ownerFqn,String name,FormUsage usage) {
+        if(formFqn!=null&&!formFqn.isBlank())return new RecipeTarget(formFqn,name,usage);
+        FormUsage effectiveUsage=resolveEffectiveFormUsage(ownerFqn,name,usage);
+        String effectiveName=resolveEffectiveFormName(ownerFqn,name,effectiveUsage);
+        return new RecipeTarget(ownerFqn+".Form."+effectiveName,effectiveName,effectiveUsage);
+    }
+
     public FormRecipeResult applyFormRecipe(FormRecipeRequest request) {
         String opId = LogSanitizer.newId("edt-form-recipe"); //$NON-NLS-1$
         long startedAt = System.currentTimeMillis();
@@ -1295,14 +1393,10 @@ public class EdtMetadataService {
                     opId, request.projectName(), requestedFormFqn);
         }
 
-        String formFqn = requestedFormFqn;
-        FormUsage effectiveUsage = usage;
-        String effectiveName = requestedName;
-        if (formFqn == null || formFqn.isBlank()) {
-            effectiveUsage = resolveEffectiveFormUsage(ownerFqn, requestedName, usage);
-            effectiveName = resolveEffectiveFormName(ownerFqn, requestedName, effectiveUsage);
-            formFqn = ownerFqn + ".Form." + effectiveName; //$NON-NLS-1$
-        }
+        var target=resolveRecipeTarget(requestedFormFqn,ownerFqn,requestedName,usage);
+        String formFqn=target.fqn();
+        FormUsage effectiveUsage=target.usage();
+        String effectiveName=target.name();
         FormUsage usageForDefault = effectiveUsage != null
                 ? effectiveUsage
                 : resolveEffectiveFormUsage(ownerFqn, effectiveName, usage);
@@ -1387,7 +1481,7 @@ public class EdtMetadataService {
             Form formModel = resolveManagedFormModel(basicForm, applyFormFqn);
             applyFormRootPropertiesIfNeeded(basicForm, request);
             FormAttributeRecipeStats stats = hasAttributes
-                    ? applyFormAttributeRecipe(formModel, request.attributes(), mode, transaction, preResolvedTypes, txConfiguration)
+                    ? applyFormAttributeRecipe(formModel, request.attributes(), transaction, preResolvedTypes, txConfiguration)
                     : new FormAttributeRecipeStats();
             List<String> summaries = hasLayoutOps
                     ? applyFormModelOperations(formModel, request.layoutOperations(), pendingStubs)
@@ -3100,7 +3194,9 @@ public class EdtMetadataService {
         if (existing != null && existing.getClass() == created.getClass()) {
             return existing;
         }
-        created = nativeCreation.createForm(created.eClass(),field);
+        // Detached validation drafts have no project transaction. Only create
+        // native defaults for items attached to the actual project model.
+        if(field.eResource()!=null)created = nativeCreation.createForm(created.eClass(),field);
         field.setExtInfo(created);
         return created;
     }
@@ -3564,7 +3660,6 @@ public class EdtMetadataService {
     private FormAttributeRecipeStats applyFormAttributeRecipe(
             Form formModel,
             List<Map<String, Object>> attributes,
-            FormRecipeMode mode,
             IBmPlatformTransaction transaction,
             Map<String, TypeItem> preResolvedTypes,
             Configuration txConfiguration
@@ -3631,7 +3726,7 @@ public class EdtMetadataService {
             boolean isUpdate = "update".equals(action); //$NON-NLS-1$
 
             if (existing == null) {
-                if (mode == FormRecipeMode.UPDATE || isUpdate) {
+                if (isUpdate) {
                     throw new MetadataOperationException(
                             MetadataOperationCode.METADATA_NOT_FOUND,
                             formAttributeNotFoundMessage(id, name), false);

@@ -288,4 +288,16 @@ public class RuntimePreparationServiceTest {
   var resumes=new java.util.concurrent.atomic.AtomicInteger();backend=new Fake(){public Map<String,Object> ready(String e,Map<String,Object> a,List<Map<String,Object>> r){return Map.of("ready",resumes.get()>0,"state","starting","client_id","client");}public Map<String,Object> resumeClient(String id){assertEquals("client",id);resumes.incrementAndGet();return Map.of("client_id",id);}};service=new RuntimePreparationService(root,backend);String id=(String)service.prepare(args()).get("preparation_id");assertEquals("awaiting_runtime",service.waitFor(id,15000).get("state"));service.resume(id);assertEquals(true,service.waitFor(id,15000).get("ready"));assertEquals(1,backend.starts);assertEquals(1,resumes.get());
  }
  @Test public void existingCandidateIsPassedToFinalStartWithoutAnotherPreparation()throws Exception{backend=new Fake(){public Map<String,Object> environment(){return Map.of("state","candidate","ready",false,"environment_id","env","verification_required",true);}public Map<String,Object> prepareEnvironment(java.util.function.Consumer<String> r){throw new AssertionError("Candidate must be verified by final start, not prepared again");}};service=new RuntimePreparationService(root,backend);assertEquals(true,prepare(args()).get("ready"));assertEquals(1,backend.starts);}
+
+ @Test public void explicitFullRequiresCanonicalUuidConfirmationAndKeyBeforeDispatch(){
+  var full=new com.codepilot1c.core.tools.development.EdtInfobaseFullTool();
+  var request=new LinkedHashMap<String,Object>(Map.of("project","fixture","expected_base_uuid",java.util.UUID.randomUUID().toString(),"confirm_full",false));
+  assertFalse(full.execute(request).join().isSuccess());
+  request.put("confirm_full",true);
+  assertFalse(full.execute(request).join().isSuccess());
+  request.put("idempotency_key","test");
+  request.put("expected_base_uuid","0-0-0-0-0");
+  assertFalse(full.execute(request).join().isSuccess());
+  assertTrue(new com.codepilot1c.core.tools.development.EdtInfobaseRefreshTool().getDescription().contains("edt_infobase_full"));
+ }
 }

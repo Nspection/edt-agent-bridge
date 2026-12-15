@@ -691,7 +691,7 @@ public class EdtRuntimeService {
 
     private void requireIncrementalUpdate(InfobaseReference infobase) throws Exception {
         if (fullReloadRequired(infobase)) {
-            throw new IllegalStateException("A FULL update is required; incremental repair refused");
+            throw new IllegalStateException("A FULL update is required; incremental repair refused. No update dispatched. Check edt_infobase_state and obtain separate FULL authorization before edt_infobase_full");
         }
     }
 

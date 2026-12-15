@@ -33,4 +33,14 @@ public class NativeRasterExchangeTest {
   try{exchange.require();fail("SDK callback rejection swallowed after paint");}catch(IllegalStateException expected){assertEquals("popup callback rejected",expected.getMessage());}
  }
 
+
+ @Test public void missingFrameDoesNotRecommendAnotherRaster()throws Exception {
+  var exchange=new NativeRasterExchange<String>();
+  var failure=assertThrows(FormProjectionGeneration.Unverified.class,exchange::require);
+  assertEquals("native_capture_not_produced",failure.reason);
+  var call=EdtEditorService.projectionInspection("owned");
+  var args=(java.util.Map<?,?>)((java.util.Map<?,?>)call.get("arguments")).get("args");
+  assertEquals(false,args.get("capture"));
+  assertEquals("list",args.get("mode"));
+ }
 }

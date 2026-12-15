@@ -138,11 +138,20 @@ public final class EdtEditorService {
         output.put("projection_freshness",freshness);output.put("ready",Boolean.TRUE.equals(freshness.get("verified")));output.put("success",Boolean.TRUE.equals(freshness.get("verified")));
         output.put("note","A completed native generation with stable BM/model/source is separate from visual correctness. Inspect the image; elapsed delay and pixel equality are not freshness proof.");
     }
+    static Map<String,Object> projectionInspection(String editorId) {
+        return Map.of("tool","edt.inspect","arguments",Map.of("op","edt_editor_form_preview",
+                "args",Map.of("editor_id",editorId,"mode","list","capture",false)));
+    }
+
     private static Map<String,Object> unverifiedProjection(Map<String,Object> args, FormProjectionGeneration.Unverified unverified){
         String reason = unverified.reason;
         String editorId = String.valueOf(args.get("editor_id"));
         var result = new LinkedHashMap<String,Object>(Map.of("editor_id",editorId,"success",false,"ready",false,"state","projection_unverified","reason",reason,
             "projection_freshness",Map.of("verified",false,"state",reason,"visual_correctness_verified",false),"model_mutation_performed",false,"editor_saved",false));
+        if ("native_capture_not_produced".equals(reason)) {
+            result.put("note","Native raster session completed without a frame. Inspect the selected element and active pages with list, capture=false. Check the visible form page and viewport in EDT before another capture. A snapshot cannot bypass this renderer.");
+            result.put("next_call",projectionInspection(editorId));
+        }
         if ("projection_unavailable".equals(reason) && unverified.member != null) {
             result.put("projection_availability", unverified.member);
             result.put("next_call", Map.of("tool", "edt.inspect", "arguments",
@@ -343,7 +352,7 @@ public final class EdtEditorService {
             if(FormSourceBinding.isFormEditor(editor.getClass())||String.valueOf(requestedFiles.get(id)).endsWith(".form")||(file!=null&&"form".equals(file.getFileExtension()))){
                 out.put("ready",false);out.put("projection_freshness",Map.of("verified",false,"state","snapshot_generation_unverified","visual_correctness_verified",false));
                 out.put("freshness_call",Map.of("tool","edt_editor_form_preview","arguments",Map.of("editor_id",id,"mode","refresh","capture",true)));
-                if(tabs.stream().anyMatch(tab->Boolean.TRUE.equals(tab.get("active"))&&"editors.form.pages.main".equals(tab.get("id")))){out.put("success",false);out.put("state","native_capture_requires_fresh_projection");out.put("next_call",Map.of("tool","edt.inspect","arguments",Map.of("op","edt_editor_form_preview","args",Map.of("editor_id",id,"mode","refresh","capture",true))));return out;}
+                if(tabs.stream().anyMatch(tab->Boolean.TRUE.equals(tab.get("active"))&&"editors.form.pages.main".equals(tab.get("id")))){out.put("success",false);out.put("state","native_capture_requires_fresh_projection");out.put("next_call",projectionInspection(id));out.put("note","Inspect the native page before requesting a fresh capture via edt_editor_form_preview. If no frame was produced, check the visible page and viewport in EDT first.");return out;}
             }
             if(shell.getMinimized()) { throw new IllegalStateException("EDT is still minimized; enable auto_restore or restore the window before capturing"); }
             page.activate(editor);

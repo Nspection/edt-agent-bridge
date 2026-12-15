@@ -46,7 +46,7 @@ public class ApplyFormRecipeTool extends AbstractTool {
                 },
                 "mode": {
                   "type": "string",
-                  "description": "Recipe application mode. Use recipe flow when the change is a repeatable higher-level form composition."
+                  "description": "Mode controls the form only. Explicit create and upsert attribute actions can add attributes even in update mode. Use recipe flow when the change is a repeatable higher-level form composition."
                 },
                 "form_fqn": {
                   "type": "string",
@@ -133,7 +133,7 @@ public class ApplyFormRecipeTool extends AbstractTool {
                   "items": {
                     "type": "object"
                   },
-                  "description": "Visual layout operations compatible with mutate_form_model. add_field creates a visual item only; data_path must point to an existing form attribute."
+                  "description": "Visual layout operations compatible with mutate_form_model. add_field creates a visual item only; data_path must point to an existing form attribute or one created by attributes in this recipe."
                 },
                 "validation_token": {
                   "type": "string",

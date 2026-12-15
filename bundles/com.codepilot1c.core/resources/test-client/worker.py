@@ -148,6 +148,7 @@ class Worker:
         finally:
             tc1c.socket.create_connection = original
         self.client = client
+        self.broken = False
         self.identity()
         return {"success": True, "transport": "testclient", "platform_version": client.platform_version}
 
@@ -733,6 +734,9 @@ class Worker:
             return WindowEngine(self, Rejected).scroll_table(
                 request, public, (*signature, public["title"]), titles, column_title)
         if action in {"table_read", "table_select", "table_add", "table_set", "table_open"}:
+            # A preceding batch step can navigate away from the initial form.
+            if "_selection_form" in request and request["_selection_form"] != public.get("form_name"):
+                request = dict(request, _selection_mode=None)
             table_result = TableEngine(self, Rejected).run(request, None if batch else snapshot)
             if not table_result["success"]:
                 return dict(success=False,action=action,action_dispatched=self.dispatched,postcondition_verified=False,reason=table_result.get("reason","table_postcondition_failed"),table=table_result)
@@ -1005,7 +1009,20 @@ class Worker:
                 self.client.RECV_TIMEOUT = self.operation_timeout_s
             if self.mutations_blocked and request.get("operation") in {"action", "batch", "recording_begin", "recording_finish"}:
                 raise Rejected("Previous mutation outcome is unknown; only observe/status/result are allowed")
+            recovering = getattr(self, "recover_observation", False)
+            if recovering:
+                if request.get("operation") != "observe":
+                    raise Rejected("Observe the original client before any further action")
+                self.recover_observation = False
+                self.snapshots.clear()
+                self.client = None
+                self.connect(dict(port=self.port, pid=self.pid, process_started_at=self.process_started_at,
+                                  platform_version=previous_client.platform_version,
+                                  startup_timeout_ms=max(1,min(20000,int((self.deadline-time.monotonic())*1000)))))
+                self.client._io_deadline = self.deadline
             result = self.dispatch(request)
+            if recovering:
+                result["observation_reconnected"] = True
             result["transport_state"] = "broken" if self.broken else "usable"
             if not result.get("success"):
                 result["diagnostics"] = self.diagnostics(started, result.get("state", "operation_failed"))
@@ -1047,6 +1064,13 @@ class Worker:
                             broken = self.broken = True
                             self.client.close()
             any_action = self.dispatched or any(r.get("action_dispatched") for r in self.partial)
+            if (broken and failure_kind == "wire_timeout" and not any_action and not self.mutations_blocked
+                    and request.get("operation") in {"action","observe","batch"}
+                    and self.rpc_count == 1 and self.last_rpc.get("method") == "GET_ACTIVE_WINDOW"
+                    and self.last_rpc.get("phase") == "incomplete_exchange"
+                    and self.last_rpc.get("socket_send_completed") is True and self.last_rpc.get("bytes_received") == 0):
+                self.recover_observation = True
+                diagnostics["observation_reconnect_available"] = True
             state = ("outcome_unknown" if unknown else "operation_timeout" if local_expiry
                      else "operation_rejected" if protocol_rejection else "rejected" if logical else "transport_failed")
             reason = ("choice_list_unavailable" if getattr(error, "choice_list_unavailable", False)

@@ -233,6 +233,49 @@ class ReviewRegressions(unittest.TestCase):
   for w in [Fake(),NoCurrent([{'Key':'A'}])]:
    w.single=True;r=TableEngine(w,worker.Rejected).run(request('table_read',columns=['Key'],expect_count=0,expect_rows=[]))
    self.assertFalse(r['success']);self.assertFalse(r['postcondition_verified']);self.assertIsNone(r['row_count'])
+   self.assertFalse(r["selection_changed"])
+   self.assertNotIn("DESELECT_ALL_ROWS",w.rpcs)
+   self.assertNotIn("SELECT_ALL_ROWS",w.rpcs)
+   self.assertEqual(r["reason"],"table_current_row_unavailable")
+ def test_multi_row_model_allows_bulk_when_current_row_is_missing(self):
+  class NoCurrent(Fake):
+   def send(self,guid,*a,**kw):
+    return [] if guid=="GET_CURRENT_ROW" else super().send(guid,*a,**kw)
+  w=NoCurrent([{"Key":"A"},{"Key":"B"}])
+  engine=TableEngine(w,worker.Rejected)
+  single=engine.run(request("table_read",columns=["Key"],_selection_mode="SINGLE_ROW"))
+  self.assertEqual(single["reason"],"table_single_selection")
+  self.assertFalse(w.dispatched)
+  multi=engine.run(request("table_read",columns=["Key"],_selection_mode="MULTI_ROW"))
+  self.assertEqual(multi["row_count"],2)
+ def test_batch_checks_selection_mode_for_each_table_step_before_navigation(self):
+  class Batch(Fake):
+   def identity(self):pass
+   def form(self):return {"key":"window"},{"handle":"form-h"},{"title":"Card","form_name":"Fixture"}
+   def postcondition(self,request):return {"success":True,"values":{}}
+   def send(self,guid,*a,**kw):
+    if guid=="GET_CURRENT_ROW" and not self.single and "GOTO_ROW" not in self.rpcs:return []
+    return super().send(guid,*a,**kw)
+  for action,params in [("table_read",dict(columns=["Key"])),("table_set",dict(row_match={"Key":"A"},cells={"Text":"New"}))]:
+   for single in (False,True):
+    w=Batch([{"Key":"A","Text":"Old"},{"Key":"B","Text":"Old"}])
+    w.single=single
+    w.snapshots["start"]={"signature":("window","form-h","Card"),"elements":[w.table]}
+    step=request(action,expected_window="Card",expected_form="Fixture",
+                 _selection_mode="SINGLE_ROW" if single else "MULTI_ROW",**params)
+    packet=dict(operation="batch",action="batch",snapshot_id="start",expected_window="Card",
+                expected_form="Fixture",steps=[step])
+    result=worker.Worker.dispatch(w,packet)
+    if single:
+     self.assertEqual(result["reason"],"table_single_selection")
+     self.assertFalse(result["action_dispatched"])
+     self.assertFalse(w.writes)
+     self.assertNotIn("DESELECT_ALL_ROWS",w.rpcs)
+     self.assertNotIn("SELECT_ALL_ROWS",w.rpcs)
+    else:
+     self.assertTrue(result["success"])
+     self.assertIn("SELECT_ALL_ROWS",w.rpcs)
+     self.assertEqual(w.writes,int(action=="table_set"))
  def test_cancelled_add_never_overwrites_current_row(self):
   class Cancel(Fake):
    def mutate(self,guid,*a,**kw):

@@ -57,4 +57,30 @@ public class DirectClientTransportTest {
   assertTrue(json.contains("lifecycle"));
   assertFalse(json.contains("last_screenshot"));
  }
+
+ @Test public void reconnectRequiresNoReplyAndNoDispatch(){
+  var record=new LinkedHashMap<String,Object>(Map.of("transport_state","broken","action_dispatched",false,
+    "outcome_unknown",false,"execution_state","not_dispatched","diagnostics",Map.of(
+    "failure_kind","wire_timeout","last_rpc_method","GET_ACTIVE_WINDOW","last_rpc_phase","incomplete_exchange",
+    "last_rpc_socket_send_completed",true,"last_rpc_bytes_received",0,"observation_reconnect_available",true)));
+  assertFalse(DirectClientTransport.shouldClose(record));
+  DirectClientTransport.describeRecovery(record,"owned");
+  assertEquals("observe_original_client",record.get("recovery"));
+  record.put("outcome_unknown",true);
+  assertTrue(DirectClientTransport.shouldClose(record));
+ }
+
+ @Test public void batchTableModesAreScopedToEachFormAndNeverWrittenToTheJournal(){
+  var read=Map.<String,Object>of("action","table_read","table","Lines","expected_form","First");
+  var set=Map.<String,Object>of("action","table_set","table","Lines","expected_form","Second");
+  var inherited=Map.<String,Object>of("action","table_read","table","Lines");
+  var payload=Map.<String,Object>of("action","batch","expected_form","First","steps",List.of(read,set,inherited));
+  var wire=DirectClientTransport.wirePayload(payload,"id");
+  DirectClientTransport.attachTableModes(wire,(form,table)->form.equals("First")?"MULTI_ROW":"SINGLE_ROW");
+  var steps=(List<?>)wire.get("steps");
+  assertEquals("MULTI_ROW",((Map<?,?>)steps.get(0)).get("_selection_mode"));
+  assertEquals("SINGLE_ROW",((Map<?,?>)steps.get(1)).get("_selection_mode"));
+  assertEquals("First",((Map<?,?>)steps.get(2)).get("_selection_form"));
+  assertFalse(AgentResponses.JSON.toJson(payload).contains("_selection"));
+ }
 }

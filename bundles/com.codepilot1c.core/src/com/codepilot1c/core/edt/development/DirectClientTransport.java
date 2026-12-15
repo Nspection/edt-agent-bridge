@@ -12,13 +12,50 @@ public final class DirectClientTransport {
  static Map<String,Object> wirePayload(Map<String,Object> payload,String operationId){
   var wire=new LinkedHashMap<>(payload);wire.put("_operation_id",operationId);validatePayload(wire);return wire;
  }
- static boolean shouldClose(Map<String,Object> result){Object health=result.get("transport_state");if(health!=null)return "broken".equals(health);return Set.of("outcome_unknown","transport_failed").contains(result.getOrDefault("state",""));}
+ @FunctionalInterface interface SelectionMode { String resolve(String form,String table) throws Exception; }
+
+ // The journal hashes the original request. Only enrich copies sent to the worker.
+ static void attachTableModes(Map<String,Object> wire,SelectionMode resolver){
+  if("batch".equals(wire.get("action")) && wire.get("steps") instanceof List<?> steps){
+   var copies=new ArrayList<Map<String,Object>>(steps.size());
+   for(Object value:steps){
+    var step=new LinkedHashMap<String,Object>();
+    ((Map<?,?>)value).forEach((key,item)->step.put(String.valueOf(key),item));
+    attachTableMode(step,wire.get("expected_form"),resolver);
+    copies.add(step);
+   }
+   wire.put("steps",copies);
+  }else attachTableMode(wire,null,resolver);
+ }
+ private static void attachTableMode(Map<String,Object> step,Object initialForm,SelectionMode resolver){
+  if(!"table_read".equals(step.get("action"))&&!"table_set".equals(step.get("action")))return;
+  if(!(step.getOrDefault("expected_form",initialForm) instanceof String form)||form.isBlank()
+      ||!(step.get("table") instanceof String table))return;
+  try{
+   String mode=resolver.resolve(form,table);
+   if(!"SINGLE_ROW".equals(mode)&&!"MULTI_ROW".equals(mode))return;
+   step.put("_selection_mode",mode);
+   if(!step.containsKey("expected_form"))step.put("_selection_form",form);
+  }catch(Exception unavailable){
+   // An unknown design-time capability cannot authorize a scan without a current row.
+  }
+ }
+ static boolean canReconnect(Map<String,Object> result){
+  return activeWindowWithoutReply(result) && Boolean.FALSE.equals(result.get("action_dispatched"))
+    && Boolean.FALSE.equals(result.get("outcome_unknown")) && "not_dispatched".equals(result.get("execution_state"))
+    && result.get("diagnostics") instanceof Map<?,?> data && Boolean.TRUE.equals(data.get("observation_reconnect_available"));
+ }
+ static boolean shouldClose(Map<String,Object> result){if(canReconnect(result))return false;Object health=result.get("transport_state");if(health!=null)return "broken".equals(health);return Set.of("outcome_unknown","transport_failed").contains(result.getOrDefault("state",""));}
  static void describeRecovery(Map<String,Object> result,String clientId){
   if(!"broken".equals(result.get("transport_state")))return;
   boolean notDispatched=Boolean.FALSE.equals(result.get("action_dispatched"))
     &&Boolean.FALSE.equals(result.get("outcome_unknown"))&&"not_dispatched".equals(result.get("execution_state"));
   result.put("next_call",RuntimeConsentPolicy.call("edt_test_client",Map.of("action","status","client_id",clientId)));
-  if(notDispatched){
+  if(canReconnect(result)){
+   result.put("next_call",RuntimeConsentPolicy.call("edt_form_state",Map.of("transport","testclient","view","elements","client_id",clientId)));
+   result.put("recovery","observe_original_client");
+   result.put("message","Original action was not sent. Observe the same owned client on a fresh connection. Old snapshots are invalid. No action is replayed.");
+  }else if(notDispatched){
    result.put("recovery","restart_owned_client_then_observe_and_retry");
    result.put("message","The TestClient connection broke before the UI action was sent. Check status, clean up the owned client, start a new client on the same base, and observe the form again before retrying. The original result is terminal.");
   }
