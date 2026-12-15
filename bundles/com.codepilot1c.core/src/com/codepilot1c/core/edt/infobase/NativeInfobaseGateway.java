@@ -462,6 +462,32 @@ public class NativeInfobaseGateway extends EdtInfobaseConnectService {
             throw FullUpdateFailure.forCause(FullUpdateFailure.Stage.PRE_DISPATCH, failure);
         }
     }
+    public String fullTargetIdentity(String name,String uuid) throws Exception {
+        var ref=runtime.resolveDefaultInfobase(name);
+        if(ref==null||uuid==null)throw new IllegalStateException("Expected a bound infobase and its UUID");
+        verifyUpdateTarget(name,ref,uuid,null);
+        return InfobasePaths.hash(InfobasePaths.connectionIdentity(ref.getConnectionString().asConnectionString()));
+    }
+
+    public Map<String,Object> updateFull(String name,String uuid,String identity,IProgressMonitor monitor) throws Exception {
+        var ref=runtime.resolveDefaultInfobase(name);
+        if(ref==null||uuid==null)throw new IllegalStateException("Expected a bound infobase and its UUID");
+        java.util.Objects.requireNonNull(identity);
+        EdtRuntimeService.BeforeNativeUpdate check=()->{
+            verifyUpdateTarget(name,ref,uuid,identity);
+            if(!bound(name,ref)||ownerProjects(ref).stream().anyMatch(owner->!owner.equals(name)))
+                throw new IllegalStateException("Infobase ownership changed");
+        };
+        check.run();
+        var result=new LinkedHashMap<String,Object>(update(name,ref,monitor,uuid,identity,check,check));
+        try { check.run(); }
+        catch(Exception error){throw FullUpdateFailure.forCause(FullUpdateFailure.Stage.VERIFY_EQUAL,error);}
+        result.put("configuration_updated",true);
+        result.put("base_uuid",ref.getUuid().toString());
+        result.put("project",name);
+        return result;
+    }
+
     public Map<String,Object> update(String name,InfobaseReference ref,IProgressMonitor monitor) throws Exception {
         return update(name,ref,monitor,null,null,()->{},()->{});
     }

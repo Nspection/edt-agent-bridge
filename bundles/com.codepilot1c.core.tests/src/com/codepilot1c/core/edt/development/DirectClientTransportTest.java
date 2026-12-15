@@ -57,4 +57,16 @@ public class DirectClientTransportTest {
   assertTrue(json.contains("lifecycle"));
   assertFalse(json.contains("last_screenshot"));
  }
+
+ @Test public void reconnectRequiresNoReplyAndNoDispatch(){
+  var record=new LinkedHashMap<String,Object>(Map.of("transport_state","broken","action_dispatched",false,
+    "outcome_unknown",false,"execution_state","not_dispatched","diagnostics",Map.of(
+    "failure_kind","wire_timeout","last_rpc_method","GET_ACTIVE_WINDOW","last_rpc_phase","incomplete_exchange",
+    "last_rpc_socket_send_completed",true,"last_rpc_bytes_received",0,"observation_reconnect_available",true)));
+  assertFalse(DirectClientTransport.shouldClose(record));
+  DirectClientTransport.describeRecovery(record,"owned");
+  assertEquals("observe_original_client",record.get("recovery"));
+  record.put("outcome_unknown",true);
+  assertTrue(DirectClientTransport.shouldClose(record));
+ }
 }

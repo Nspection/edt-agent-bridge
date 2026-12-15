@@ -167,6 +167,7 @@ class TableEngine:
         self.guard(signature)
         return {"name": request["table"], "columns": [{"name": n, "title": c["title"], "type": c.get("type")} for n,c in chosen.items()],
                 "current_row": self.project(row, chosen) if row is not None else None,
+                "bulk_requirement": "expected_form_and_synchronized_multi_row_model" if row is None else "requires_multi_selection",
                 "scope": "current_row_only", "selection_changed": False}
 
     def bulk(self, table, signature):
@@ -233,9 +234,11 @@ class TableEngine:
             if not any((i["key"], i.get("handle")) == (col["key"], col["handle"]) for i in items):
                 raise self.Rejected("Requested cell did not become current")
             mode = self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table)
-            if mode is False:
+            # CheckBoxField toggles directly on 8.5 and may never enter inline row editing.
+            checkbox = col.get("type") == "CheckBoxField"
+            if mode is False and not checkbox:
                 self.w.mutate(self.w.guids.CHANGE_ROW, table["key"], handle=table["handle"])
-            if self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is not True:
+            if mode is None or not checkbox and self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is not True:
                 raise self.Rejected("Row edit was refused")
             self.guard(signature)
             if self.current(table) != anchor:
@@ -255,7 +258,8 @@ class TableEngine:
                               self.w.wire.mk_input_text(value) if value else b"", col["handle"])
             self.w.stage = "table.finish_row_edit"
             self.guard(signature)
-            self.w.mutate(self.w.guids.END_EDIT_ROW, table["key"], b"\xe1", table["handle"])
+            if not checkbox or self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is True:
+                self.w.mutate(self.w.guids.END_EDIT_ROW, table["key"], b"\xe1", table["handle"])
             self.guard(signature)
             expected = dict(anchor)
             displayed = self.read_cell(table, col)
@@ -312,6 +316,16 @@ class TableEngine:
                 col = columns[name]
                 if (col.get("type") == "CheckBoxField" and type(cells[name]) is not bool or col.get("type") == "InputField" and not isinstance(cells[name], str) or col.get("type") not in {"InputField", "CheckBoxField"}) or self.flag(self.w.guids.CURRENT_VISIBLE,col) is not True or self.flag(self.w.guids.CURRENT_ENABLE,col) is not True or self.flag(self.w.guids.CURRENT_READONLY,col) is not False:
                     raise self.Rejected("Requested column is unavailable for input: " + name)
+        selection = request.get("_selection_mode")
+        if action in {"table_read","table_set"} and self.modern_rows() and (
+                selection == "SINGLE_ROW" or selection != "MULTI_ROW" and self.current(table) is None):
+            self.guard(signature)
+            return dict(name=request["table"], success=False, postcondition_verified=False,
+                        reason="table_single_selection" if selection == "SINGLE_ROW" else "table_current_row_unavailable", complete=False, row_count=None,
+                        scope="current_filters_selectable_rows", selection_changed=False, data_changed=False,
+                        message=("Bulk read and edit require multiple selection. EDT specifies single-row selection."
+                                 if selection == "SINGLE_ROW" else
+                                 "No current row. Supply exact expected_form for an EQUAL project with a flat MultiRow table."))
         result = {"name": request["table"], "selection_changed": True, "scope": "current_filters_selectable_rows"}
         if action == "table_open":
             result.update(row_activation_acknowledged=False, command_semantics="choose_row", data_changed=None)

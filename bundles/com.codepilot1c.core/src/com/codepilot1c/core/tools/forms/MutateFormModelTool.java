@@ -129,7 +129,7 @@ public class MutateFormModelTool extends AbstractTool {
 
     @Override
     public String getDescription() {
-        return "Меняет visual items существующей формы; attributes создавайте отдельно."; //$NON-NLS-1$
+        return "Меняет visual items существующей формы; Для новых реквизитов используйте apply_form_recipe. Прямое присваивание и очистка ссылок extInfo.valuesPicture, rowsPicture, rowPictureDataPath, extInfo.titleDataPath через set_item не поддерживаются, используйте редактор формы EDT."; //$NON-NLS-1$
     }
 
     @Override

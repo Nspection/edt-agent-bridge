@@ -788,6 +788,40 @@ class WireProbe(module.Worker):
         else: self.send("opaque")
         return {"success":True,"action_dispatched":self.dispatched}
 class Stability(unittest.TestCase):
+    def test_first_window_timeout_reconnects_only_for_observation(self):
+        w=WireProbe([TimeoutError(),b"ok"])
+        w.guids=types.SimpleNamespace(GET_ACTIVE_WINDOW="opaque")
+        w.client.platform_version="8.5.1.1529"
+        w.process_started_at="original"
+        w.client.s.completed_sends=0
+        original=w.client
+        def timeout(*a,**kw):
+            original.s.completed_sends+=1
+            return w.command(*a,**kw)
+        original.send_cmd=timeout
+        w.snapshots["old"]={}
+        failed=w.handle({"operation":"action"})
+        self.assertTrue(failed["diagnostics"]["observation_reconnect_available"])
+        self.assertFalse(failed["action_dispatched"])
+        self.assertFalse(w.handle({"operation":"action","action":"mutate"})["success"])
+        def reconnect(request):
+            self.assertEqual(request["process_started_at"],"original")
+            w.client=WireProbe([]).client
+            w.client.send_cmd=w.command
+            w.broken=False
+        w.connect=reconnect
+        self.assertTrue(w.handle({"operation":"observe"})["observation_reconnected"])
+        self.assertEqual(w.calls,["read","read"])
+        self.assertFalse(w.snapshots)
+    def test_failed_reconnect_does_not_claim_usable_or_attempt_a_mutation(self):
+        w=WireProbe([])
+        w.client.platform_version="8.5.1.1529"
+        w.process_started_at="original"
+        w.broken=w.recover_observation=True
+        w.connect=lambda _: (_ for _ in ()).throw(module.Rejected("ownership changed"))
+        self.assertEqual(w.handle({"operation":"observe"})["transport_state"],"broken")
+        self.assertFalse(w.recover_observation)
+        self.assertFalse(w.calls)
     def test_vendor_target_state_decoder_retains_its_constants_and_error_export(self):
         import importlib,protocol_diagnostics
         with patch.dict(sys.modules,{name:types.SimpleNamespace() for name in ['sspi','sspicon','win32security']}):

@@ -233,6 +233,21 @@ class ReviewRegressions(unittest.TestCase):
   for w in [Fake(),NoCurrent([{'Key':'A'}])]:
    w.single=True;r=TableEngine(w,worker.Rejected).run(request('table_read',columns=['Key'],expect_count=0,expect_rows=[]))
    self.assertFalse(r['success']);self.assertFalse(r['postcondition_verified']);self.assertIsNone(r['row_count'])
+   self.assertFalse(r["selection_changed"])
+   self.assertNotIn("DESELECT_ALL_ROWS",w.rpcs)
+   self.assertNotIn("SELECT_ALL_ROWS",w.rpcs)
+   self.assertEqual(r["reason"],"table_current_row_unavailable")
+ def test_multi_row_model_allows_bulk_when_current_row_is_missing(self):
+  class NoCurrent(Fake):
+   def send(self,guid,*a,**kw):
+    return [] if guid=="GET_CURRENT_ROW" else super().send(guid,*a,**kw)
+  w=NoCurrent([{"Key":"A"},{"Key":"B"}])
+  engine=TableEngine(w,worker.Rejected)
+  single=engine.run(request("table_read",columns=["Key"],_selection_mode="SINGLE_ROW"))
+  self.assertEqual(single["reason"],"table_single_selection")
+  self.assertFalse(w.dispatched)
+  multi=engine.run(request("table_read",columns=["Key"],_selection_mode="MULTI_ROW"))
+  self.assertEqual(multi["row_count"],2)
  def test_cancelled_add_never_overwrites_current_row(self):
   class Cancel(Fake):
    def mutate(self,guid,*a,**kw):

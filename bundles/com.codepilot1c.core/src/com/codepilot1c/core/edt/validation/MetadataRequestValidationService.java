@@ -1278,7 +1278,11 @@ public class MetadataRequestValidationService {
                 if(gateway.isEdtAvailable()){
                     var service=new com.codepilot1c.core.edt.metadata.EdtMetadataService(gateway);var layout=asListOfMaps(payload.get("layout"));service.validateNewGroupProperties(layout);
                     String existing=asString(payload.get("form_fqn"));var recipeMode=FormRecipeMode.fromOptionalString(asString(payload.get("mode")));
-                    if(existing!=null&&!existing.isBlank()&&recipeMode!=FormRecipeMode.CREATE)try{checks.addAll(service.validateFormModelContext(new UpdateFormModelRequest(coalesceProject(request.projectName(),payload),existing,layout)));}catch(MetadataOperationException failure){if(recipeMode!=FormRecipeMode.UPSERT||failure.getCode()!=MetadataOperationCode.METADATA_NOT_FOUND)throw failure;checks.add("New form group properties validated; native placement is checked when the form is created.");}
+                    if(existing!=null&&!existing.isBlank()&&recipeMode!=FormRecipeMode.CREATE) {
+                        checks.addAll(service.validateFormModelContext(new UpdateFormModelRequest(
+                                coalesceProject(request.projectName(),payload),existing,layout),
+                                asListOfMaps(payload.get("attributes")),recipeMode));
+                    }
                 }
                 yield payload;
             }

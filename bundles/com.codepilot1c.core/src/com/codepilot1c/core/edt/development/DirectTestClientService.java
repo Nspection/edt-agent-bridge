@@ -395,6 +395,14 @@ public final class DirectTestClientService {
             out.put("user_action","Inspect the existing owned 1C client for a startup prompt. Resolve it manually before resuming this client.");
             out.put("next_call",RuntimeConsentPolicy.call("edt_test_client",Map.of("action","resume","client_id",id)));
         }
+        if(!blocked && verified && current!=null && current.available() && current.needsObservation){
+            out.put("connected",false);
+            out.put("transport_state","broken");
+            out.put("ui_ready",false);
+            out.put("protocol_connected",false);
+            out.put("can_mutate",false);
+            out.put("next_call",RuntimeConsentPolicy.call("edt_form_state",Map.of("transport","testclient","view","elements","client_id",id)));
+        }
         if(!blocked && verified && "running".equals(state.get("state"))
                 && "broken".equals(out.get("transport_state")) && !out.containsKey("next_call")){
             out.put("next_call",RuntimeConsentPolicy.call("edt_test_client",Map.of("action","cleanup","client_id",id)));
@@ -452,7 +460,7 @@ public final class DirectTestClientService {
             evidence.put("scope","prior_events_from_direct_testclient_calls_on_this_client");
             result.put("observation_evidence",evidence);
             DirectClientTransport.describeRecovery(result,id);
-            result.put("message","No response bytes arrived for the GET_ACTIVE_WINDOW read before its deadline. Application-side cause is not established. Inspect client status before restarting the owned client.");
+            result.put("message","No response bytes arrived for the GET_ACTIVE_WINDOW read before its deadline. Application-side cause is not established. Check the recovery field before deciding whether to restart the client.");
         }
         describeElementObservation(result,id,payload);
         try{noteFailure(id,result,null);}catch(Exception diagnosticUnavailable){/* The actual observation remains authoritative. */}
@@ -581,6 +589,18 @@ public final class DirectTestClientService {
             String job=queueAction(BackgroundJobRegistry.getInstance(),journal,record,()->{
                 Map<String,Object> result;
                 try{var currentState=load(id);verifyTarget(currentState);requireConsent(currentState);}catch(Exception unavailable){var rejected=new LinkedHashMap<String,Object>(Map.of("success",false,"outcome_unknown",false,"action_dispatched",false,"state","rejected","message","Live client binding changed before dispatch"));var completed=journal.read(operation);completed.put("result",rejected);completed.put("state","failed");journal.write(operation,completed);return JSON.toJson(correlatedResult(rejected,payload,operation));}
+                if(("table_read".equals(payload.get("action"))||"table_set".equals(payload.get("action")))
+                        && payload.get("expected_form") instanceof String form && payload.get("table") instanceof String table) {
+                    try {
+                        String project=String.valueOf(state.get("project"));
+                        if("EQUAL".equals(runtime.synchronizationState(project).get("equality"))) {
+                            var metadata=new com.codepilot1c.core.edt.metadata.EdtMetadataService();
+                            wirePayload.put("_selection_mode",metadata.tableSelectionMode(project,form,table));
+                        }
+                    } catch(RuntimeException unavailable) {
+                        // Unknown model capability never authorizes navigation without a current row.
+                    }
+                }
                 try{result=pipe(id).call(wirePayload);}catch(Exception unavailable){result=DirectClientTransport.failure(unavailable,true);}
                 if(!dialog&&Boolean.TRUE.equals(result.get("dialog_available")))result.put("next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_test_client","args",Map.of("action","dialog_inspect","client_id",id,"blocking_operation_id",operation))));
                 DirectClientTransport.describeRecovery(result,id);
@@ -909,12 +929,17 @@ public final class DirectTestClientService {
                 String name=relative.substring(7);if(Files.size(file)>1024*1024)throw new IllegalStateException("Owned worker size changed");if(!(state.get("worker_files_sha256") instanceof Map<?,?> hashes)||!Objects.equals(hashes.get(name),HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)))))throw new IllegalStateException("Owned worker changed; preserve for review: "+name);
             }else if(!Set.of("client.json","client.tmp","worker.log","client.log","process.log","startup-question.json","startup-question.json.tmp").contains(relative)&&!relative.matches("startup-answers/[a-f0-9]{64}\\.(json|json\\.tmp)")&&!relative.matches("operations/[a-f0-9]{64}\\.(json|tmp|uilog\\.xml)"))throw new IllegalStateException("Unknown owned-client file; preserve for review");
         }
-        for(Path file:paths.stream().sorted(Comparator.reverseOrder()).toList())if(!file.equals(folder)&&!file.equals(folder.resolve("client.json")))deleteOwned(file);
+        // On Windows the inherited log handle can outlive the parent process.
+        // Wait before removing any of the operation journal or worker evidence.
+        Path log=folder.resolve("process.log");
+        if(paths.contains(log))deleteOwned(log);
+        for(Path file:paths.stream().filter(path->!path.equals(log)).sorted(Comparator.reverseOrder()).toList())if(!file.equals(folder)&&!file.equals(folder.resolve("client.json")))deleteOwned(file);
         if(state.containsKey("consent_lease"))RuntimeConsentPolicy.workspace().releaseMcpLease(TaskSessionService.object(state.get("consent_lease")));
         var tombstone=new LinkedHashMap<String,Object>();for(String key:List.of("client_id","project","base_uuid"))tombstone.put(key,state.get(key));if(state.containsKey("dt_scenario_run_id"))tombstone.put("dt_scenario_run_id",state.get("dt_scenario_run_id"));tombstone.put("state","cleaned");tombstone.put("cleaned",true);save(id,tombstone);JOURNALS.remove(id);DirectClientStorage.archive(root,folder);return status(id);}});
     }
-    private static void deleteOwned(Path file)throws Exception{
-        for(int attempt=0;;attempt++)try{Files.deleteIfExists(file);return;}catch(java.nio.file.FileSystemException locked){if(attempt>=20)throw locked;Thread.sleep(100);}
+    static void deleteOwned(Path file)throws Exception{
+        int retries="process.log".equals(file.getFileName().toString())?100:20;
+        for(int attempt=0;;attempt++)try{Files.deleteIfExists(file);return;}catch(java.nio.file.FileSystemException locked){if(attempt>=retries)throw locked;Thread.sleep(100);}
     }
     static boolean pythonEnvironmentInUse(String environmentId){
         try{var service=new DirectTestClientService();{
@@ -930,22 +955,24 @@ public final class DirectTestClientService {
         try{var service=new DirectTestClientService();{for(Path path:DirectClientStorage.active(service.root))try{service.stop(path.getFileName().toString());}catch(Exception preserved){/* Keep ownership evidence; never terminate a different process. */}}}catch(Exception preserved){}
     }
     private static final class Pipe implements AutoCloseable {
-        final Process process;final ExecutorService reader;final InputStream input;volatile boolean closed;
+        final Process process;final ExecutorService reader;final InputStream input;volatile boolean closed,needsObservation;
         Pipe(Path python,Path script,Path directory,Path runtimeTemp)throws Exception {
             var builder=new ProcessBuilder(python.toString(),"-I","-B","-u",script.toString());builder.directory(directory.toFile());builder.environment().clear();builder.environment().putAll(RunnerEnvironment.isolated(System.getenv()));if(runtimeTemp!=null){builder.environment().put("TEMP",runtimeTemp.toString());builder.environment().put("TMP",runtimeTemp.toString());}builder.redirectError(directory.resolve("worker.log").toFile());process=builder.start();input=process.getInputStream();reader=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"bridge-test-client-pipe");t.setDaemon(true);return t;});
         }
         synchronized Map<String,Object> call(Map<String,Object> request)throws Exception {
             long started=System.nanoTime();boolean attempted=false;
             if(closed||!process.isAlive())throw new DirectClientTransport.WorkerFailure(false,Map.of("failure_kind","worker_unavailable_before_request","pipe_request_state","not_sent","worker_pid",process.pid(),"worker_alive",process.isAlive()),null);
+            if(needsObservation&&!"observe".equals(request.get("operation")))
+                throw new DirectClientTransport.WorkerFailure(false,Map.of("failure_kind","observe_original_client_first","pipe_request_state","not_sent"),null);
             byte[] bytes=JSON.toJson(request).getBytes(StandardCharsets.UTF_8);if(bytes.length>128*1024)throw new IllegalArgumentException("Direct request exceeds limit");
             try{
                 attempted=true;process.getOutputStream().write(bytes);process.getOutputStream().write('\n');process.getOutputStream().flush();
                 Future<String> reply=reader.submit(()->{var out=new ByteArrayOutputStream();for(int n;(n=input.read())!=-1;){if(n=='\n')return out.toString(StandardCharsets.UTF_8);if(out.size()>=256*1024)throw new IOException("Direct reply exceeds limit");out.write(n);}throw new EOFException("Direct worker closed");});
-                @SuppressWarnings("unchecked") Map<String,Object> value=JSON.fromJson(reply.get(DirectClientTiming.replySeconds(request),TimeUnit.SECONDS),LinkedHashMap.class);if(value==null)throw new IOException("Invalid worker result");if(DirectClientTransport.shouldClose(value))close();return value;
+                @SuppressWarnings("unchecked") Map<String,Object> value=JSON.fromJson(reply.get(DirectClientTiming.replySeconds(request),TimeUnit.SECONDS),LinkedHashMap.class);if(value==null)throw new IOException("Invalid worker result");needsObservation=DirectClientTransport.canReconnect(value);if(DirectClientTransport.shouldClose(value))close();return value;
             }catch(Exception unavailable){var diagnostics=Map.<String,Object>of("failure_kind",unavailable instanceof TimeoutException?"worker_reply_timeout":"worker_io_failure","error_type",unavailable.getClass().getSimpleName(),"pipe_request_state",attempted?"delivery_not_proven":"not_sent","worker_pid",process.pid(),"worker_alive",process.isAlive(),"elapsed_ms",TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started),"reply_timeout_s",DirectClientTiming.replySeconds(request));close();throw new DirectClientTransport.WorkerFailure(attempted,diagnostics,unavailable);}
         }
 
         boolean available(){return !closed&&process.isAlive();}
-        public void close(){closed=true;process.destroy();try{input.close();process.getOutputStream().close();if(!process.waitFor(3,TimeUnit.SECONDS))process.destroyForcibly();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}catch(IOException ignored){}reader.shutdownNow();}
+        public void close(){closed=true;process.destroy();try{input.close();process.getOutputStream().close();if(!process.waitFor(3,TimeUnit.SECONDS)){process.destroyForcibly();process.waitFor(3,TimeUnit.SECONDS);}}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}catch(IOException ignored){}reader.shutdownNow();}
     }
 }
