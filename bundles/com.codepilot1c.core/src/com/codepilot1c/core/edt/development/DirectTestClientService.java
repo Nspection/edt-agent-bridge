@@ -112,18 +112,28 @@ public final class DirectTestClientService {
         synchronized(lock(id)){if(Boolean.TRUE.equals(load(id).get("cleaned")))throw new IllegalStateException("Cleanup removed operation details");existing=JOURNALS.get(id);if(existing==null){existing=new DirectClientJournal(dir(id).resolve("operations"));JOURNALS.put(id,existing);}return existing;}
     }
     private void verifyTarget(Map<String,Object> state)throws Exception{
+        verifyTarget(state,5000);
+    }
+    private void verifyTarget(Map<String,Object> state,int timeoutMillis)throws Exception{
         String project=String.valueOf(state.get("project"));var base=runtime.resolveDefaultInfobase(project);
         if(base==null||!base.getUuid().toString().equals(state.get("base_uuid"))||!baseHash(base.getConnectionString().asConnectionString()).equals(state.get("base_identity_sha256")))throw new IllegalStateException("Project binding changed; no TestClient action dispatched");
-        verifyProcess(state);
+        verifyProcess(state,timeoutMillis);
     }
     private static ProcessHandle verifyProcess(Map<String,Object> state)throws Exception{
+        return verifyProcess(state,5000);
+    }
+    private static ProcessHandle verifyProcess(Map<String,Object> state,int timeoutMillis)throws Exception{
         long pid=((Number)state.get("pid")).longValue();var process=ProcessHandle.of(pid).orElseThrow(()->new IllegalStateException("Owned TestClient exited"));
-        if(!process.isAlive()||!process.info().startInstant().map(Instant::toString).orElse("").equals(state.get("process_started_at")))throw new IllegalStateException("Owned process identity changed");
-        var info=process.info();String executable=info.command().orElseThrow();
+        if(!process.isAlive())throw new IllegalStateException("Owned TestClient exited");
+        var info=process.info();
+        var started=info.startInstant().orElseThrow(()->new ClientBindingVerifier.ProcessEvidenceUnavailable("process_start_time_unavailable"));
+        if(!started.toString().equals(state.get("process_started_at")))throw new IllegalStateException("Owned process identity changed");
+        String executable=info.command().orElseThrow(()->new ClientBindingVerifier.ProcessEvidenceUnavailable("process_executable_unavailable"));
         if(!Set.of("1cv8.exe","1cv8c.exe").contains(Path.of(executable).getFileName().toString().toLowerCase(Locale.ROOT)))throw new IllegalStateException("Unsupported owned client executable");
         // One correlated process snapshot supplies both target and port. On Windows the
         // existing WMI helper also checks executable/start time before returning arguments.
-        var arguments=info.arguments().map(List::of).orElseGet(()->{try{return ClientBindingVerifier.windowsArguments(pid,executable,info.startInstant().orElseThrow());}catch(Exception e){throw new IllegalStateException("Process arguments unavailable");}});
+        var arguments=info.arguments().map(List::of).orElse(null);
+        if(arguments==null)arguments=ClientBindingVerifier.windowsArguments(pid,executable,started,timeoutMillis);
         if(!ClientBindingVerifier.processTarget(arguments).equals(state.get("base_identity_sha256")))throw new IllegalStateException("Live TestClient targets another base");
         if(!process.isAlive()||!process.info().startInstant().map(Instant::toString).orElse("").equals(state.get("process_started_at")))throw new IllegalStateException("Owned process changed during verification");
         String port=state.get("port").toString();boolean matched=false;
@@ -269,13 +279,50 @@ public final class DirectTestClientService {
             if(result.get("startup_phase") instanceof String phase && !Set.of("stopped","cleaned").contains(result.get("state")))
                 startReservation.launchPhase(phase,true);
             return result;
-        }catch(Exception error){synchronized(lock(id)){if(Set.of("stopped","cleaned").contains(load(id).get("state")))return status(id);}timeline.finish("failed");state.put("startup_timeline",timeline.snapshot());state.put("startup_error_type",error.getClass().getSimpleName());state.put("startup_observation",startupObservation(state));var license=developerLicenseDiagnostic(dir(id).resolve("client.log"));
+        }catch(Exception error){synchronized(lock(id)){if(Set.of("stopped","cleaned").contains(load(id).get("state")))return status(id);}timeline.finish("failed");state.put("startup_timeline",timeline.snapshot());state.put("startup_error_type",error.getClass().getSimpleName());
+            if(error instanceof ClientBindingVerifier.ProcessEvidenceUnavailable unavailable) {
+                state.put("startup_failure",Map.of("reason",unavailable.reason,"phase",state.get("startup_phase"),
+                        "process_identity_proven",false,"readiness_timeout_s",readinessSeconds));
+            } else state.put("startup_observation",startupObservation(state));
+            var license=developerLicenseDiagnostic(dir(id).resolve("client.log"));
             if(!license.isEmpty()){
                 state.put("startup_failure",license);
                 com.codepilot1c.core.tools.workspace.BackgroundJobRegistry.currentProgressSink().accept(Map.of("startup_failure",license,"client_id",id));
             }
-            state.put("state","start_failed");save(id,state);try{stop(id);}catch(Exception preserved){error.addSuppressed(preserved);}if(!license.isEmpty())throw new IllegalStateException("client_id="+id+" start failed: "+license.get("message"));throw new IllegalStateException("client_id="+id+" start failed: "+error.getMessage(),error);}
+            state.put("state","start_failed");
+            try {save(id,state);}catch(Exception persistenceFailure){error.addSuppressed(persistenceFailure);}
+            reportFailedStartupStop(id,state,error);
+            if(!license.isEmpty())throw new IllegalStateException("client_id="+id+" start failed: "+license.get("message"));
+            throw new IllegalStateException("client_id="+id+" start failed: "+error.getMessage(),error);
         }
+        }
+        }
+    }
+
+    private void reportFailedStartupStop(String id,Map<String,Object> state,Exception error) {
+        var proof=new LinkedHashMap<String,Object>();
+        proof.put("client_id",id);
+        if(state.containsKey("startup_identity"))proof.put("startup_identity",state.get("startup_identity"));
+        if(state.containsKey("startup_failure"))proof.put("startup_failure",state.get("startup_failure"));
+        try {
+            var stopped=stop(id);
+            proof.put("owned_process_stop_confirmed",Set.of("stopped","cleaned").contains(stopped.get("state")));
+        } catch (Exception failure) {
+            proof.put("owned_process_stop_confirmed",false);
+            proof.put("stop_error_type",failure.getClass().getSimpleName());
+            error.addSuppressed(failure);
+        }
+        BackgroundJobRegistry.currentProgressSink().accept(proof);
+        try {
+            synchronized(lock(id)) {
+                var persisted=load(id);
+                if(!Boolean.TRUE.equals(persisted.get("cleaned"))) {
+                    persisted.put("startup_cleanup",proof);
+                    save(id,persisted);
+                }
+            }
+        } catch (Exception persistenceFailure) {
+            error.addSuppressed(persistenceFailure);
         }
     }
 
@@ -317,14 +364,33 @@ public final class DirectTestClientService {
     public Map<String,Object> startupInspect(String id)throws Exception{return StartupConsentService.inspect(dir(id),()->startupContext(id),"edt_test_client",Map.of("client_id",id));}
     public Map<String,Object> startupAnswer(Map<String,Object> args)throws Exception {String id=required(args,"client_id");return StartupConsentService.answer(dir(id),()->startupContext(id),args);}
     public Map<String,Object> resume(String id)throws Exception {
-        var state=load(id);DirectClientLifecycle.requireActive(state);requireConsent(state);StartupConsentService.requireNoUnknown(dir(id));if("running".equals(state.get("state")))return status(id);verifyTarget(state);if(Boolean.TRUE.equals(state.get("startup_handshake_attempted"))&&!Boolean.TRUE.equals(state.get("protocol_connected")))throw new IllegalStateException("Original handshake outcome unknown; no reconnect, inspect/stop/cleanup only");return finishStartup(id,state,pipe(id),DirectClientStartup.timeout(state),new StartupTimeline(),ignored->{});
+        var state=load(id);DirectClientLifecycle.requireActive(state);requireConsent(state);StartupConsentService.requireNoUnknown(dir(id));if("running".equals(state.get("state")))return status(id);if(Boolean.TRUE.equals(state.get("startup_handshake_attempted"))&&!Boolean.TRUE.equals(state.get("protocol_connected")))throw new IllegalStateException("Original handshake outcome unknown; no reconnect, inspect/stop/cleanup only");
+        try {
+            return finishStartup(id,state,pipe(id),DirectClientStartup.timeout(state),new StartupTimeline(),ignored->{});
+        } catch (ClientBindingVerifier.ProcessEvidenceUnavailable unavailable) {
+            state.put("startup_failure",Map.of("reason",unavailable.reason,"phase",state.get("startup_phase"),
+                    "process_identity_proven",false,"readiness_timeout_s",DirectClientStartup.timeout(state)));
+            save(id,state);
+            reportFailedStartupStop(id,state,unavailable);
+            throw unavailable;
+        }
     }
     private Map<String,Object> finishStartup(String id,Map<String,Object> state,Pipe pipe,int readinessSeconds,StartupTimeline timeline,java.util.function.Consumer<String> progress)throws Exception {
-        verifyTarget(state);requireConsent(state);state.remove("startup_helper_diagnostics");var budget=new DirectClientStartup.Budget(readinessSeconds,System::nanoTime);
+        var budget=new DirectClientStartup.Budget(readinessSeconds,System::nanoTime);
+        var identity=new DirectClientStartup.ProcessVerification();
+        requireConsent(state);
+        DirectClientStartup.Verify verify=()->{
+            try {
+                identity.await(budget,remaining->verifyTarget(state,remaining),Thread::sleep);
+            } finally {
+                state.put("startup_identity",identity.diagnostics(budget));
+            }
+        };
+        state.remove("startup_helper_diagnostics");
         if(!Boolean.TRUE.equals(state.get("protocol_connected"))){
             var cadence=new DirectClientStartup.InspectionCadence(System::nanoTime);
             while(budget.remainingMillis()>0){
-                verifyTarget(state);
+                verify.check();
                 boolean inspected=cadence.due(false)&&!state.containsKey("startup_helper_diagnostics");
                 if(inspected&&inspectStartupDecision(id,state,cadence))return status(id);
                 var listener=pipe.call(Map.of("action","listener","port",Integer.parseInt(state.get("port").toString()),"pid",state.get("pid")));
@@ -337,11 +403,11 @@ public final class DirectTestClientService {
             }
         }
         if(!Boolean.TRUE.equals(state.get("protocol_connected"))){state.put("startup_phase",waitingStartupPhase(state));save(id,state);return status(id);}
-        state.put("startup_phase","waiting_for_ui");save(id,state);progress.accept("waiting_for_ui");var startup=DirectClientStartup.await(ms->pipe.call(Map.of("operation","ready","startup_timeout_ms",ms)),()->{verifyTarget(state);requireConsent(state);},budget);
+        state.put("startup_phase","waiting_for_ui");save(id,state);progress.accept("waiting_for_ui");var startup=DirectClientStartup.await(ms->pipe.call(Map.of("operation","ready","startup_timeout_ms",ms)),()->{verify.check();requireConsent(state);},budget);
         var ready=TaskSessionService.object(startup.getOrDefault("observation",startup));
         state.put("startup_diagnostics",ready);
         if(!Boolean.TRUE.equals(ready.get("success"))){var question=inspectStartupWhileWaiting(id,state);if(Boolean.TRUE.equals(question.get("success"))||Boolean.TRUE.equals(question.get("platform_question_present"))){state.put("startup_phase","awaiting_platform_consent");state.put("startup_decision",question);}else state.put("startup_phase",waitingStartupPhase(state));save(id,state);return status(id);}
-        state.remove("startup_decision");timeline.finish("ready");state.put("startup_timeline",timeline.snapshot());state.put("ui_ready",true);state.put("startup_phase","ready");state.put("state","running");verifyTarget(state);save(id,state);return status(id);
+        state.remove("startup_decision");timeline.finish("ready");state.put("startup_timeline",timeline.snapshot());state.put("ui_ready",true);state.put("startup_phase","ready");state.put("state","running");save(id,state);return status(id);
     }
     private boolean inspectStartupDecision(String id,Map<String,Object> state,DirectClientStartup.InspectionCadence cadence)throws Exception{
         long started=System.nanoTime();
@@ -389,7 +455,7 @@ public final class DirectTestClientService {
         } catch(java.nio.file.NoSuchFileException unavailable) {
             return unavailableStatus(id);
         }
-        var out=new LinkedHashMap<String,Object>();for(String key:List.of("client_id","start_job_id","project","base_uuid","base_identity_sha256","state","platform_version","pid","process_started_at","cleaned","environment_id","ui_ready","client_kind","startup_phase","protocol_connected","startup_diagnostics","last_failure","startup_timeline","startup_error_type","startup_observation","startup_failure","startup_helper_diagnostics","startup_inspections","consent_lease","startup_decision","startup_handshake_attempted"))if(state.containsKey(key))out.put(key,state.get(key));out.put("transport","testclient");
+        var out=new LinkedHashMap<String,Object>();for(String key:List.of("client_id","start_job_id","project","base_uuid","base_identity_sha256","state","platform_version","pid","process_started_at","cleaned","environment_id","ui_ready","client_kind","startup_phase","protocol_connected","startup_diagnostics","last_failure","startup_timeline","startup_error_type","startup_observation","startup_failure","startup_helper_diagnostics","startup_inspections","startup_identity","startup_cleanup","consent_lease","startup_decision","startup_handshake_attempted"))if(state.containsKey(key))out.put(key,state.get(key));out.put("transport","testclient");
         if(state.get("startup_timeline") instanceof Map<?,?>)out.put("startup_timeline",StartupTimeline.live(TaskSessionService.object(state.get("startup_timeline")),System.currentTimeMillis()));boolean verified=false;if(PIPES.containsKey(id))try{verifyTarget(state);verified=true;}catch(Exception unavailable){}out.put("live_client_binding_verified",verified);Pipe current=PIPES.get(id);boolean connected=verified&&current!=null&&current.available()&&"running".equals(state.get("state"));out.put("connected",connected);effectiveReadiness(out,state,connected);boolean blocked=false;if(!Boolean.TRUE.equals(state.get("cleaned"))){var barrier=journal(id).blockingOperation();blocked=barrier.isPresent();barrier.ifPresent(value->out.put("blocking_operation_id",value));if(blocked){var blockedRecord=journal(id).read(barrier.orElseThrow());if("outcome_unknown".equals(blockedRecord.get("state")))out.put("ui_ready",false);out.put("mutation_barrier_reason","active_or_unknown_operation");}}out.put("mutation_blocked",blocked);boolean consentValid=false;if(!Set.of("stopped","cleaned").contains(state.get("state")))try{requireConsent(state);StartupConsentService.requireNoUnknown(dir(id));consentValid=true;}catch(Exception invalid){}out.put("consent_valid",consentValid);out.put("can_observe",connected);out.put("can_mutate",connected&&!blocked&&consentValid);
         if("starting".equals(out.get("state"))&&"awaiting_manual_startup".equals(out.get("startup_phase"))){
             out.put("user_action","Inspect the existing owned 1C client for a startup prompt. Resolve it manually before resuming this client.");
@@ -867,13 +933,14 @@ public final class DirectTestClientService {
         StartupConsentService.stopOwnedHelper(dir(id));if(!"stopped".equals(state.get("state")))state.put("state","stopping");save(id,state);
         try{
             var pipe=PIPES.remove(id);if(pipe!=null)pipe.close();RuntimeProcessLifecycle.global().forget(dir(id)+"/worker");
-            if(state.containsKey("pid")){
+            // An in-memory child is the exact Process returned by launch. Recovered records still
+            // require fresh PID, start time, executable, arguments, target and port evidence.
+            if(!RuntimeProcessLifecycle.global().closeOwned(dir(id)+"/client") && state.containsKey("pid")){
                 var handle=ProcessHandle.of(((Number)state.get("pid")).longValue());
                 if(handle.isPresent()&&OwnedProcessIdentity.original(handle.get(),java.time.Instant.parse(state.get("process_started_at").toString()))){
                     var owned=verifyProcess(state);owned.destroy();try{owned.onExit().get(4,TimeUnit.SECONDS);}catch(TimeoutException timeout){if(OwnedProcessIdentity.original(owned,java.time.Instant.parse(state.get("process_started_at").toString())))owned.destroyForcibly();owned.onExit().get(4,TimeUnit.SECONDS);}
                 }
             }
-            RuntimeProcessLifecycle.global().forget(dir(id)+"/client");
         }finally{StartupConsentService.restoreOwnedVisibility(dir(id),context);}
         state.remove("pid");state.remove("process_started_at");state.put("state","stopped");save(id,state);return status(id);
         }});

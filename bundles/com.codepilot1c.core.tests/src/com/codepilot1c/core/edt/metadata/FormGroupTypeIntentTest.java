@@ -212,9 +212,25 @@ public class FormGroupTypeIntentTest {
   assertTrue(failure.getMessage(),failure.getMessage().contains("operations[1] set_item"));
   assertTrue(failure.getMessage(),failure.getMessage().contains("valuesPicture"));
   failure=org.junit.Assert.assertThrows(MetadataOperationException.class,
-    ()->service.validateNewGroupProperties(java.util.List.of(Map.of("op","add_decoration"))));
-  assertTrue(failure.getMessage(),failure.getMessage().contains("operations[0] add_decoration"));
+    ()->service.validateNewGroupProperties(java.util.List.of(Map.of("op","add_unknown_widget"))));
+  assertTrue(failure.getMessage(),failure.getMessage().contains("operations[0] add_unknown_widget"));
+  assertTrue(failure.getMessage(),failure.getMessage().contains("Unsupported form operation"));
   service.validateNewGroupProperties(java.util.List.of(Map.of("op","add_field","name","Days","field_type","INPUT_FIELD","data_path","Days")));
+ }
+
+ @Test public void acceptsTypedDecorationsAndReportsInvalidSecondStep(){
+  var service=new EdtMetadataService();
+  var picture=Map.<String,Object>of("op","add_decoration","name","Icon","type","Picture",
+      "picture","CommonPicture.Icon","parent_item_id",22,"index",1);
+  var label=Map.<String,Object>of("op","add_decoration","name","Caption","type","Label",
+      "title",Map.of("ru","Надпись"),"parent_item_name","Group");
+  service.validateNewGroupProperties(java.util.List.of(picture,label));
+  var invalid=new java.util.HashMap<>(label);
+  invalid.put("picture","CommonPicture.Icon");
+  var failure=org.junit.Assert.assertThrows(MetadataOperationException.class,
+      ()->service.validateNewGroupProperties(java.util.List.of(picture,invalid)));
+  assertTrue(failure.getMessage().contains("operations[1] add_decoration"));
+  assertTrue(failure.getMessage().contains("does not accept picture"));
  }
 
  @Test public void recipeAttributeActionsFollowPreviousSteps(){

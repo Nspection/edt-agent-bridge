@@ -65,18 +65,37 @@ public final class ClientBindingVerifier {
  }
  public static Map<String,Object> failed(String reason){return Map.of("live_client_binding_verified",false,"reason",reason);}
  private enum ProcessProperty {PROCESSID,EXECUTABLEPATH,CREATIONDATE,COMMANDLINE}
+ static final class ProcessEvidenceUnavailable extends IllegalStateException {
+  final String reason;
+  ProcessEvidenceUnavailable(String reason){super("Process identity evidence unavailable ("+reason+")");this.reason=reason;}
+ }
  static List<String> windowsArguments(long pid,String executable,Instant started)throws Exception {
-  if(!System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("windows"))throw new IllegalStateException("Process arguments unavailable");
-  var ole=com.sun.jna.platform.win32.Ole32.INSTANCE;int hr=ole.CoInitializeEx(com.sun.jna.Pointer.NULL,0).intValue();if(hr<0)throw new IllegalStateException("Process COM identity unavailable");
+  return windowsArguments(pid,executable,started,5000);
+ }
+ static List<String> windowsArguments(long pid,String executable,Instant started,int timeoutMillis)throws Exception {
+  if(!System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("windows"))throw new IllegalStateException("Process arguments backend unavailable");
+  var ole=com.sun.jna.platform.win32.Ole32.INSTANCE;
+  int hr=ole.CoInitializeEx(com.sun.jna.Pointer.NULL,0).intValue();
+  // A caller may already have initialized COM in a different apartment.
+  if(hr<0&&hr!=0x80010106)throw new ProcessEvidenceUnavailable("wmi_com_unavailable");
   try{
-   var query=new com.sun.jna.platform.win32.COM.WbemcliUtil.WmiQuery<ProcessProperty>("Win32_Process WHERE ProcessId="+pid,ProcessProperty.class);var rows=query.execute(5000);if(rows.getResultCount()!=1)throw new IllegalStateException("Process identity unavailable");
+   var query=new com.sun.jna.platform.win32.COM.WbemcliUtil.WmiQuery<ProcessProperty>("Win32_Process WHERE ProcessId="+pid,ProcessProperty.class);var rows=query.execute(Math.min(timeoutMillis,5000));
+   if(rows.getResultCount()==0)throw new ProcessEvidenceUnavailable("wmi_process_not_visible");
+   if(rows.getResultCount()!=1)throw new IllegalStateException("Ambiguous process identity");
    String path=(String)rows.getValue(ProcessProperty.EXECUTABLEPATH,0),created=(String)rows.getValue(ProcessProperty.CREATIONDATE,0),command=(String)rows.getValue(ProcessProperty.COMMANDLINE,0);Object processId=rows.getValue(ProcessProperty.PROCESSID,0);
-   if(created==null||!created.matches("[0-9]{14}\\.[0-9]{6}[+-][0-9]{3}"))throw new IllegalStateException("Process creation time unavailable");
+   if(created==null||created.isBlank()||path==null||path.isBlank()||!(processId instanceof Number))
+    throw new ProcessEvidenceUnavailable("wmi_identity_incomplete");
+   if(!created.matches("[0-9]{14}\\.[0-9]{6}[+-][0-9]{3}"))throw new IllegalStateException("Process creation time unavailable");
    int minutes=Integer.parseInt(created.substring(22));if(created.charAt(21)=='-')minutes=-minutes;
    Instant actual=java.time.LocalDateTime.parse(created.substring(0,21),java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss.SSSSSS")).toInstant(java.time.ZoneOffset.ofTotalSeconds(minutes*60));
-   if(!(processId instanceof Number number)||number.longValue()!=pid||path==null||!java.nio.file.Files.isSameFile(Path.of(path),Path.of(executable))||!actual.truncatedTo(java.time.temporal.ChronoUnit.MILLIS).equals(started.truncatedTo(java.time.temporal.ChronoUnit.MILLIS)))throw new IllegalStateException("Process identity changed");
+   if(((Number)processId).longValue()!=pid||!java.nio.file.Files.isSameFile(Path.of(path),Path.of(executable))||!actual.truncatedTo(java.time.temporal.ChronoUnit.MILLIS).equals(started.truncatedTo(java.time.temporal.ChronoUnit.MILLIS)))throw new IllegalStateException("Process identity changed");
+   if(command==null||command.isBlank())throw new ProcessEvidenceUnavailable("wmi_arguments_unavailable");
    return windowsArgv(command);
-  }finally{ole.CoUninitialize();}
+  }catch(java.util.concurrent.TimeoutException timeout){
+   throw new ProcessEvidenceUnavailable("wmi_query_timeout");
+  }catch(com.sun.jna.platform.win32.COM.COMException failure){
+   throw new ProcessEvidenceUnavailable("wmi_query_failed");
+  }finally{if(hr>=0)ole.CoUninitialize();}
  }
  static List<String> windowsArgv(String command){
   if(command==null||command.isBlank()||command.length()>32768)throw new IllegalArgumentException("Missing process command");

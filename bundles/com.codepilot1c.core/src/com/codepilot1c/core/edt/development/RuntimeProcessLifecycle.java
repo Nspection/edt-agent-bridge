@@ -26,9 +26,11 @@ public final class RuntimeProcessLifecycle {
         catch(RuntimeException failure){child.destroyForcibly();throw failure;}
     }
     public synchronized void forget(String key){resources.remove(key);}
-    public void closeOwned(String key)throws Exception{
+    public boolean closeOwned(String key)throws Exception{
         AutoCloseable resource;synchronized(this){resource=resources.get(key);}
-        if(resource!=null){resource.close();synchronized(this){resources.remove(key,resource);}}
+        if(resource==null)return false;
+        resource.close();synchronized(this){resources.remove(key,resource);}
+        return true;
     }
     public List<String> shutdown(){
         Map<String,AutoCloseable> snapshot;

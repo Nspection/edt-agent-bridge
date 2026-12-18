@@ -2,6 +2,41 @@
 package com.codepilot1c.core.edt.development;
 import org.junit.Test;import static org.junit.Assert.*;import java.util.*;import java.util.concurrent.atomic.*;
 public class DirectClientStartupTest {
+ @Test public void delayedProcessEvidenceUsesTheSameReadinessBudget()throws Exception{
+  var time=new AtomicLong();
+  var budget=new DirectClientStartup.Budget(1,time::get);
+  var attempts=new AtomicInteger();
+  var verification=new DirectClientStartup.ProcessVerification();
+  verification.await(budget,remaining->{
+   assertEquals(1000-attempts.get()*200,remaining);
+   if(attempts.incrementAndGet()<3)throw new ClientBindingVerifier.ProcessEvidenceUnavailable("wmi_arguments_unavailable");
+  },ms->time.addAndGet(ms*1_000_000L));
+  assertEquals(600,budget.remainingMillis());
+  assertEquals(2,verification.diagnostics(budget).get("transient_failures"));
+  assertEquals("wmi_arguments_unavailable",verification.diagnostics(budget).get("last_unavailable_reason"));
+ }
+
+ @Test public void missingProcessEvidenceExpiresWithoutAnotherProbe(){
+  var time=new AtomicLong();
+  var budget=new DirectClientStartup.Budget(1,time::get);
+  var verification=new DirectClientStartup.ProcessVerification();
+  var unavailable=assertThrows(ClientBindingVerifier.ProcessEvidenceUnavailable.class,
+      ()->verification.await(budget,remaining->{throw new ClientBindingVerifier.ProcessEvidenceUnavailable("wmi_query_timeout");},
+          ms->time.addAndGet(ms*1_000_000L)));
+  assertEquals(0,budget.remainingMillis());
+  assertEquals(5,verification.diagnostics(budget).get("attempts"));
+  assertEquals("wmi_query_timeout",unavailable.reason);
+ }
+
+ @Test public void changedProcessIdentityIsNeverRetried(){
+  var budget=new DirectClientStartup.Budget(1,()->0L);
+  var verification=new DirectClientStartup.ProcessVerification();
+  var changed=new IllegalStateException("Owned process identity changed");
+  assertSame(changed,assertThrows(IllegalStateException.class,
+      ()->verification.await(budget,remaining->{throw changed;},ms->{fail("must not retry mismatch");})));
+  assertEquals(1,verification.diagnostics(budget).get("attempts"));
+ }
+
  @Test public void pendingListenerThrottlesInspectionsButHandshakeAlwaysInspectsFresh(){
   var clock=new java.util.concurrent.atomic.AtomicLong();
   var cadence=new DirectClientStartup.InspectionCadence(clock::get);
