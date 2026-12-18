@@ -2762,10 +2762,23 @@ public class EdtMetadataService {
     record DecorationSpec(String name, ManagedFormDecorationType type, Integer index, String picture) {}
 
     DecorationSpec decorationSpec(Map<String, Object> operation) {
-        for (String key : operation.keySet()) {
-            if (!java.util.Set.of("op", "name", "type", "title", "picture", "index", "parent_item_id",
-                    "parent_item_name", "parent_id", "parentid", "parent").contains(key.toLowerCase(java.util.Locale.ROOT))) {
-                throw invalidDecoration("Unknown add_decoration property: " + key);
+        Integer index = null;
+        for (var entry : operation.entrySet()) {
+            String key = entry.getKey();
+            Object value = entry.getValue();
+            switch (key.toLowerCase(Locale.ROOT)) {
+                case "op", "name", "type", "title", "picture" -> { }
+                case "index" -> {
+                    index = decorationInteger(value, key);
+                    if (index < 0) throw invalidDecoration("Decoration index must be non-negative");
+                }
+                case "parent_item_id", "parent_id", "parentid" -> decorationInteger(value, key);
+                case "parent_item_name", "parent" -> {
+                    if (!(value instanceof String name) || name.isBlank()) {
+                        throw invalidDecoration(key + " must be a non-blank string");
+                    }
+                }
+                default -> throw invalidDecoration("Unknown add_decoration property: " + key);
             }
         }
         String name = asString(getMapValueIgnoreCase(operation, "name"));
@@ -2782,8 +2795,6 @@ public class EdtMetadataService {
                         && entry.getValue() instanceof String text && !text.isBlank()))) {
             throw invalidDecoration("Decoration title must be text or a language-to-text map");
         }
-        Integer index = asOptionalInteger(getMapValueIgnoreCase(operation, "index"), "index");
-        if (index != null && index < 0) throw invalidDecoration("Decoration index must be non-negative");
         Object pictureValue = getMapValueIgnoreCase(operation, "picture");
         String picture = pictureValue instanceof String fqn ? fqn : null;
         if (type == ManagedFormDecorationType.PICTURE && (picture == null || !picture.startsWith("CommonPicture.")
@@ -2794,6 +2805,17 @@ public class EdtMetadataService {
             throw invalidDecoration("Label decoration uses title and does not accept picture");
         }
         return new DecorationSpec(name, type, index, picture);
+    }
+
+    private int decorationInteger(Object value, String key) {
+        if (value instanceof Number number) {
+            try {
+                return new java.math.BigDecimal(number.toString()).intValueExact();
+            } catch (ArithmeticException | NumberFormatException invalid) {
+                // Report the accepted range without echoing an arbitrary input value.
+            }
+        }
+        throw invalidDecoration(key + " must be an exact 32-bit integer");
     }
 
     private MetadataOperationException invalidDecoration(String message) {

@@ -10,7 +10,7 @@ public final class DirectClientStartup {
     private DirectClientStartup() {}
     public interface Probe { Map<String,Object> read(int timeoutMs) throws Exception; }
     public interface Verify { void check() throws Exception; }
-    interface VerifyProcess { void check(int remainingMillis) throws Exception; }
+    interface VerifyProcess<T> { T check(int remainingMillis) throws Exception; }
     interface Pause { void sleep(int millis) throws InterruptedException; }
 
     static final class ProcessVerification {
@@ -18,23 +18,25 @@ public final class DirectClientStartup {
         private int unavailable;
         private String lastReason;
 
-        void await(Budget budget, VerifyProcess verify, Pause pause) throws Exception {
+        <T> T await(Budget budget, VerifyProcess<T> verify, Pause pause) throws Exception {
             int remaining;
+            String pendingReason=null;
             while ((remaining=budget.remainingMillis())>0) {
                 attempts++;
                 try {
-                    verify.check(remaining);
-                    if (budget.remainingMillis()>0) return;
+                    T verified=verify.check(remaining);
+                    if (budget.remainingMillis()>0) return verified;
+                    pendingReason=null;
                     break;
                 } catch (ClientBindingVerifier.ProcessEvidenceUnavailable pending) {
                     unavailable++;
-                    lastReason=pending.reason;
+                    pendingReason=lastReason=pending.reason;
                     remaining=budget.remainingMillis();
                     if (remaining>0) pause.sleep(Math.min(remaining,200));
                 }
             }
             throw new ClientBindingVerifier.ProcessEvidenceUnavailable(
-                    lastReason!=null ? lastReason : "startup_readiness_budget_elapsed");
+                    pendingReason!=null ? pendingReason : "startup_readiness_budget_elapsed");
         }
 
         Map<String,Object> diagnostics(Budget budget) {

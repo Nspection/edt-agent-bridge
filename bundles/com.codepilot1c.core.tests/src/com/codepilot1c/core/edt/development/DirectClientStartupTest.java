@@ -10,6 +10,7 @@ public class DirectClientStartupTest {
   verification.await(budget,remaining->{
    assertEquals(1000-attempts.get()*200,remaining);
    if(attempts.incrementAndGet()<3)throw new ClientBindingVerifier.ProcessEvidenceUnavailable("wmi_arguments_unavailable");
+   return true;
   },ms->time.addAndGet(ms*1_000_000L));
   assertEquals(600,budget.remainingMillis());
   assertEquals(2,verification.diagnostics(budget).get("transient_failures"));

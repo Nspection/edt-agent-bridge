@@ -9,6 +9,32 @@ public class StartupConsentServiceTest {
  @Before public void init()throws Exception{root=tmp.newFolder().toPath();}
  Map<String,Object> inspect()throws Exception{return StartupConsentService.inspect(root,context,"edt_runtime_host",Map.of("host_id","own"),adapter);}
  Map<String,Object> request()throws Exception{var r=inspect();var auth=Map.of("base_uuid","base","scope_sha256",r.get("scope_sha256"),"question_sha256",question,"answer","allow","allow_foreground_input",true);return new LinkedHashMap<>(Map.of("action","startup_answer","host_id","own","idempotency_key","answer","expected_question_sha256",question,"answer","allow","authorization",auth));}
+ @Test public void inspectionRetriesFreshBindingWithoutRedispatchingAnyUiOperation() throws Exception {
+  var clock=new java.util.concurrent.atomic.AtomicLong();
+  var reads=new java.util.concurrent.atomic.AtomicInteger();
+  var inspected=new java.util.concurrent.atomic.AtomicInteger();
+  var budget=new DirectClientStartup.Budget(1,clock::get);
+  var identity=new DirectClientStartup.ProcessVerification();
+  DirectClientStartup.VerifyProcess<Map<String,Object>> read=remaining->{
+   int attempt=reads.incrementAndGet();
+   if(attempt==2)throw new ClientBindingVerifier.ProcessEvidenceUnavailable("wmi_arguments_unavailable");
+   assertEquals(attempt==3?800:1000,remaining);
+   return Map.of("consent_scope",scope);
+  };
+  DirectClientStartup.Pause pause=millis->clock.addAndGet(millis*1_000_000L);
+  identity.await(budget,read,pause);
+  var result=StartupConsentService.inspect(root,()->identity.await(budget,read,pause),"edt_test_client",
+      Map.of("client_id","own"),(context,operation)->{
+       assertEquals(Map.of("operation","inspect"),operation);
+       inspected.incrementAndGet();
+       return Map.of("success",false,"action_dispatched",false);
+      });
+  assertEquals(3,reads.get());
+  assertEquals(1,inspected.get());
+  assertEquals(0,effects);
+  assertEquals(false,result.get("action_dispatched"));
+  assertEquals(1,identity.diagnostics(budget).get("transient_failures"));
+ }
  @Test public void helperFailureClassifiesPolicyAndDoesNotReturnRawOutput() {
     var reason=StartupConsentService.helperExitReason(("SecurityError\nFullyQualifiedErrorId : UnauthorizedAccess\n"
         + "private text").getBytes(java.nio.charset.StandardCharsets.UTF_8));
