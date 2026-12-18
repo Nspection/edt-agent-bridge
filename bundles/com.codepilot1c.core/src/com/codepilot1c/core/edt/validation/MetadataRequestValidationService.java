@@ -1279,7 +1279,7 @@ public class MetadataRequestValidationService {
                     var service=new com.codepilot1c.core.edt.metadata.EdtMetadataService(gateway);
                     var layout=asListOfMaps(payload.get("layout"));
                     var recipeMode=FormRecipeMode.fromOptionalString(asString(payload.get("mode")));
-                    if(recipeMode==FormRecipeMode.CREATE) {
+                    if(recipeMode==FormRecipeMode.CREATE && !service.hasDecorationLayout(layout)) {
                         service.validateNewGroupProperties(layout);
                     }else{
                         var target=service.resolveRecipeTarget(asString(payload.get("form_fqn")),

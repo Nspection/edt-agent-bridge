@@ -5,6 +5,16 @@ import org.junit.Test;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 public class RuntimeProcessLifecycleTest {
+ @Test public void explicitCloseConfirmsOnlyTheRegisteredOwner()throws Exception {
+  var lifecycle=new RuntimeProcessLifecycle();
+  var closed=new AtomicInteger();
+  lifecycle.own(lifecycle.epoch(),"client",closed::incrementAndGet);
+  assertFalse(lifecycle.closeOwned("other-client"));
+  assertEquals(0,closed.get());
+  assertTrue(lifecycle.closeOwned("client"));
+  assertEquals(1,closed.get());
+  assertFalse(lifecycle.closeOwned("client"));
+ }
  @Test public void shutdownRejectsLateLaunchAndOldEpochCannotReturnAfterRestart()throws Exception {
   var lifecycle=new RuntimeProcessLifecycle();long old=lifecycle.epoch();var launches=new AtomicInteger();lifecycle.shutdown();assertThrows(IllegalStateException.class,()->lifecycle.launch(old,launches::incrementAndGet));lifecycle.begin();assertThrows(IllegalStateException.class,()->lifecycle.launch(old,launches::incrementAndGet));lifecycle.launch(lifecycle.epoch(),launches::incrementAndGet);assertEquals(1,launches.get());
  }

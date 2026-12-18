@@ -133,7 +133,7 @@ public class ApplyFormRecipeTool extends AbstractTool {
                   "items": {
                     "type": "object"
                   },
-                  "description": "Visual layout operations compatible with mutate_form_model. add_field creates a visual item only; data_path must point to an existing form attribute or one created by attributes in this recipe."
+                  "description": "Visual layout operations compatible with mutate_form_model. Use add_decoration with name, type (Picture or Label), optional parent_item_id or parent_item_name and zero-based index, plus picture (CommonPicture FQN) for Picture or title for Label. add_field creates a visual item only; data_path must point to an existing form attribute or one created by attributes in this recipe."
                 },
                 "validation_token": {
                   "type": "string",

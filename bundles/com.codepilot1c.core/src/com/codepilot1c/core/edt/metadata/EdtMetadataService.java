@@ -65,7 +65,10 @@ import com._1c.g5.v8.dt.form.model.AbstractFormAttribute;
 import com._1c.g5.v8.dt.form.model.Button;
 import com._1c.g5.v8.dt.form.model.CommandHandler;
 import com._1c.g5.v8.dt.form.model.DataPath;
+import com._1c.g5.v8.dt.form.model.Decoration;
 import com._1c.g5.v8.dt.form.model.DynamicListExtInfo;
+import com._1c.g5.v8.dt.form.model.ManagedFormDecorationType;
+import com._1c.g5.v8.dt.form.model.PictureDecorationExtInfo;
 import com._1c.g5.v8.dt.form.model.EventHandler;
 import com._1c.g5.v8.dt.form.model.EventHandlerContainer;
 import com._1c.g5.v8.dt.form.model.EventHandlerExtension;
@@ -105,6 +108,7 @@ import com._1c.g5.v8.dt.mcore.Command;
 import com._1c.g5.v8.dt.mcore.CommandGroup;
 import com._1c.g5.v8.dt.form.service.item.FormNewItemDescriptor;
 import com._1c.g5.v8.dt.form.service.item.IFormItemManagementService;
+import com._1c.g5.v8.dt.form.service.item.IFormItemTypeInformationService;
 import com._1c.g5.v8.dt.mcore.DateQualifiers;
 import com._1c.g5.v8.dt.mcore.DateFractions;
 import com._1c.g5.v8.dt.mcore.Event;
@@ -122,6 +126,7 @@ import com._1c.g5.v8.dt.metadata.common.ApplicationUsePurpose;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicFeature;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicForm;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicTemplate;
+import com._1c.g5.v8.dt.metadata.mdclass.CommonPicture;
 import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import com._1c.g5.v8.dt.metadata.mdclass.DataProcessor;
 import com._1c.g5.v8.dt.metadata.mdclass.Document;
@@ -568,6 +573,15 @@ public class EdtMetadataService {
                     applyFormPropertySet(field,stripMapKeysIgnoreCase(extractAddFieldSet(operation),"name","title","data_path","dataPath"));
                     ensureFormFieldExtInfo(field);
                     if(field.getName()!=null)drafts.put(field.getName().toLowerCase(java.util.Locale.ROOT),field);
+                } else if (kind.equals("adddecoration")) {
+                    var spec = decorationSpec(operation);
+                    var decoration = FormFactory.eINSTANCE.createDecoration();
+                    decoration.setName(spec.name());
+                    decoration.setType(spec.type());
+                    decoration.setExtInfo(spec.type() == ManagedFormDecorationType.PICTURE
+                            ? FormFactory.eINSTANCE.createPictureDecorationExtInfo()
+                            : FormFactory.eINSTANCE.createLabelDecorationExtInfo());
+                    drafts.put(spec.name().toLowerCase(java.util.Locale.ROOT), decoration);
                 } else if (java.util.Set.of("setitemprops","setitem","updateitem","set").contains(kind)) {
                     String target=asString(getMapValueIgnoreCase(operation,"item_name"));var draft=target==null?null:drafts.get(target.toLowerCase(java.util.Locale.ROOT));
                     if(draft!=null){
@@ -587,7 +601,7 @@ public class EdtMetadataService {
 
     private static final java.util.Set<String> FORM_OPERATIONS=java.util.Set.of(
             "setformprops","setformproperties","setform","addgroup","creategroup",
-            "addfield","createfield","addtable","createtable","setitemprops",
+            "addfield","createfield","addtable","createtable","adddecoration","setitemprops",
             "setitem","updateitem","set","removeitem","deleteitem",
             "moveitem","addcommand","createcommand","removecommand","removecolumn",
             "addbutton","createbutton","addeventhandler","seteventhandler","removeeventhandler");
@@ -656,12 +670,21 @@ public class EdtMetadataService {
         Configuration configuration = gateway.getConfigurationProvider().getConfiguration(project);
         return executeRead(project, tx -> {
             IBmPlatformTransaction platform = asPlatformTransaction(tx);
-            MdObject object = resolveObjectForTransaction(project, platform, toTransactionConfigurationOrNull(tx, configuration), request.formFqn());
+            Configuration txConfiguration = toTransactionConfigurationOrNull(tx, configuration);
+            MdObject object = resolveObjectForTransaction(project, platform, txConfiguration, request.formFqn());
             if (!(object instanceof BasicForm basic)) {
-                if(mode==FormRecipeMode.UPSERT)return List.of("New form placement will be checked when the form is created.");
+                if (mode != FormRecipeMode.UPDATE) {
+                    validateDecorationLayout(null, request.operations(), txConfiguration);
+                    return List.of("New form layout checked against the requested item sequence.");
+                }
                 throw new MetadataOperationException(MetadataOperationCode.METADATA_NOT_FOUND, "Form metadata not found", false);
             }
+            if (mode == FormRecipeMode.CREATE) {
+                throw new MetadataOperationException(MetadataOperationCode.FORM_ALREADY_EXISTS,
+                        "Form already exists: " + request.formFqn(), false);
+            }
             Form model = resolveManagedFormModel(basic, request.formFqn());
+            validateDecorationLayout(model, request.operations(), txConfiguration);
             if(!attributes.isEmpty())validateAttributeSequence(model,attributes);
             var checks = new java.util.ArrayList<String>();var created = new java.util.HashSet<String>();var propertyCopies = new java.util.HashMap<String,FormItem>();boolean changedContext = false;
             boolean precedingOperation = false;
@@ -698,7 +721,7 @@ public class EdtMetadataService {
                     }
                 }
                 String name = asString(getMapValueIgnoreCase(op, "name"));if (kind.startsWith("add") || kind.startsWith("create")) {
-                    boolean visual = java.util.Set.of("addgroup","creategroup","addfield","createfield","addbutton","createbutton","addtable","createtable").contains(kind);
+                    boolean visual = java.util.Set.of("addgroup","creategroup","addfield","createfield","addbutton","createbutton","addtable","createtable","adddecoration").contains(kind);
                     if (visual && name != null && (created.contains(name.toLowerCase(java.util.Locale.ROOT)) || FormItemTree.find(model,null,name) != null))
                         throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,"Form item name already exists: " + name,false);
                     if (visual && name != null) created.add(name.toLowerCase(java.util.Locale.ROOT));}
@@ -767,7 +790,7 @@ public class EdtMetadataService {
             String actualTop = BmObjectHelper.safeTopFqn((IBmObject) formModel);
             if (formContentFqn[0] == null || formContentFqn[0].isBlank() || !formContentFqn[0].equals(actualTop))
                 throw new MetadataOperationException(MetadataOperationCode.EDT_TRANSACTION_FAILED, "Managed form external BM scope does not match its native FQN", false);
-            List<String> applied = applyFormModelOperations(formModel, request.operations(), pendingStubs);
+            List<String> applied = applyFormModelOperations(formModel, request.operations(), pendingStubs, txConfiguration);
             initializeFormInterface(project, formModel);
             return applied;
         });
@@ -1484,7 +1507,7 @@ public class EdtMetadataService {
                     ? applyFormAttributeRecipe(formModel, request.attributes(), transaction, preResolvedTypes, txConfiguration)
                     : new FormAttributeRecipeStats();
             List<String> summaries = hasLayoutOps
-                    ? applyFormModelOperations(formModel, request.layoutOperations(), pendingStubs)
+                    ? applyFormModelOperations(formModel, request.layoutOperations(), pendingStubs, txConfiguration)
                     : List.of();
             for (FormAttributeColumn column : stats.columnsToRemove) {
                 if (column.eContainer() instanceof FormAttribute attribute) {
@@ -1906,7 +1929,8 @@ public class EdtMetadataService {
      * {@code add_button} and {@code remove_event_handler} record nothing.
      */
     private List<String> applyFormModelOperations(
-            Form formModel, List<Map<String, Object>> operations, List<PendingStub> pendingStubs) {
+            Form formModel, List<Map<String, Object>> operations, List<PendingStub> pendingStubs,
+            Configuration configuration) {
         var originalItemIds = FormItemTree.snapshot(formModel);
         FormIdentifierService.INSTANCE.clearCaches((IBmObject) formModel);
         List<String> summaries = new ArrayList<>();
@@ -1992,6 +2016,27 @@ public class EdtMetadataService {
                     applyDefaultVisibility(field, effectiveSet);
                     summaries.add("add_field[" + operationIndex + "]: name=" + field.getName() + ", id=" //$NON-NLS-1$ //$NON-NLS-2$
                             + safeItemId(field)); //$NON-NLS-1$
+                }
+                case "adddecoration" -> {
+                    var spec = decorationSpec(operation);
+                    var parent = resolveTargetContainer(formModel, operation);
+                    validateDecorationPlacement(formModel, parent, spec);
+                    CommonPicture picture = resolveDecorationPicture(configuration, spec);
+                    int index = spec.index() == null ? parent.getItems().size() : spec.index();
+                    Decoration decoration = itemManagementService.addDecoration(parent, index, spec.type(), formModel,
+                            buildFormNewItemDescriptor(operation, spec.name()));
+                    if (picture != null) {
+                        if (!(decoration.getExtInfo() instanceof PictureDecorationExtInfo info)) {
+                            throw new MetadataOperationException(MetadataOperationCode.EDT_TRANSACTION_FAILED,
+                                    "Native EDT did not initialize a picture decoration", false);
+                        }
+                        var reference = McoreFactory.eINSTANCE.createPictureRef();
+                        reference.setPicture(picture);
+                        info.setPicture(reference);
+                    }
+                    applyDefaultVisibility(decoration, Map.of());
+                    summaries.add("add_decoration[" + operationIndex + "]: name=" + decoration.getName()
+                            + ", id=" + safeItemId(decoration));
                 }
                 case "addtable", "createtable" -> {
                     FormItemContainer parentContainer = resolveTargetContainer(formModel, operation);
@@ -2711,6 +2756,157 @@ public class EdtMetadataService {
         } catch (MetadataOperationException | ReflectiveOperationException e) {
             throw new MetadataOperationException(MetadataOperationCode.EDT_SERVICE_UNAVAILABLE,
                     "Native EDT form item service is unavailable; no manual fallback was applied",false,e);
+        }
+    }
+
+    record DecorationSpec(String name, ManagedFormDecorationType type, Integer index, String picture) {}
+
+    DecorationSpec decorationSpec(Map<String, Object> operation) {
+        Integer index = null;
+        for (var entry : operation.entrySet()) {
+            String key = entry.getKey();
+            Object value = entry.getValue();
+            switch (key.toLowerCase(Locale.ROOT)) {
+                case "op", "name", "type", "title", "picture" -> { }
+                case "index" -> {
+                    index = decorationInteger(value, key);
+                    if (index < 0) throw invalidDecoration("Decoration index must be non-negative");
+                }
+                case "parent_item_id", "parent_id", "parentid" -> decorationInteger(value, key);
+                case "parent_item_name", "parent" -> {
+                    if (!(value instanceof String name) || name.isBlank()) {
+                        throw invalidDecoration(key + " must be a non-blank string");
+                    }
+                }
+                default -> throw invalidDecoration("Unknown add_decoration property: " + key);
+            }
+        }
+        String name = asString(getMapValueIgnoreCase(operation, "name"));
+        if (!MetadataNameValidator.isValidName(name)) throw invalidDecoration("Invalid decoration name: " + name);
+        var type = switch (normalizeToken(asString(getMapValueIgnoreCase(operation, "type")))) {
+            case "picture" -> ManagedFormDecorationType.PICTURE;
+            case "label" -> ManagedFormDecorationType.LABEL;
+            default -> throw invalidDecoration("Decoration type must be Picture or Label");
+        };
+        Object title = getMapValueIgnoreCase(operation, "title");
+        if (title != null && !(title instanceof String)
+                && !(title instanceof Map<?,?> titles && titles.entrySet().stream().allMatch(entry ->
+                        entry.getKey() instanceof String language && !language.isBlank()
+                        && entry.getValue() instanceof String text && !text.isBlank()))) {
+            throw invalidDecoration("Decoration title must be text or a language-to-text map");
+        }
+        Object pictureValue = getMapValueIgnoreCase(operation, "picture");
+        String picture = pictureValue instanceof String fqn ? fqn : null;
+        if (type == ManagedFormDecorationType.PICTURE && (picture == null || !picture.startsWith("CommonPicture.")
+                || !MetadataNameValidator.isValidName(picture.substring("CommonPicture.".length())))) {
+            throw invalidDecoration("Picture decoration requires a CommonPicture.<name> reference");
+        }
+        if (type == ManagedFormDecorationType.LABEL && pictureValue != null) {
+            throw invalidDecoration("Label decoration uses title and does not accept picture");
+        }
+        return new DecorationSpec(name, type, index, picture);
+    }
+
+    private int decorationInteger(Object value, String key) {
+        if (value instanceof Number number) {
+            try {
+                return new java.math.BigDecimal(number.toString()).intValueExact();
+            } catch (ArithmeticException | NumberFormatException invalid) {
+                // Report the accepted range without echoing an arbitrary input value.
+            }
+        }
+        throw invalidDecoration(key + " must be an exact 32-bit integer");
+    }
+
+    private MetadataOperationException invalidDecoration(String message) {
+        return new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE, message, false);
+    }
+
+    private CommonPicture resolveDecorationPicture(Configuration configuration, DecorationSpec spec) {
+        if (spec.picture() == null) return null;
+        if (configuration != null && resolveByFqn(configuration, spec.picture()) instanceof CommonPicture picture
+                && !picture.eIsProxy()) {
+            return picture;
+        }
+        throw invalidDecoration("Common picture is unavailable: " + spec.picture());
+    }
+
+    private void validateDecorationPlacement(Form model, FormItemContainer parent, DecorationSpec spec) {
+        if (findFormItem(model, null, spec.name()) != null) {
+            throw invalidDecoration("Form item name already exists: " + spec.name());
+        }
+        try {
+            Bundle bundle = requireBundle(FORM_BUNDLE_ID);
+            var types = (IFormItemTypeInformationService) resolveInjectorService(resolveFormInjector(bundle),
+                    IFormItemTypeInformationService.class);
+            if (!types.getAvailableDecorationTypes(parent).contains(spec.type())) {
+                throw invalidDecoration("Decoration type " + spec.type() + " is not supported by the selected native parent");
+            }
+        } catch (ReflectiveOperationException failure) {
+            throw new MetadataOperationException(MetadataOperationCode.EDT_SERVICE_UNAVAILABLE,
+                    "Native EDT decoration context service is unavailable", false, failure);
+        }
+        if (spec.index() != null && spec.index() > parent.getItems().size()) {
+            throw invalidDecoration("Decoration index exceeds the number of items in the selected parent");
+        }
+    }
+
+    public boolean hasDecorationLayout(List<Map<String, Object>> operations) {
+        return operations.stream().anyMatch(operation -> "adddecoration".equals(normalizeToken(asString(operation.get("op")))));
+    }
+
+    private void validateDecorationLayout(Form model, List<Map<String, Object>> operations, Configuration configuration) {
+        if (!hasDecorationLayout(operations)) {
+            return;
+        }
+        // Replay only containment and names on a detached tree. EDT applies the actual operations in its BM transaction.
+        Form draft = model == null ? FormFactory.eINSTANCE.createForm() : EcoreUtil.copy(model);
+        for (int index = 0; index < operations.size(); index++) {
+            var operation = operations.get(index);
+            String kind = normalizeToken(asString(operation.get("op")));
+            try {
+                FormItem newItem = switch (kind) {
+                    case "addgroup", "creategroup" -> {
+                        var group = FormFactory.eINSTANCE.createFormGroup();
+                        group.setType(resolveRequestedGroupType(operation, extractOperationSet(operation)));
+                        ensureFormGroupExtInfo(group);
+                        yield group;
+                    }
+                    case "addfield", "createfield" -> FormFactory.eINSTANCE.createFormField();
+                    case "addbutton", "createbutton" -> FormFactory.eINSTANCE.createButton();
+                    case "addtable", "createtable" -> FormFactory.eINSTANCE.createTable();
+                    case "adddecoration" -> FormFactory.eINSTANCE.createDecoration();
+                    default -> null;
+                };
+                if (newItem != null) {
+                    var parent = newItem instanceof Button ? resolveButtonParentContainer(draft, operation)
+                            : resolveTargetContainer(draft, operation);
+                    String name = asString(getMapValueIgnoreCase(operation, "name"));
+                    if (newItem instanceof Decoration) {
+                        var spec = decorationSpec(operation);
+                        validateDecorationPlacement(draft, parent, spec);
+                        resolveDecorationPicture(configuration, spec);
+                    } else if (name != null && findFormItem(draft, null, name) != null) {
+                        throw invalidDecoration("Form item name already exists: " + name);
+                    }
+                    newItem.setName(name);
+                    parent.getItems().add(newItem);
+                } else if (java.util.Set.of("removeitem", "deleteitem", "moveitem").contains(kind)) {
+                    var item = resolveRequiredItem(draft, operation);
+                    var source = findParentContainer(draft, item);
+                    if (source != null) {
+                        var target = kind.equals("moveitem") ? resolveTargetContainer(draft, operation) : null;
+                        source.getItems().remove(item);
+                        if (target != null) target.getItems().add(item);
+                    }
+                } else if (java.util.Set.of("setitemprops", "setitem", "updateitem", "set").contains(kind)) {
+                    String name = asString(getMapValueIgnoreCase(extractOperationSet(operation), "name"));
+                    if (name != null) resolveRequiredItem(draft, operation).setName(name);
+                }
+            } catch (MetadataOperationException invalid) {
+                throw new MetadataOperationException(invalid.getCode(),
+                        "operations[" + index + "] " + operation.get("op") + ": " + invalid.getMessage(), false, invalid);
+            }
         }
     }
 
@@ -4488,7 +4684,7 @@ public class EdtMetadataService {
             }
             throw new MetadataOperationException(
                     MetadataOperationCode.INVALID_METADATA_CHANGE,
-                    "Operation requires \"op\" field. Valid values: add_field, add_table, add_group, add_command, " //$NON-NLS-1$
+                    "Operation requires \"op\" field. Valid values: add_field, add_table, add_group, add_decoration, add_command, " //$NON-NLS-1$
                             + "add_button, set_item, remove_item, move_item, set_form_props, " //$NON-NLS-1$
                             + "add_event_handler, set_event_handler, remove_event_handler", false); //$NON-NLS-1$
         }
@@ -4575,7 +4771,7 @@ public class EdtMetadataService {
                 + "For form-level events: {op:\"add_event_handler\", target:\"form\", event:\"<eventName>\", handler_name:\"...\"}. " //$NON-NLS-1$
                 + "For a field/table event: {op:\"add_event_handler\", item_id:<id>, event:\"<eventName>\"} — omit handler_name for a deterministic default. " //$NON-NLS-1$
                 + "set_event_handler upserts the same (target,event) pair; remove_event_handler removes it. " //$NON-NLS-1$
-                + "Valid ops: add_field, add_table, add_group, add_command, add_button, set_item, remove_item, move_item, set_form_props, " //$NON-NLS-1$
+                + "Valid ops: add_field, add_table, add_group, add_decoration (Picture with CommonPicture reference, or Label with title), add_command, add_button, set_item, remove_item, move_item, set_form_props, " //$NON-NLS-1$
                 + "add_event_handler, set_event_handler, remove_event_handler."; //$NON-NLS-1$
     }
 

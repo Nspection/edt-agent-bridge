@@ -10,6 +10,44 @@ public final class DirectClientStartup {
     private DirectClientStartup() {}
     public interface Probe { Map<String,Object> read(int timeoutMs) throws Exception; }
     public interface Verify { void check() throws Exception; }
+    interface VerifyProcess<T> { T check(int remainingMillis) throws Exception; }
+    interface Pause { void sleep(int millis) throws InterruptedException; }
+
+    static final class ProcessVerification {
+        private int attempts;
+        private int unavailable;
+        private String lastReason;
+
+        <T> T await(Budget budget, VerifyProcess<T> verify, Pause pause) throws Exception {
+            int remaining;
+            String pendingReason=null;
+            while ((remaining=budget.remainingMillis())>0) {
+                attempts++;
+                try {
+                    T verified=verify.check(remaining);
+                    if (budget.remainingMillis()>0) return verified;
+                    pendingReason=null;
+                    break;
+                } catch (ClientBindingVerifier.ProcessEvidenceUnavailable pending) {
+                    unavailable++;
+                    pendingReason=lastReason=pending.reason;
+                    remaining=budget.remainingMillis();
+                    if (remaining>0) pause.sleep(Math.min(remaining,200));
+                }
+            }
+            throw new ClientBindingVerifier.ProcessEvidenceUnavailable(
+                    pendingReason!=null ? pendingReason : "startup_readiness_budget_elapsed");
+        }
+
+        Map<String,Object> diagnostics(Budget budget) {
+            var out=new LinkedHashMap<String,Object>();
+            out.put("attempts",attempts);
+            out.put("transient_failures",unavailable);
+            out.put("elapsed_ms",budget.elapsedMillis());
+            if(lastReason!=null)out.put("last_unavailable_reason",lastReason);
+            return out;
+        }
+    }
 
     public static final class Budget {
         private final LongSupplier clock;

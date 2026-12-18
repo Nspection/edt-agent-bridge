@@ -3,6 +3,7 @@ package com.codepilot1c.core.edt.metadata;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.util.LinkedHashMap;
@@ -212,9 +213,53 @@ public class FormGroupTypeIntentTest {
   assertTrue(failure.getMessage(),failure.getMessage().contains("operations[1] set_item"));
   assertTrue(failure.getMessage(),failure.getMessage().contains("valuesPicture"));
   failure=org.junit.Assert.assertThrows(MetadataOperationException.class,
-    ()->service.validateNewGroupProperties(java.util.List.of(Map.of("op","add_decoration"))));
-  assertTrue(failure.getMessage(),failure.getMessage().contains("operations[0] add_decoration"));
+    ()->service.validateNewGroupProperties(java.util.List.of(Map.of("op","add_unknown_widget"))));
+  assertTrue(failure.getMessage(),failure.getMessage().contains("operations[0] add_unknown_widget"));
+  assertTrue(failure.getMessage(),failure.getMessage().contains("Unsupported form operation"));
   service.validateNewGroupProperties(java.util.List.of(Map.of("op","add_field","name","Days","field_type","INPUT_FIELD","data_path","Days")));
+ }
+
+ @Test public void acceptsTypedDecorationsAndReportsInvalidSecondStep(){
+  var service=new EdtMetadataService();
+  var picture=Map.<String,Object>of("op","add_decoration","name","Icon","type","Picture",
+      "picture","CommonPicture.Icon","parent_item_id",22,"index",1);
+  var label=Map.<String,Object>of("op","add_decoration","name","Caption","type","Label",
+      "title",Map.of("ru","Надпись"),"parent_item_name","Group");
+  service.validateNewGroupProperties(java.util.List.of(picture,label));
+  var invalid=new java.util.HashMap<>(label);
+  invalid.put("picture","CommonPicture.Icon");
+  var failure=org.junit.Assert.assertThrows(MetadataOperationException.class,
+      ()->service.validateNewGroupProperties(java.util.List.of(picture,invalid)));
+  assertTrue(failure.getMessage().contains("operations[1] add_decoration"));
+  assertTrue(failure.getMessage().contains("does not accept picture"));
+ }
+
+ @Test public void rejectsLossyDecorationIndicesAndInvalidParentAliases(){
+  var service=new EdtMetadataService();
+  var label=Map.<String,Object>of("op","add_decoration","name","Caption","type","Label","title","Text");
+  var invalidValues=Map.of(
+      "index",java.util.List.of(4294967296L,-0.5,1.25,"0"),
+      "parent_item_id",java.util.List.of(4294967318L,22.5),
+      "parent_id",java.util.List.of(4294967318L,-0.5),
+      "parentId",java.util.List.of(4294967318L,1.5),
+      "parent_item_name",java.util.List.of(42,"","  "),
+      "parent",java.util.List.of(42,"","  "));
+  for (var aliases : invalidValues.entrySet()) for (Object value : aliases.getValue()) {
+   var invalid=new java.util.HashMap<>(label);
+   invalid.put(aliases.getKey(),value);
+   var error=org.junit.Assert.assertThrows(MetadataOperationException.class,
+       ()->service.validateNewGroupProperties(java.util.List.of(label,invalid)));
+   assertTrue(error.getMessage(),error.getMessage().contains("operations[1] add_decoration: "+aliases.getKey()));
+  }
+  var invalidPreferredAlias=new java.util.HashMap<>(label);
+  invalidPreferredAlias.put("parent_item_id",22);
+  invalidPreferredAlias.put("parentId",4294967318L);
+  assertThrows(MetadataOperationException.class,
+      ()->service.validateNewGroupProperties(java.util.List.of(invalidPreferredAlias)));
+  var valid=new java.util.HashMap<>(label);
+  valid.put("index",1.0);
+  valid.put("parent_item_id",22L);
+  service.validateNewGroupProperties(java.util.List.of(valid));
  }
 
  @Test public void recipeAttributeActionsFollowPreviousSteps(){

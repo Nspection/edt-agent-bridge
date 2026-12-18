@@ -48,8 +48,8 @@ public class MutateFormModelTool extends AbstractTool {
                     "properties": {
                       "op": {
                         "type": "string",
-                        "enum": ["set_form_props", "add_group", "add_field", "add_table", "add_command", "remove_command", "remove_column", "add_button", "set_item", "remove_item", "move_item", "add_event_handler", "set_event_handler", "remove_event_handler"],
-                        "description": "Visual form operation. add_field creates a simple UI field; add_table creates a Table item and, with data_path to a ValueTable/ValueTree/tabular attribute, auto-generates its columns. Neither creates the form attribute — create attributes with apply_form_recipe first."
+                        "enum": ["set_form_props", "add_group", "add_decoration", "add_field", "add_table", "add_command", "remove_command", "remove_column", "add_button", "set_item", "remove_item", "move_item", "add_event_handler", "set_event_handler", "remove_event_handler"],
+                        "description": "Visual form operation. add_decoration creates a native Picture or Label Decoration. add_field creates a simple UI field; add_table creates a Table item and, with data_path to a ValueTable/ValueTree/tabular attribute, auto-generates its columns. Neither creates the form attribute — create attributes with apply_form_recipe first."
                       },
                       "data_path": {
                         "type": "string",
@@ -57,7 +57,19 @@ public class MutateFormModelTool extends AbstractTool {
                       },
                       "type": {
                         "type": "string",
-                        "description": "Visual item type, e.g. INPUT_FIELD or LABEL_FIELD. Do not guess SpreadsheetDocument/ТабличныйДокумент as attribute type."
+                        "description": "Visual item type, e.g. INPUT_FIELD or LABEL_FIELD. For add_decoration use Picture or Label. Do not guess SpreadsheetDocument/ТабличныйДокумент as attribute type."
+                      },
+                      "picture": {
+                        "type": "string",
+                        "description": "For a Picture decoration, the FQN of an existing CommonPicture in the project."
+                      },
+                      "title": {
+                        "description": "Optional display text, as a string or language-to-text map. Use for Label decorations."
+                      },
+                      "index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Zero-based index within the parent. Omit to append."
                       },
                       "set": {
                         "type": "object",
