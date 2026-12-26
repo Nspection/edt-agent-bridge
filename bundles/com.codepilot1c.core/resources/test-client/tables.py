@@ -2,6 +2,7 @@
 """Bounded flat-table operations. Bulk reads explicitly change owned UI selection."""
 import json
 import re
+import time
 from collections import Counter, deque
 from controls import checked
 
@@ -158,13 +159,142 @@ class TableEngine:
         self.guard(signature)
         return actual,None
 
-    def current(self, table):
+    def current(self, table, *, strict_empty=False):
         self.w.stage = "table.current_row"
-        rows = self.w.wire.decode_rows(self.w.send(self.w.guids.GET_CURRENT_ROW, table["key"],
-                                                   middle=b"\xe0\x4b\x55", handle=table["handle"]))
+        guid = self.w.guids.GET_CURRENT_ROW
+        raw = self.w.send(guid, table["key"], middle=b"\xe0\x4b\x55", handle=table["handle"])
+        rows = self.w.wire.decode_rows(raw)
         if len(rows) > 1:
             raise self.Rejected("Ambiguous current row")
-        return rows[0] if rows else None
+        if rows:
+            return rows[0]
+        if strict_empty and not self.w.wire.no_current_row(raw, guid):
+            raise RowsUnproven("Current row response did not prove a row or an empty current position")
+        return None
+
+    def selection(self, table):
+        self.w.stage = "table.selected_rows"
+        return self.w.wire.decode_rows(self.w.send(self.w.guids.GET_SELECTED_ROWS, table["key"],
+                                                  middle=b"\xe0\x4b\x55", handle=table["handle"]))
+
+    def cursor_row(self, table, guid, signature):
+        self.guard(signature)
+        self.w.stage = "table.cursor_navigation"
+        self.navigate(table, guid)
+        return self.current(table, strict_empty=True)
+
+    def verified_empty(self, table, signature):
+        if self.flag(self.w.guids.CURRENT_ENABLE, table) is not True:
+            return False
+        for guid in (self.w.guids.GOTO_FIRST_ROW, self.w.guids.GOTO_LAST_ROW):
+            if self.cursor_row(table, guid, signature) is not None:
+                return False
+        self.guard(signature)
+        return not self.selection(table)
+
+    def prefix_to_current(self, table, signature, original, deadline):
+        """Recover the ordinal of the original row, including repeated nonadjacent descriptors."""
+        backwards = [original]
+        while len(backwards) <= 1000 and time.monotonic() < deadline:
+            previous = self.cursor_row(table, self.w.guids.GOTO_PREVIOUS_ROW, signature)
+            if previous is None:
+                break
+            if previous == backwards[-1]:
+                neighbour = self.cursor_row(table, self.w.guids.GOTO_NEXT_ROW, signature)
+                if neighbour is not None and neighbour != previous:
+                    if len(backwards) == 1 or neighbour == backwards[-2]:
+                        return list(reversed(backwards))
+                break
+            backwards.append(previous)
+        return None
+
+    def walk_rows(self, table, signature, deadline):
+        first = self.cursor_row(table, self.w.guids.GOTO_FIRST_ROW, signature)
+        if first is None:
+            if self.verified_empty(table, signature):
+                return [], None
+            return [], "table_row_boundary_unverified"
+        rows = [first]
+        # The acknowledgement is identical when NEXT moves and when it stays at the end.
+        # Returning to a distinct predecessor proves the failed advance. Adjacent equal
+        # descriptors (including an indistinguishable singleton) do not establish an end.
+        while time.monotonic() < deadline:
+            try:
+                following = self.cursor_row(table, self.w.guids.GOTO_NEXT_ROW, signature)
+                if following is None:
+                    return rows, "table_row_boundary_unverified"
+                if following == rows[-1]:
+                    previous = self.cursor_row(table, self.w.guids.GOTO_PREVIOUS_ROW, signature)
+                    if len(rows) < 2 or previous != rows[-2]:
+                        return rows, "table_row_boundary_unverified"
+                    last = self.cursor_row(table, self.w.guids.GOTO_LAST_ROW, signature)
+                    previous = self.cursor_row(table, self.w.guids.GOTO_PREVIOUS_ROW, signature)
+                    if last == rows[-1] and previous == rows[-2]:
+                        return rows, None
+                    return rows, "table_row_boundary_unverified"
+            except RowsUnproven:
+                return rows, "table_row_boundary_unverified"
+            if len(rows) == 1000:
+                return rows, "table_row_scan_limit"
+            rows.append(following)
+        return rows, "table_row_scan_budget"
+
+    def restore_single_cursor(self, table, signature, prefix, original, selected):
+        if original is None:
+            if self.current(table, strict_empty=True) is not None or self.selection(table):
+                self.guard(signature)
+                self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
+        else:
+            if not prefix:
+                return False, False
+            current = self.cursor_row(table, self.w.guids.GOTO_FIRST_ROW, signature)
+            if current != prefix[0]:
+                return False, False
+            for expected in prefix[1:]:
+                if self.cursor_row(table, self.w.guids.GOTO_NEXT_ROW, signature) != expected:
+                    return False, False
+            active_selection = self.selection(table)
+            if active_selection and not selected:
+                self.guard(signature)
+                self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
+            elif selected and not active_selection:
+                self.guard(signature)
+                self.navigate(table, self.w.guids.GOTO_ROW, self.w.wire.mk_gotorow())
+        self.guard(signature)
+        return self.current(table, strict_empty=True) == original, self.selection(table) == selected
+
+    def single_rows(self, table, signature):
+        if self.flag(self.w.guids.CURRENT_ENABLE, table) is not True or self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is not False:
+            raise RowsUnproven("Single-row traversal requires an enabled table outside row editing")
+        self.guard(signature)
+        original = self.current(table, strict_empty=True)
+        selected = self.selection(table)
+        if selected not in ([], [original]):
+            raise RowsUnproven("The observed selection does not match the single-row model")
+        deadline = getattr(self.w, "deadline", float("inf"))
+        started = time.monotonic()
+        prefix = (self.prefix_to_current(table, signature, original, (started+deadline)/2)
+                  if original is not None else None)
+        # Leave at least the measured duration of the route to the original row, plus a
+        # guard allowance, for restoration. The wire deadline still bounds individual RPCs.
+        scan_deadline = deadline - (time.monotonic() - started) - 2
+        rows, reason = self.walk_rows(table, signature, scan_deadline)
+        if not prefix and reason is None and rows.count(original) == 1:
+            prefix = rows[:rows.index(original)+1]
+        if prefix and rows[:len(prefix)] != prefix:
+            reason = reason or "table_row_boundary_unverified"
+        try:
+            current_restored, selection_restored = self.restore_single_cursor(
+                table, signature, prefix, original, selected)
+        except RowsUnproven:
+            current_restored, selection_restored = False, False
+        self.guard(signature)
+        return rows, reason, {
+            "selection_changed": not selection_restored,
+            "selection_restored": selection_restored,
+            "current_row_restored": current_restored,
+            "had_current_row": original is not None,
+        }
 
     def project(self, row, columns):
         result = {}
@@ -195,7 +325,7 @@ class TableEngine:
                 "bulk_requirement": "expected_form_and_synchronized_multi_row_model" if row is None else "requires_multi_selection",
                 "scope": "current_row_only", "selection_changed": False}
 
-    def bulk(self, table, signature):
+    def bulk(self, table, signature, *, verify_empty=False):
         if not self.modern_rows():raise self.Rejected("Complete table read/add/set requires platform 8.5.1; legacy table_select uses bounded native search")
         if self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is not False:
             raise self.Rejected("Finish the existing row edit before table reading or selection")
@@ -212,6 +342,8 @@ class TableEngine:
                                                   middle=b"\xe0\x4b\x55", handle=table["handle"]))
         self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
         self.guard(signature)
+        if not rows and verify_empty and self.verified_empty(table, signature):
+            return []
         if not rows:
             raise RowsUnproven("No selected rows: empty and unavailable/single-selection tables cannot be distinguished")
         if len(rows) > 1000:
@@ -296,6 +428,7 @@ class TableEngine:
             if not verified or self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is not False or self.current(table) != expected:
                 raise self.Rejected("Row/cell changed after EndEdit; inspect partial changes")
             anchor = expected
+        return anchor
 
     def activate_row(self, table, columns, row, match, signature, result):
         # CHOOSE_ROW is native row activation, not a read-only reference lookup.
@@ -318,6 +451,144 @@ class TableEngine:
         self.w.mutate(self.w.guids.CHOOSE_ROW, table["key"], handle=table["handle"])
         return dict(result, success=True, postcondition_verified=False, row=self.project(row, columns),
                     row_activation_acknowledged=True, command_semantics="choose_row", data_changed=None)
+
+    @staticmethod
+    def row_inventory(rows):
+        return Counter(json.dumps(row, sort_keys=True, ensure_ascii=False) for row in rows)
+
+    def added_descriptor(self, before, after, current):
+        added = after - before
+        if before - after or sum(added.values()) != 1 or current is None:
+            return False
+        key = json.dumps(current, sort_keys=True, ensure_ascii=False)
+        return added[key] == 1 and after[key] == 1
+
+    def read_rows(self, table, columns, signature, request, result):
+        selection = request.get("_selection_mode")
+        self.w.stage = "table_read.before_rows"
+        if not self.modern_rows():
+            raise self.Rejected("Table read requires platform 8.5.1")
+        if selection not in {"SINGLE_ROW", "MULTI_ROW"} and self.current(table) is None:
+            self.guard(signature)
+            return dict(result, success=False, postcondition_verified=False, data_changed=False,
+                        reason="table_current_row_unavailable", stage="table_read.before_rows",
+                        complete=False, row_count=None, selection_changed=False,
+                        message="No current row. Supply the exact expected_form on a synchronized EQUAL project so the table selection mode can be verified.")
+        complete = False
+        cursor = {}
+        try:
+            if selection == "SINGLE_ROW":
+                native_rows, reason, cursor = self.single_rows(table, signature)
+            else:
+                native_rows = self.bulk(table, signature, verify_empty=selection == "MULTI_ROW")
+                reason = None
+            complete = reason is None
+        except RowsUnproven as error:
+            self.guard(signature)
+            return dict(result, success=False, postcondition_verified=False, data_changed=False,
+                        reason="table_rows_unavailable", stage="table_read.rows",
+                        complete=False, row_count=None, selection_changed=self.w.dispatched,
+                        message=str(error) + ". Observe the active table and supply exact expected_form on an EQUAL project.")
+        match = request.get("row_match", {})
+        projected = (self.project(row, columns) for row in native_rows)
+        matches = [row for row in projected if all(row[name] == value for name, value in match.items())]
+        offset, limit = int(request.get("offset", 0)), int(request.get("max_rows", 10))
+        selected = [{name: row[name] for name in request["columns"]} for row in matches[offset:offset+limit]]
+        if len(json.dumps(selected, ensure_ascii=False).encode("utf-8")) > 65536:
+            raise self.Rejected("Requested table slice exceeds 64 KiB; request fewer rows/columns")
+        result.update(rows=selected, returned_rows=len(selected),
+                      row_count=len(matches) if complete else None, complete=complete,
+                      truncated=not complete or offset+limit<len(matches), data_changed=False)
+        result.update(cursor)
+        if not complete:
+            message = {
+                "table_row_scan_limit": "The scan stopped at the 1000-row limit.",
+                "table_row_scan_budget": "The scan stopped to leave time to restore the original cursor.",
+                "table_row_boundary_unverified": "Native navigation could not establish the end of the table.",
+            }[reason]
+            return dict(result, success=False, postcondition_verified=False, reason=reason, stage="table_read.rows",
+                        message=message + " Returned rows are a partial observation. Inspect the table before using the result.")
+        verified = "expect_count" in request or "expect_rows" in request
+        passed = request.get("expect_count", len(matches)) == len(matches)
+        if "expect_rows" in request:
+            passed = passed and self.row_inventory(selected) == self.row_inventory(request["expect_rows"])
+        restored = not cursor or (cursor["selection_restored"]
+                                  and (cursor["current_row_restored"] or not cursor["had_current_row"]))
+        if not restored:
+            result.update(reason="table_read_selection_unrestored", stage="table_read.restore_cursor",
+                          message="Rows were read, but the original current row or selection could not be restored. Observe the current form before another action.")
+        return dict(result, success=passed and restored, postcondition_verified=verified and passed and restored)
+
+    def add_row(self, table, columns, cells, signature, result):
+        self.w.stage = "table_add.before_rows"
+        if self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is not False:
+            raise self.Rejected("Finish existing row editing before adding a row")
+        try:
+            before = self.row_inventory(self.bulk(table, signature, verify_empty=True))
+        except RowsUnproven:
+            return dict(result, success=False, postcondition_verified=False,
+                        reason="table_add_baseline_unavailable", stage="table_add.before_rows",
+                        message="The initial rows cannot be verified. ADD_ROW and cell input were not sent. Observe the active table and its edit state first.",
+                        complete=False, row_count=None, add_dispatched=False, data_changed=False)
+        self.w.stage = "table_add.activate"
+        self.w.mutate(self.w.guids.ACTIVATE, table["key"], handle=table["handle"])
+        self.guard(signature)
+        self.w.stage = "table_add.dispatch"
+        evidence = self.w.table_add_evidence = dict(result, before_row_count=before.total(),
+                                                   phase="dispatch", add_dispatched=None,
+                                                   data_changed=None, complete=False)
+        self.w.mutate(self.w.guids.ADD_ROW, table["key"], handle=table["handle"])
+        evidence.update(add_dispatched=True, add_acknowledged=True, phase="finish_initial_edit")
+        self.w.stage = "table_add.finish_initial_edit"
+        self.guard(signature)
+        if self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is True:
+            self.w.mutate(self.w.guids.END_EDIT_ROW, table["key"], b"\xe1", table["handle"])
+            self.guard(signature)
+            if self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is not False:
+                evidence["reason"] = "table_add_edit_still_open"
+                raise self.Rejected("The new-row editor is still open. Check for required fields or an application message. No requested cell input was sent.")
+        self.w.stage = "table_add.after_insert"
+        evidence["phase"] = "after_insert"
+        try:
+            after = self.row_inventory(self.bulk(table, signature, verify_empty=True))
+        except RowsUnproven:
+            raise self.Rejected("Rows could not be read after ADD_ROW. Inspect the original operation before any further action.")
+        current = self.current(table)
+        self.guard(signature)
+        evidence["visible_rows_changed"] = after != before
+        evidence["data_changed"] = True if after != before else None
+        evidence["last_observed_row_count"] = after.total()
+        if after == before:
+            evidence["reason"] = "table_add_no_visible_change"
+            raise self.Rejected("ADD_ROW was acknowledged, but the observed rows stayed the same. Check the original result, active filters and validation messages. No cell input was sent.")
+        if not self.added_descriptor(before, after, current):
+            evidence["reason"] = "table_add_unexpected_row_change"
+            raise self.Rejected("The rows changed, but the change does not prove one distinct new current row. No requested cell input was sent.")
+        evidence.update(insertion_observed=True, phase="edit_cells")
+        final_row = self.edit(table, columns, cells, signature, current)
+        self.w.stage = "table_add.final_rows"
+        evidence["phase"] = "final_rows"
+        try:
+            final = self.row_inventory(self.bulk(table, signature))
+        except RowsUnproven:
+            raise self.Rejected("The final rows could not be read. One new row was observed before cell input. Inspect the original operation before further action.")
+        evidence["last_observed_row_count"] = final.total()
+        if not self.added_descriptor(before, final, final_row) or self.current(table) != final_row:
+            evidence["reason"] = "table_add_unexpected_final_rows"
+            raise self.Rejected("The final rows or current row do not establish that exactly the intended row and values were added.")
+        self.guard(signature)
+        actual = self.project(final_row, columns)
+        for name, col in columns.items():
+            if col.get("type") == "CheckBoxField":
+                try:
+                    actual[name] = checked(actual[name])
+                except ValueError:
+                    actual[name] = None
+        if actual != cells:
+            evidence["reason"] = "table_add_values_unverified"
+            raise self.Rejected("The final cell values do not match the request. Inspect the change before further action.")
+        evidence.update(complete=True, row_count=final.total(), cells=actual, add_dispatched=True, phase="verified")
+        return dict(evidence, success=True, postcondition_verified=True)
 
     def run(self, request, snapshot=None):
         if request.get("action") == "table_open":
@@ -342,7 +613,7 @@ class TableEngine:
                 if (col.get("type") == "CheckBoxField" and type(cells[name]) is not bool or col.get("type") == "InputField" and not isinstance(cells[name], str) or col.get("type") not in {"InputField", "CheckBoxField"}) or self.flag(self.w.guids.CURRENT_VISIBLE,col) is not True or self.flag(self.w.guids.CURRENT_ENABLE,col) is not True or self.flag(self.w.guids.CURRENT_READONLY,col) is not False:
                     raise self.Rejected("Requested column is unavailable for input: " + name)
         selection = request.get("_selection_mode")
-        if action in {"table_read","table_set"} and self.modern_rows() and (
+        if action == "table_set" and self.modern_rows() and (
                 selection == "SINGLE_ROW" or selection != "MULTI_ROW" and self.current(table) is None):
             self.guard(signature)
             return dict(name=request["table"], success=False, postcondition_verified=False,
@@ -354,6 +625,8 @@ class TableEngine:
         result = {"name": request["table"], "selection_changed": True, "scope": "current_filters_selectable_rows"}
         if action == "table_open":
             result.update(row_activation_acknowledged=False, command_semantics="choose_row", data_changed=None)
+        if action == "table_read":
+            return self.read_rows(table, columns, signature, request, result)
         if action in {"table_select", "table_open"}:
             try:
                 row,reason=self.native_select(table,columns,match,signature,open_row=action == "table_open")
@@ -372,18 +645,6 @@ class TableEngine:
             except RowsUnproven:
                 return dict(result,success=False,postcondition_verified=False,reason="table_rows_unproven",complete=False,row_count=None,data_changed=False)
             matches = [row for row in rows if all(row[n] == v for n,v in match.items())]
-            if action == "table_read":
-                offset, limit = int(request.get("offset",0)), int(request.get("max_rows",10))
-                selected = [{n:r[n] for n in request["columns"]} for r in matches[offset:offset+limit]]
-                if len(json.dumps(selected,ensure_ascii=False).encode('utf-8')) > 65536:
-                    raise self.Rejected("Requested table slice exceeds 64 KiB; request fewer rows/columns")
-                result.update(rows=selected, row_count=len(matches), returned_rows=len(selected), truncated=offset+limit<len(matches))
-                verified = "expect_count" in request or "expect_rows" in request
-                passed = request.get("expect_count",len(matches)) == len(matches)
-                if "expect_rows" in request:
-                    canon=lambda r:json.dumps(r,sort_keys=True,ensure_ascii=False)
-                    passed = passed and Counter(map(canon,selected)) == Counter(map(canon,request["expect_rows"]))
-                return dict(result,success=passed,postcondition_verified=verified and passed)
             if len(matches) != 1:
                 return dict(result,success=False,postcondition_verified=False,reason="row_not_found" if not matches else "ambiguous_row",match_count=len(matches),data_changed=False)
             current = self.seek(table, {n:columns[n] for n in match}, match, signature)
@@ -401,30 +662,8 @@ class TableEngine:
                     return self.activate_row(table, columns, selected_row, match, signature, result)
                 return dict(result,success=True,postcondition_verified=True,row=selected,data_changed=False)
         else:
-            if self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is not False:
-                raise self.Rejected("Finish existing row editing before adding a row")
-            try:
-                before = self.bulk(table, signature)
-            except RowsUnproven:
-                return dict(result,success=False,postcondition_verified=False,reason="table_rows_unproven",complete=False,data_changed=False)
-            self.w.mutate(self.w.guids.ACTIVATE, table["key"], handle=table["handle"])
-            self.w.mutate(self.w.guids.ADD_ROW, table["key"], handle=table["handle"])
-            self.guard(signature)
-            if self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is True:
-                self.w.mutate(self.w.guids.END_EDIT_ROW, table["key"], b"\xe1", table["handle"])
-            # Native ok only acknowledges AddRow: a handler can cancel it. Establish
-            # one new descriptor and its identity before sending any cell text.
-            try:
-                after = self.bulk(table, signature)
-            except RowsUnproven:
-                raise self.Rejected("Cannot verify added row; no cell input sent")
-            canon = lambda row: json.dumps(row,sort_keys=True,ensure_ascii=False)
-            old, now = Counter(map(canon,before)), Counter(map(canon,after))
-            delta = now-old
-            current = self.current(table)
-            if len(after)!=len(before)+1 or old-now or sum(delta.values())!=1 or current is None or delta.get(canon(current))!=1 or now[canon(current)]!=1:
-                raise self.Rejected("AddRow did not establish one distinct new current row; no cell input sent")
-        anchor = current if action == "table_add" else self.current(table)
+            return self.add_row(table, columns, cells, signature, result)
+        anchor = self.current(table)
         if action == "table_set" and (anchor is None or self.project(anchor, {n:columns[n] for n in match}) != match):
             raise self.Rejected("Target row changed before editing")
         self.edit(table, columns, cells, signature, anchor)

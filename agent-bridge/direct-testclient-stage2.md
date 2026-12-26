@@ -12,14 +12,14 @@ All table actions require the current form `snapshot_id`, exact `expected_window
 
 | Action | Arguments | Verified result |
 |---|---|---|
-| `table_read` | `columns` required; optional `row_match`, `offset` (0..1000), `max_rows` (1..50, default10) | Returns only requested columns/row slice; `row_count` is the number matching the filter, `truncated` says more matching rows follow the returned slice |
+| `table_read` | `columns` required. Optional `row_match`, `offset` (0..1000), `max_rows` (1..50, default 10) | Returns only the requested columns and page. A complete scan reports the full matching `row_count`. A partial scan reports `complete=false` and `row_count=null`. |
 | `table_select` | `row_match` required | Exactly one matching selectable row; the native search is followed by exact current-row readback |
-| `table_add` | `cells` required | Requires a verified nonempty baseline; adds and finalizes a blank row, verifies exactly one distinct new current descriptor, then fills and verifies cells |
+| `table_add` | `cells` required | Requires a verified baseline, which can be empty. Proves one distinct new current row before sending requested cell input and reads the final rows and cells back. |
 | `table_set` | `row_match` and `cells` required | Refuses zero or multiple matches; verifies the row around cell focusing/edit start and verifies all requested texts after editing |
 
 `row_match` and `cells` map **column element names** to exact displayed strings, up to8 entries. Search is exact; native wildcard matches never bypass exact readback. `cells` accepts nonempty text up to4096 characters per value. Empty writes are rejected before claim/dispatch because the native null cell result cannot reliably prove a clear. Object/reference choosing, grouped columns, boolean editors and other special editor types are outside this stage.
 
-For read assertions, add `expect_count` (0..1000) and/or `expect_rows`. `expect_count` checks the full matching count, not the slice length. An empty native selection is not proof of an empty table: it returns failed `table_rows_unproven`, `complete=false`, `row_count=null`, never a passed zero-count assertion. `expect_rows` checks exactly the returned slice as an unordered multiset, preserving duplicate rows; every expected row must have exactly the requested column keys. Existing `expect.window` and ordinary `expect.fields` still work. Reads without assertions are observations and report `postcondition_verified=false`; select/add/set have mandatory native readback.
+For read assertions, add `expect_count` (0..1000) and/or `expect_rows`. `expect_count` checks the full matching count, not the slice length. An empty native selection alone cannot pass a zero-count assertion. A proven empty scan reports `complete=true` and `row_count=0`. `expect_rows` checks exactly the returned slice as an unordered multiset, preserving duplicate rows; every expected row must have exactly the requested column keys. Existing `expect.window` and ordinary `expect.fields` still work. Reads without assertions are observations and report `postcondition_verified=false`; select/add/set have mandatory native readback.
 
 Example inside an existing direct batch:
 
@@ -36,9 +36,13 @@ Then `table_read` with `columns=["LinesItemKey","LinesValueText"]`, `expect_coun
 
 ## Selection, limits and failures
 
-Whole-table reading uses native selection. Therefore it is an **explicit journaled action**, not a hidden side effect of ordinary form observation. It clears prior selection, selects readable rows, collects their data and clears selection again. It can change cursor/selection and trigger form handlers. Add/select/set also change current-row state. Only the Bridge-owned client is addressed.
+Table reading is a journaled action on the Bridge-owned client. A flat MultiRow table is read by temporarily selecting the accessible rows. This clears previous selection and can trigger form handlers.
 
-The supported scope is ordinary flat, multiple-selection form tables on Windows, with a provable nonempty baseline and the current filters/selectable rows. Adding to an unproven/empty table is refused before AddRow. Addition also requires that the new blank row can be finalized; a form that requires cell input before this can be refused. An added blank row can remain after a later refusal; cleanup does not remove it. A changed/inserting sort order or indistinguishable row descriptors can be refused rather than guessed. Single-selection tables without reliable bulk selection are refused; hierarchical/grouped-table coverage is not claimed. A unique match within this scope is not a database-wide uniqueness assertion. Bulk transfer still reads the native selected rows internally; JSON projection saves the agent's response size, not the whole native transfer.
+For a flat SingleRow table, supply the exact `expected_form` and use an EQUAL project. The reader uses native cursor navigation and verifies the boundary before reporting an exact count. It restores a provable original cursor and selection. A form opened without a current row can retain a current cursor after reading even when the empty selection has been restored. Check `had_current_row`, `current_row_restored` and `selection_restored`. If identical adjacent descriptors, an unreadable boundary or the operation budget prevents complete reading, use the returned rows as partial observations and inspect the current form before another action.
+
+Addition observes the filtered table before `ADD_ROW`, after insertion and after editing. It must prove a distinct new current row before sending cell input. If the initial editor cannot finish without an input value, the result identifies that stage and leaves the row for inspection. An acknowledgement with unchanged visible rows leaves the data outcome unverified. Missing post-dispatch evidence leaves the original outcome unknown and blocks another mutation. Use `edt_test_client action=result` with the original `operation_id`, and observe the same client when its transport is usable.
+
+The row and value checks apply to the current view of the form. To verify persistence, reopen the saved object and recheck its values. The supported scope excludes collapsed descendants in hierarchical or grouped tables. Bulk selection transfers native rows before JSON projection.
 
 Limits:1000 scanned rows,50 returned rows,8 requested columns,4096 characters per text,64 KiB projected row slice; existing128 KiB request,256 KiB reply and4 MiB native receive limits also apply. Unavailable cells remain explicit null, not invented empty strings, and cannot satisfy an empty-text assertion.
 

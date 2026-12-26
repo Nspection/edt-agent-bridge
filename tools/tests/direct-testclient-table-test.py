@@ -14,7 +14,7 @@ class Fake(worker.Worker):
   super().__init__()
   self.rows=[dict(r,N=str(i+1)) for i,r in enumerate(rows)];self.index=0;self.selection=[];self.editing=False;self.readonly=False;self.single=False;self.dispatched=False;self.writes=0;self.broken=False;self.lose=False;self.alter=False;self.redirect=False;self.active=None;self.client=types.SimpleNamespace(close=lambda:None,platform_version="8.5.1.1522");self.rpcs=[]
   self.guids=types.SimpleNamespace(**{n:n for n in NAMES})
-  self.wire=types.SimpleNamespace(decode_rows=lambda r:r,decode_goto_row=lambda r:r,decode_bool=lambda r:r,decode_cell_text=lambda r:(True,r),mk_cell=lambda n:n,mk_input_text=lambda t:t,mk_gotorow=lambda fields=None,direction="down":dict(fields=fields or [],direction=direction),GOTOROW_PAD=7)
+  self.wire=types.SimpleNamespace(decode_rows=lambda r:r,no_current_row=lambda r,guid:r==[],decode_goto_row=lambda r:r,decode_bool=lambda r:r,decode_cell_text=lambda r:(True,r),mk_cell=lambda n:n,mk_input_text=lambda t:t,mk_gotorow=lambda fields=None,direction="down":dict(fields=fields or [],direction=direction),GOTOROW_PAD=7)
   self.table={"name":"Lines","key":"table","handle":"table-h","class":"Table"}
   self.cols=[{"name":n,"title":n,"key":n,"handle":n+"-h","class":"EditField","type":"InputField"} for n in ["Key","Text","Private"]]
  def form(self):return {"key":"window"},{"key":"form","handle":"form-h"},{"title":"Card"}
@@ -34,10 +34,12 @@ class Fake(worker.Worker):
   if guid=='GET_CURRENT_ROW':return [dict(self.rows[self.index])] if self.rows else []
   if guid=='GET_SELECTED_ROWS':return [dict(self.rows[i]) for i in self.selection]
   if guid=='GET_CELL_TEXT':return self.rows[self.index].get(middle)
-  if guid=='GOTO_FIRST_ROW':self.index=0;return True
-  if guid=='GOTO_LAST_ROW':self.index=max(0,len(self.rows)-1);return True
-  if guid=='GOTO_NEXT_ROW':self.index=min(len(self.rows)-1,self.index+1);return True
-  if guid=='GOTO_PREVIOUS_ROW':self.index=max(0,self.index-1);return True
+  relative={'GOTO_NEXT_ROW':self.index+1,'GOTO_PREVIOUS_ROW':self.index-1}
+  boundaries={'GOTO_FIRST_ROW':0,'GOTO_LAST_ROW':len(self.rows)-1}
+  if guid in relative or guid in boundaries:
+   self.index=max(0,min(relative.get(guid,boundaries.get(guid)),len(self.rows)-1))
+   if self.single and self.rows:self.selection=[self.index]
+   return True
   if guid=='GOTO_ROW':
    fields=middle['fields'];direction=middle['direction']
    if not fields:self.selection=[self.index] if self.rows else [];return True
@@ -78,6 +80,93 @@ class Tables(unittest.TestCase):
   w.cols.extend({"name": f"Filler{i}", "title": f"Filler {i}", "key": f"filler-{i}",
                  "handle": f"h-{i}", "class": "EditField", "type": "InputField"} for i in range(count - len(w.cols)))
   return w
+ def test_single_row_read_preserves_cursor_and_selection(self):
+  w=self.wide([{"Key":"A"},{"Key":"B"},{"Key":"C"}],130)
+  w.single=True
+  w.index=1
+  w.selection=[1]
+  out=self.engine(w).run(request("table_read",columns=["Key"],_selection_mode="SINGLE_ROW",
+                                  max_rows=20,expect_count=3,expect_rows=[{"Key":n} for n in "ABC"]))
+  self.assertTrue(out["postcondition_verified"])
+  self.assertTrue(out["complete"])
+  self.assertTrue(out["selection_restored"])
+  self.assertTrue(out["current_row_restored"])
+  self.assertEqual((w.index,w.selection),(1,[1]))
+  self.assertNotIn("SELECT_ALL_ROWS",w.rpcs)
+  self.assertNotIn("CHOOSE_ROW",w.rpcs)
+
+ def test_equal_neighbours_cannot_pass_full_count_assertion(self):
+  w=Fake([{"Key":"A"},{"Key":"B"},{"Key":"B"},{"Key":"C"}])
+  w.single=True
+  w.rows[1].pop("N")
+  w.rows[2].pop("N")
+  out=self.engine(w).run(request("table_read",columns=["Key"],_selection_mode="SINGLE_ROW",
+                                  expect_count=2))
+  self.assertEqual(out["reason"],"table_row_boundary_unverified")
+  self.assertFalse(out["complete"])
+  self.assertFalse(out["postcondition_verified"])
+  self.assertIsNone(out["row_count"])
+  self.assertEqual(out["rows"],[{"Key":"A"},{"Key":"B"}])
+
+ def test_repeated_nonadjacent_descriptors_restore_exact_cursor_ordinal(self):
+  w=Fake([{"Key":n} for n in "ABAB"])
+  w.single=True
+  for row in w.rows:row.pop("N")
+  w.index=3
+  w.selection=[3]
+  result=self.engine(w).run(request("table_read",columns=["Key"],_selection_mode="SINGLE_ROW",expect_count=4))
+  self.assertTrue(result["postcondition_verified"])
+  self.assertEqual((w.index,w.selection),(3,[3]))
+
+ def test_adjacent_duplicates_return_partial_and_restore_original_cursor(self):
+  w=Fake([{"Key":n} for n in "ABBAB"])
+  w.single=True
+  for row in w.rows:row.pop("N")
+  w.index=1
+  w.selection=[1]
+  result=self.engine(w).run(request("table_read",columns=["Key"],_selection_mode="SINGLE_ROW",expect_count=5))
+  self.assertFalse(result["complete"])
+  self.assertFalse(result["postcondition_verified"])
+  self.assertTrue(result["current_row_restored"])
+  self.assertEqual((w.index,w.selection),(1,[1]))
+
+ def test_only_recognized_no_current_after_navigation_can_prove_empty(self):
+  w=Fake()
+  out=self.engine(w).run(request("table_read",columns=["Key"],_selection_mode="MULTI_ROW",
+                                  expect_count=0,expect_rows=[]))
+  self.assertTrue(out["postcondition_verified"])
+  self.assertEqual(out["row_count"],0)
+  w.wire.no_current_row=lambda raw,guid:False
+  failed=self.engine(w).run(request("table_read",columns=["Key"],_selection_mode="MULTI_ROW",
+                                     expect_count=0))
+  self.assertFalse(failed["complete"])
+  self.assertIsNone(failed["row_count"])
+
+ def test_empty_baseline_allows_one_proven_add(self):
+  w=Fake()
+  out=self.engine(w).run(request("table_add",cells={"Key":"First"}))
+  self.assertTrue(out["postcondition_verified"])
+  self.assertEqual(out["before_row_count"],0)
+  self.assertEqual(out["row_count"],1)
+  self.assertEqual(w.rpcs.count("ADD_ROW"),1)
+
+ def test_missing_after_read_blocks_alternate_key_or_batch_retry(self):
+  class Unobservable(Fake):
+   def send(self,guid,*args,**kwargs):
+    result=super().send(guid,*args,**kwargs)
+    if self.writes and guid=="GET_SELECTED_ROWS":
+     raise worker.ReadNotReady("Add follow-up unavailable")
+    return result
+
+  w=Unobservable([{"Key":"existing"}])
+  add=request("table_add",operation="action",cells={"Key":"new"})
+  out=w.handle(add)
+  self.assertTrue(out["outcome_unknown"])
+  self.assertEqual(out["reason"],"table_add_outcome_unverified")
+  self.assertIsNone(out["table"]["data_changed"])
+  self.assertFalse(w.handle(add)["success"])
+  self.assertEqual(w.rpcs.count("ADD_ROW"),1)
+
  def test_wide_table_inventory_read_and_exact_open(self):
   w=self.wide([{"Key":"A"}, {"Key":"B"}, {"Key":"C"}], 130)
   engine=self.engine(w)
@@ -244,7 +333,7 @@ class Tables(unittest.TestCase):
   self.assertFalse(w.dispatched);self.assertEqual(w.writes,0)
  def test_single_selection_cannot_claim_complete_one_row(self):
   w=Fake([{'Key':'A'}]);w.single=True
-  r=self.engine(w).run(request('table_read',columns=['Key']));self.assertFalse(r['success']);self.assertEqual(r['reason'],'table_rows_unproven')
+  r=self.engine(w).run(request('table_read',columns=['Key']));self.assertFalse(r['success']);self.assertEqual(r['reason'],'table_rows_unavailable')
  def test_final_readback_detects_handler_change_to_earlier_cell(self):
   w=Fake([{'Key':'Seed','Text':'seed'}]);w.alter=True
   with self.assertRaises(worker.Rejected):self.engine(w).run(request('table_add',cells={'Key':'A','Text':'value'}))
@@ -273,9 +362,6 @@ class ReviewRegressions(unittest.TestCase):
     return [] if guid=="GET_CURRENT_ROW" else super().send(guid,*a,**kw)
   w=NoCurrent([{"Key":"A"},{"Key":"B"}])
   engine=TableEngine(w,worker.Rejected)
-  single=engine.run(request("table_read",columns=["Key"],_selection_mode="SINGLE_ROW"))
-  self.assertEqual(single["reason"],"table_single_selection")
-  self.assertFalse(w.dispatched)
   multi=engine.run(request("table_read",columns=["Key"],_selection_mode="MULTI_ROW"))
   self.assertEqual(multi["row_count"],2)
  def test_batch_checks_selection_mode_for_each_table_step_before_navigation(self):
@@ -297,11 +383,15 @@ class ReviewRegressions(unittest.TestCase):
                 expected_form="Fixture",steps=[step])
     result=worker.Worker.dispatch(w,packet)
     if single:
-     self.assertEqual(result["reason"],"table_single_selection")
-     self.assertFalse(result["action_dispatched"])
      self.assertFalse(w.writes)
-     self.assertNotIn("DESELECT_ALL_ROWS",w.rpcs)
      self.assertNotIn("SELECT_ALL_ROWS",w.rpcs)
+     if action == "table_set":
+      self.assertNotIn("DESELECT_ALL_ROWS",w.rpcs)
+      self.assertEqual(result["reason"],"table_single_selection")
+      self.assertFalse(result["action_dispatched"])
+     else:
+      self.assertTrue(result["success"])
+      self.assertTrue(result["results"][0]["table"]["selection_restored"])
     else:
      self.assertTrue(result["success"])
      self.assertIn("SELECT_ALL_ROWS",w.rpcs)
