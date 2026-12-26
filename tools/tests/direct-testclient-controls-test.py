@@ -125,6 +125,14 @@ class Controls(unittest.TestCase):
    w.run('open_choices',_choice_form_only=target)
   self.assertEqual(refused.exception.choice_form_required,target)
   self.assertEqual(w.effects,[])
+ def test_acknowledged_popup_that_stays_closed_is_a_known_unavailable_list(self):
+  w=Fake('InputField','One');base=w.send
+  w.send=lambda g,*a,**k: False if g=='DROP_LIST_IS_OPEN' else base(g,*a,**k)
+  with self.assertRaises(Reject) as refused:
+   w.run('open_choices')
+  self.assertTrue(refused.exception.choice_list_unavailable)
+  self.assertTrue(refused.exception.choice_popup_verified)
+  self.assertEqual(w.effects,['OPEN_DROP_LIST'])
  def test_unavailable_choices_on_verified_popup_have_known_ui_outcome(self):
   w=Fake('InputField','One');base=w.send
   w.send=lambda g,*a,**k: bool(w.effects) if g=='DROP_LIST_IS_OPEN' else [] if g=='GET_CHOICE_LIST' else base(g,*a,**k)

@@ -125,12 +125,17 @@ class ControlEngine:
         current = self.objects(self.w.guids.FORM_GET_CURRENT_ITEM, form)
         return len(current) == 1 and (current[0].get("key"), current[0].get("handle")) == (item["key"], item["handle"])
 
+    def choice_popup_state(self, item, form, signature):
+        self.guard(signature)
+        if not self.current_field(item, form):
+            raise self.Rejected("The drop-down is not tied to the exact current field. Activate it before retrying.")
+        state = self.flag(self.w.guids.DROP_LIST_IS_OPEN, item)
+        self.guard(signature)
+        return state
+
     def verify_choice_popup(self, item, form, signature):
-        self.guard(signature)
-        if (not self.current_field(item, form)
-                or self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is not True):
-            raise self.Rejected("No drop-down was verified for the exact current field. Activate it before retrying.")
-        self.guard(signature)
+        if self.choice_popup_state(item, form, signature) is not True:
+            raise self.Rejected("The drop-down state on the current field could not be verified")
 
     def input_choices(self, item, form, signature, mutate, reopen=False):
         had_effect = self.w.dispatched
@@ -140,7 +145,15 @@ class ControlEngine:
             self.verify_choice_popup(item, form, signature)
         if reopen or not is_open:
             mutate(self.w.guids.OPEN_DROP_LIST, item["key"], handle=item["handle"])
-            self.verify_choice_popup(item, form, signature)
+            state = self.choice_popup_state(item, form, signature)
+            if state is False:
+                error = self.Rejected("No selectable drop-down opened for the current field. "
+                                      "For a reference field, use open_choice_form with its exact target_form.")
+                error.choice_list_unavailable = True
+                error.choice_popup_verified = not had_effect
+                raise error
+            if state is not True:
+                raise self.Rejected("The drop-down state on the current field could not be verified")
         try:
             choices = self.choices(item)
         except self.Rejected as error:
