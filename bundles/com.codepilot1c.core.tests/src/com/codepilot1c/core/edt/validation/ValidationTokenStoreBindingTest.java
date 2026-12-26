@@ -35,6 +35,22 @@ public class ValidationTokenStoreBindingTest {
     }
 
     @Test
+    public void explicitPropertyClearHasItsOwnTokenPayload() {
+        ValidationTokenStore store = new ValidationTokenStore();
+        Map<String, Object> clear = java.util.Collections.singletonMap("verticalStretch", null);
+        var approved = Map.<String, Object>of("set", clear);
+        String token = store.issueToken(ValidationOperation.MUTATE_FORM_MODEL, "Demo", approved).token();
+
+        for (var replacement : java.util.List.of(Map.of(), Map.of("verticalStretch", false))) {
+            var mismatch = assertThrows(MetadataOperationException.class,
+                    () -> store.consumeToken(token, ValidationOperation.MUTATE_FORM_MODEL, "Demo",
+                            Map.of("set", replacement)));
+            assertEquals(MetadataOperationCode.INVALID_VALIDATION_TOKEN, mismatch.getCode());
+        }
+        assertEquals(approved, store.consumeToken(token, ValidationOperation.MUTATE_FORM_MODEL, "Demo", approved));
+    }
+
+    @Test
     public void consumedTokenCannotBeReplayedOrUsedForAnotherOperationOrProject() {
         ValidationTokenStore store = new ValidationTokenStore();
         Map<String, Object> payload = Map.of("project", "Demo", "name", "One"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$

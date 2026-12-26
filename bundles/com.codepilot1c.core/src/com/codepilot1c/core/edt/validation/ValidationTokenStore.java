@@ -32,7 +32,7 @@ public class ValidationTokenStore {
 
     private static final ValidationTokenStore INSTANCE = new ValidationTokenStore();
 
-    private final Gson gson = new Gson();
+    private final Gson gson = new com.google.gson.GsonBuilder().serializeNulls().create();
     private final ConcurrentHashMap<String, TokenEntry> tokens = new ConcurrentHashMap<>();
     private final LongSupplier nowEpochMs;
 

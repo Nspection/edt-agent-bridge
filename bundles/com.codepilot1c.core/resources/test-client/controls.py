@@ -121,42 +121,75 @@ class ControlEngine:
             raise error
         return values
 
-    def input_choices(self, item, signature, mutate, reopen=False):
+    def current_field(self, item, form):
+        current = self.objects(self.w.guids.FORM_GET_CURRENT_ITEM, form)
+        return len(current) == 1 and (current[0].get("key"), current[0].get("handle")) == (item["key"], item["handle"])
+
+    def choice_popup_state(self, item, form, signature):
+        self.guard(signature)
+        if not self.current_field(item, form):
+            raise self.Rejected("The drop-down is not tied to the exact current field. Activate it before retrying.")
+        state = self.flag(self.w.guids.DROP_LIST_IS_OPEN, item)
+        self.guard(signature)
+        return state
+
+    def verify_choice_popup(self, item, form, signature):
+        if self.choice_popup_state(item, form, signature) is not True:
+            raise self.Rejected("The drop-down state on the current field could not be verified")
+
+    def input_choices(self, item, form, signature, mutate, reopen=False):
         had_effect = self.w.dispatched
-        if reopen or self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is not True:
+        is_open = self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is True
+        if is_open:
+            # The native open flag and the choice read can refer to a different active field.
+            self.verify_choice_popup(item, form, signature)
+        if reopen or not is_open:
             mutate(self.w.guids.OPEN_DROP_LIST, item["key"], handle=item["handle"])
-            if self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is not True:
-                raise self.Rejected("Drop-down did not open")
+            state = self.choice_popup_state(item, form, signature)
+            if state is False:
+                error = self.Rejected("No selectable drop-down opened for the current field. "
+                                      "For a reference field, use open_choice_form with its exact target_form.")
+                error.choice_list_unavailable = True
+                error.choice_popup_verified = not had_effect
+                raise error
+            if state is not True:
+                raise self.Rejected("The drop-down state on the current field could not be verified")
         try:
-            return self.choices(item)
+            choices = self.choices(item)
         except self.Rejected as error:
             # The only possible dispatched effect here was opening the popup.
             # A verified open popup on the same field/form is a known UI outcome.
             if not had_effect and getattr(error, "choice_list_unavailable", False):
-                self.guard(signature)
-                if self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is True:
-                    self.guard(signature)
+                try:
+                    self.verify_choice_popup(item, form, signature)
                     error.choice_popup_verified = True
+                except self.Rejected:
+                    pass
             raise
+        self.verify_choice_popup(item, form, signature)
+        return choices
 
-    def start_choice_form(self, item, form, signature, mutate):
+    def start_choice_form(self, item, form, signature, mutate, target_form):
         is_open = self.flag(self.w.guids.DROP_LIST_IS_OPEN, item)
         if is_open is not False:
             if is_open is not True:
                 raise self.Rejected("The input field's drop-down state could not be verified")
+            self.verify_choice_popup(item, form, signature)
             mutate(self.w.guids.CLOSE_DROP_LIST, item["key"], handle=item["handle"])
             if self.flag(self.w.guids.DROP_LIST_IS_OPEN, item) is not False:
                 raise self.Rejected("The input field's drop-down did not close")
 
-        def current_field():
-            current = self.objects(self.w.guids.FORM_GET_CURRENT_ITEM, form)
-            return len(current) == 1 and (current[0].get("key"), current[0].get("handle")) == (item["key"], item["handle"])
-        if not current_field():
+        if not self.current_field(item, form):
             mutate(self.w.guids.ACTIVATE, item["key"], handle=item["handle"])
-            if not current_field():
+            if not self.current_field(item, form):
                 raise self.Rejected("The expected reference field did not become current")
         self.guard(signature)
+        context = None
+        if target_form is not None:
+            context = self.w.choice_context(signature, target_form)
+            self.guard(signature)
         mutate(self.w.guids.START_CHOOSING, item["key"], handle=item["handle"])
+        return context
 
     def wait_value(self, probe, predicate, request, signature):
         seconds = request.get("wait_timeout_ms", 10000) / 1000
@@ -239,10 +272,17 @@ class ControlEngine:
             mutate(guid, item["key"], handle=item["handle"])
             result.update(changed=None, verification="ack_only_requires_explicit_expect")
         elif action == "open_choices":
-            choices = self.input_choices(item, signature, mutate) if kind == "InputField" else self.choices(item)
+            if kind == "InputField" and request.get("_choice_form_only"):
+                error = self.Rejected("This field has a configured choice form and its drop-down is disabled. "
+                                      "Use open_choice_form with the supplied target_form.")
+                error.choice_form_required = request["_choice_form_only"]
+                raise error
+            choices = self.input_choices(item, form, signature, mutate) if kind == "InputField" else self.choices(item)
             result.update(choices=choices, state_verified=True, verification="choice_list_only_no_value_selected")
         elif action == "open_choice_form":
-            self.start_choice_form(item, form, signature, mutate)
+            context = self.start_choice_form(item, form, signature, mutate, request.get("target_form"))
+            if context is not None:
+                self.w.pending_choice = context
             return result
         elif action == "set_date":
             mutate(self.w.guids.GOTO_DATE, item["key"], self.w.wire.mk_date(target_date.year, target_date.month, target_date.day), item["handle"])
@@ -257,10 +297,11 @@ class ControlEngine:
                     result.update(value_before=before, value_after=before, state_verified=True, verification="exact_display_text_not_reference_identity")
                     self.guard(signature)
                     return result
-                choices = self.input_choices(item, signature, mutate, reopen=True) if kind == "InputField" else self.choices(item)
+                choices = self.input_choices(item, form, signature, mutate, reopen=True) if kind == "InputField" else self.choices(item)
                 matching = [x for x in choices if x.get("text") == value]
                 if len(matching) != 1: raise self.Rejected("Exact choice text is absent or ambiguous")
                 if self.choices(item) != choices: raise self.Rejected("Choices changed; selection was not sent")
+                if kind == "InputField": self.verify_choice_popup(item, form, signature)
                 self.guard(signature)
                 mutate(self.w.guids.SELECT_OPTION if kind == "RadioButtonField" else self.w.guids.CHOOSE_FROM_DROP_LIST,
                               item["key"], self.w.wire.mk_choice(value), item["handle"])

@@ -19,6 +19,7 @@ class Fake(worker.Worker):
   self.cols=[{"name":n,"title":n,"key":n,"handle":n+"-h","class":"EditField","type":"InputField"} for n in ["Key","Text","Private"]]
  def form(self):return {"key":"window"},{"key":"form","handle":"form-h"},{"title":"Card"}
  def elements(self,form):return [self.table]
+ table_items = elements
  def one(self,items,name,expected=None):
   found=[i for i in items if i['name']==name]
   if len(found)!=1 or expected and found[0]['class'] not in expected:raise worker.Rejected('ambiguous element')
@@ -72,6 +73,35 @@ class Fake(worker.Worker):
   return TableEngine(self,worker.Rejected).run(request)
 def request(action,**kw):return dict(action=action,table='Lines',**kw)
 class Tables(unittest.TestCase):
+ def wide(self, rows, count):
+  w=Fake(rows)
+  w.cols.extend({"name": f"Filler{i}", "title": f"Filler {i}", "key": f"filler-{i}",
+                 "handle": f"h-{i}", "class": "EditField", "type": "InputField"} for i in range(count - len(w.cols)))
+  return w
+ def test_wide_table_inventory_read_and_exact_open(self):
+  w=self.wide([{"Key":"A"}, {"Key":"B"}, {"Key":"C"}], 130)
+  engine=self.engine(w)
+  self.assertEqual(len(engine.describe({"table":"Lines"})["columns"]),130)
+  self.assertEqual(engine.describe({"table":"Lines","columns":["Key"]})["current_row"],{"Key":"A"})
+  read=engine.run(request('table_read',columns=['Key']))
+  self.assertEqual(read["rows"], [{"Key":"A"}, {"Key":"B"}, {"Key":"C"}])
+  opened=engine.run(request('table_open',row_match={'Key':'B'},expected_form='List',target_form='Card'))
+  self.assertTrue(opened["row_activation_acknowledged"])
+  self.assertEqual(opened["row"],{"Key":"B"})
+  self.assertEqual(w.rpcs.count("CHOOSE_ROW"),1)
+ def test_flat_column_limit_is_checked_before_dispatch(self):
+  w=self.wide([{"Key":"A"}],TableEngine.MAX_COLUMNS+1)
+  out=w.handle(request('table_open',row_match={'Key':'A'},expected_form='List',target_form='Card'))
+  self.assertFalse(out["action_dispatched"])
+  self.assertFalse(out["mutation_blocked"])
+  self.assertIn(f"{TableEngine.MAX_COLUMNS} columns",out["message"])
+  self.assertIn("narrower table",out["message"])
+ def test_duplicate_title_beyond_old_limit_does_not_open_row(self):
+  w=self.wide([{"Key":"A"}, {"Key":"B"}], 130)
+  w.cols[-1]["title"]="Key"
+  with self.assertRaisesRegex(worker.Rejected,"title is absent or ambiguous"):
+   self.engine(w).run(request('table_open',row_match={'Key':'B'},expected_form='List',target_form='Card'))
+  self.assertNotIn("CHOOSE_ROW", w.rpcs)
  def test_complete_value_not_found_search_reply_is_a_known_miss(self):
   class OperationError(RuntimeError):
    def __init__(self,status):self.status=status

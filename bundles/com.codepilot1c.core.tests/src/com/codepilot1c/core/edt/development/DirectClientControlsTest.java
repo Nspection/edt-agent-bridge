@@ -2,6 +2,26 @@
 package com.codepilot1c.core.edt.development;
 import org.junit.Test;import static org.junit.Assert.*;import java.util.*;
 public class DirectClientControlsTest {
+ @Test public void choiceFormSuggestionPassesTheDirectActionValidator() {
+  var source = action("open_choices");
+  source.put("expected_form", "Catalog.Items.Form.Source");
+  source.put("expect", Map.of("window", "Card"));
+  source.put("wait_timeout_ms", 1000);
+  DirectTestClientService.validateAction(source);
+  source.put("operation", "action");
+  var call = DirectTestClientService.choiceFormNextCall(source, "Catalog.Items.Form.Choice", "client", "original");
+  var arguments = TaskSessionService.object(call.get("arguments"));
+  var action = new LinkedHashMap<>(TaskSessionService.object(arguments.get("args")));
+  assertEquals("edt_form_action", arguments.get("op"));
+  assertEquals("testclient", action.remove("transport"));
+  assertEquals("client", action.remove("client_id"));
+  assertEquals("choice-form:original", action.remove("idempotency_key"));
+  assertEquals("Catalog.Items.Form.Choice", action.get("target_form"));
+  assertEquals(1000, action.get("wait_timeout_ms"));
+  assertFalse(action.containsKey("expect"));
+  DirectTestClientService.validateAction(action);
+ }
+
  private Map<String,Object> action(String name){return new LinkedHashMap<>(Map.of("action",name,"expected_window","Card","snapshot_id","owned","element","Field"));}
  @Test public void typedCommandsPassWithoutWeakeningInput(){for(String n:List.of("check","uncheck","tab","activate","expand","collapse","increase","decrease","open_choices"))DirectTestClientService.validateAction(action(n));var a=action("input");a.put("value",true);assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(a));}
  @Test public void boundedChoiceAndSlider(){var a=action("choose_value");assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(a));a.put("value","Choice");DirectTestClientService.validateAction(a);var b=action("set_position");for(Object v:List.of(-1,101,5.5,true,"50")){b.put("position",v);assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(b));}b.put("position",50.0);DirectTestClientService.validateAction(b);b.put("value",true);assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(b));}
