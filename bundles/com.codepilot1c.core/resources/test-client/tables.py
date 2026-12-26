@@ -245,13 +245,24 @@ class TableEngine:
                 self.guard(signature)
                 self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
         else:
-            if not prefix:
-                return False, False
-            current = self.cursor_row(table, self.w.guids.GOTO_FIRST_ROW, signature)
-            if current != prefix[0]:
-                return False, False
-            for expected in prefix[1:]:
-                if self.cursor_row(table, self.w.guids.GOTO_NEXT_ROW, signature) != expected:
+            if prefix:
+                if self.cursor_row(table, self.w.guids.GOTO_FIRST_ROW, signature) != prefix[0]:
+                    return False, False
+                for expected in prefix[1:]:
+                    if self.cursor_row(table, self.w.guids.GOTO_NEXT_ROW, signature) != expected:
+                        return False, False
+            else:
+                # Adjacent equal rows can hide the ordinal of a different original row.
+                # Restore it only if native exact search proves a unique matching descriptor.
+                match = dict((title, value) for title, value in original.items()
+                             if isinstance(value, str) and value and len(value) <= 4096
+                             and "*" not in value and "?" not in value)
+                match = dict(list(match.items())[:8])
+                if not match:
+                    return False, False
+                row, reason = self.native_select(table, {title: {"title": title} for title in match},
+                                                 match, signature, open_row=True)
+                if reason or row != original:
                     return False, False
             active_selection = self.selection(table)
             if active_selection and not selected:
@@ -519,7 +530,7 @@ class TableEngine:
                           message="Rows were read, but the original current row or selection could not be restored. Observe the current form before another action.")
         return dict(result, success=passed and restored, postcondition_verified=verified and passed and restored)
 
-    def add_row(self, table, columns, cells, signature, result):
+    def add_row(self, table, columns, cells, signature, result, selection_mode):
         self.w.stage = "table_add.before_rows"
         if self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is not False:
             raise self.Rejected("Finish existing row editing before adding a row")
@@ -530,6 +541,11 @@ class TableEngine:
                         reason="table_add_baseline_unavailable", stage="table_add.before_rows",
                         message="The initial rows cannot be verified. ADD_ROW and cell input were not sent. Observe the active table and its edit state first.",
                         complete=False, row_count=None, add_dispatched=False, data_changed=False)
+        if not before and selection_mode != "MULTI_ROW":
+            return dict(result, success=False, postcondition_verified=False,
+                        reason="table_add_empty_requires_multi_row", stage="table_add.before_rows",
+                        message="Adding to an empty table requires verified MultiRow selection. Supply exact expected_form on a synchronized EQUAL project. ADD_ROW and cell input were not sent.",
+                        complete=True, row_count=0, add_dispatched=False, data_changed=False)
         self.w.stage = "table_add.activate"
         self.w.mutate(self.w.guids.ACTIVATE, table["key"], handle=table["handle"])
         self.guard(signature)
@@ -662,7 +678,7 @@ class TableEngine:
                     return self.activate_row(table, columns, selected_row, match, signature, result)
                 return dict(result,success=True,postcondition_verified=True,row=selected,data_changed=False)
         else:
-            return self.add_row(table, columns, cells, signature, result)
+            return self.add_row(table, columns, cells, signature, result, selection)
         anchor = self.current(table)
         if action == "table_set" and (anchor is None or self.project(anchor, {n:columns[n] for n in match}) != match):
             raise self.Rejected("Target row changed before editing")

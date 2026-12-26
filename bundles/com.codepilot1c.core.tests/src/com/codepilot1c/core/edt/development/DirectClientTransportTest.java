@@ -73,7 +73,7 @@ public class DirectClientTransportTest {
  @Test public void batchTableModesAreScopedToEachFormAndNeverWrittenToTheJournal(){
   var read=Map.<String,Object>of("action","table_read","table","Lines","expected_form","First");
   var set=Map.<String,Object>of("action","table_set","table","Lines","expected_form","Second");
-  var inherited=Map.<String,Object>of("action","table_read","table","Lines");
+  var inherited=Map.<String,Object>of("action","table_add","table","Lines");
   var payload=Map.<String,Object>of("action","batch","expected_form","First","steps",List.of(read,set,inherited));
   var wire=DirectClientTransport.wirePayload(payload,"id");
   DirectClientTransport.attachTableModes(wire,(form,table)->form.equals("First")?"MULTI_ROW":"SINGLE_ROW");
@@ -81,6 +81,11 @@ public class DirectClientTransportTest {
   assertEquals("MULTI_ROW",((Map<?,?>)steps.get(0)).get("_selection_mode"));
   assertEquals("SINGLE_ROW",((Map<?,?>)steps.get(1)).get("_selection_mode"));
   assertEquals("First",((Map<?,?>)steps.get(2)).get("_selection_form"));
+  assertEquals("MULTI_ROW",((Map<?,?>)steps.get(2)).get("_selection_mode"));
+  var standalone=DirectClientTransport.wirePayload(
+      Map.of("action","table_add","table","Lines","expected_form","Second"),"id");
+  DirectClientTransport.attachTableModes(standalone,(form,table)->"SINGLE_ROW");
+  assertEquals("SINGLE_ROW",standalone.get("_selection_mode"));
   assertFalse(AgentResponses.JSON.toJson(payload).contains("_selection"));
  }
 }

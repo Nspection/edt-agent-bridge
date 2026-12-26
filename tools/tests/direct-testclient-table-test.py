@@ -144,11 +144,37 @@ class Tables(unittest.TestCase):
 
  def test_empty_baseline_allows_one_proven_add(self):
   w=Fake()
-  out=self.engine(w).run(request("table_add",cells={"Key":"First"}))
+  out=self.engine(w).run(request("table_add",cells={"Key":"First"},_selection_mode="MULTI_ROW"))
   self.assertTrue(out["postcondition_verified"])
   self.assertEqual(out["before_row_count"],0)
   self.assertEqual(out["row_count"],1)
   self.assertEqual(w.rpcs.count("ADD_ROW"),1)
+
+ def test_empty_add_refuses_single_or_unknown_mode_before_add_row(self):
+  for mode in ("SINGLE_ROW",None):
+   with self.subTest(mode=mode):
+    w=Fake()
+    w.single=mode=="SINGLE_ROW"
+    out=self.engine(w).run(request("table_add",cells={"Key":"First"},_selection_mode=mode))
+    self.assertEqual(out["reason"],"table_add_empty_requires_multi_row")
+    self.assertFalse(out["add_dispatched"])
+    self.assertNotIn("ADD_ROW",w.rpcs)
+    self.assertEqual(w.writes,0)
+
+ def test_partial_ab_b_c_restores_original_c_with_proven_unique_search(self):
+  w=Fake([{"Key":n} for n in "ABBC"])
+  w.single=True
+  for row in w.rows:row.pop("N")
+  w.index=3
+  w.selection=[3]
+  result=self.engine(w).run(request("table_read",columns=["Key"],_selection_mode="SINGLE_ROW",expect_count=4))
+  self.assertEqual(result["rows"],[{"Key":"A"},{"Key":"B"}])
+  self.assertIsNone(result["row_count"])
+  self.assertFalse(result["complete"])
+  self.assertFalse(result["postcondition_verified"])
+  self.assertTrue(result["current_row_restored"])
+  self.assertTrue(result["selection_restored"])
+  self.assertEqual((w.index,w.selection),(3,[3]))
 
  def test_missing_after_read_blocks_alternate_key_or_batch_retry(self):
   class Unobservable(Fake):

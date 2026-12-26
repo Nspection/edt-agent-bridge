@@ -14,7 +14,7 @@ All table actions require the current form `snapshot_id`, exact `expected_window
 |---|---|---|
 | `table_read` | `columns` required. Optional `row_match`, `offset` (0..1000), `max_rows` (1..50, default 10) | Returns only the requested columns and page. A complete scan reports the full matching `row_count`. A partial scan reports `complete=false` and `row_count=null`. |
 | `table_select` | `row_match` required | Exactly one matching selectable row; the native search is followed by exact current-row readback |
-| `table_add` | `cells` required | Requires a verified baseline, which can be empty. Proves one distinct new current row before sending requested cell input and reads the final rows and cells back. |
+| `table_add` | `cells` required | Requires a verified baseline. An empty baseline also requires verified MultiRow selection from the exact form in an EQUAL project. Proves one distinct new current row before sending requested cell input and reads the final rows and cells back. |
 | `table_set` | `row_match` and `cells` required | Refuses zero or multiple matches; verifies the row around cell focusing/edit start and verifies all requested texts after editing |
 
 `row_match` and `cells` map **column element names** to exact displayed strings, up to8 entries. Search is exact; native wildcard matches never bypass exact readback. `cells` accepts nonempty text up to4096 characters per value. Empty writes are rejected before claim/dispatch because the native null cell result cannot reliably prove a clear. Object/reference choosing, grouped columns, boolean editors and other special editor types are outside this stage.
