@@ -2758,6 +2758,10 @@ public class EdtMetadataService {
         var seen = new LinkedHashMap<String, Object>();
         for (String source : List.of("properties", "set")) {
             asMap(operation.get(source)).forEach((key, value) -> {
+                if ("extInfo".equalsIgnoreCase(key) && value == null) {
+                    throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,
+                            "extInfo requires a property map; clear individual properties", false);
+                }
                 if ("extInfo".equalsIgnoreCase(key) && value instanceof Map<?, ?>) {
                     asMap(value).forEach((property, patch) -> checkClearConflict(seen, "extInfo." + property, patch));
                 } else {

@@ -693,14 +693,7 @@ public final class DirectTestClientService {
                             Map.of("action", "reconcile_choice", "client_id", id, "operation_id", operation)));
                 } else if ("choice_form_required".equals(result.get("reason"))
                         && result.get("target_form") instanceof String targetForm) {
-                    var next = new LinkedHashMap<>(payload);
-                    next.remove("operation");
-                    next.put("transport", "testclient");
-                    next.put("client_id", id);
-                    next.put("action", "open_choice_form");
-                    next.put("target_form", targetForm);
-                    next.put("idempotency_key", "choice-form:" + operation);
-                    result.put("next_call", RuntimeConsentPolicy.call("edt_form_action", next));
+                    result.put("next_call", choiceFormNextCall(payload, targetForm, id, operation));
                 }
                 if(!dialog&&Boolean.TRUE.equals(result.get("dialog_available")))result.put("next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_test_client","args",Map.of("action","dialog_inspect","client_id",id,"blocking_operation_id",operation))));
                 DirectClientTransport.describeRecovery(result,id);
@@ -715,6 +708,22 @@ public final class DirectTestClientService {
         }
     }
 
+    private static final Set<String> OPEN_CHOICE_FORM_FIELDS = Set.of(
+            "action", "expected_window", "expected_form", "target_form", "snapshot_id", "element",
+            "wait_timeout_ms", "operation_timeout_s", "first_rpc_timeout_s", "response_mode");
+
+    static Map<String, Object> choiceFormNextCall(Map<String, Object> request, String targetForm,
+            String clientId, String operationId) {
+        var action = new LinkedHashMap<>(request);
+        action.keySet().retainAll(OPEN_CHOICE_FORM_FIELDS);
+        action.put("action", "open_choice_form");
+        action.put("target_form", targetForm);
+        action.put("transport", "testclient");
+        action.put("client_id", clientId);
+        action.put("idempotency_key", "choice-form:" + operationId);
+        return RuntimeConsentPolicy.call("edt_form_action", action);
+    }
+
     private void attachChoiceFormHint(Map<String, Object> request, String project) {
         if (!"open_choices".equals(request.get("action"))
                 || !(request.get("expected_form") instanceof String form)
@@ -723,7 +732,7 @@ public final class DirectTestClientService {
             if (!"EQUAL".equals(runtime.synchronizationState(project).get("equality"))) return;
             String target = new com.codepilot1c.core.edt.metadata.EdtMetadataService()
                     .choiceFormWithoutDropDown(project, form, field);
-            if (target != null) request.put("_choice_form_only", target);
+            if (target != null && !target.equals(form)) request.put("_choice_form_only", target);
         } catch (Exception unavailable) {
             // Metadata absence is not evidence that a live field cannot offer a drop-down.
         }
@@ -932,8 +941,7 @@ public final class DirectTestClientService {
             for(Object item:steps){if(!(item instanceof Map<?,?> map))throw new IllegalArgumentException("Invalid batch step");var step=new LinkedHashMap<String,Object>();map.forEach((k,v)->step.put(String.valueOf(k),v));if(step.containsKey("operation_timeout_s")||step.containsKey("first_rpc_timeout_s")||step.containsKey("snapshot_id")||step.containsKey("response_mode")||step.containsKey("steps")||"batch".equals(step.get("action")))throw new IllegalArgumentException("Unsupported direct batch step");if(VIEWPORT_ACTIONS.contains(String.valueOf(step.get("action")))||Set.of("menu_open","menu_close","system_dialog_close","field_help_open","open_choice_form").contains(String.valueOf(step.get("action"))))throw new IllegalArgumentException("Native UI actions require standalone snapshots");step.put("snapshot_id",args.get("snapshot_id"));step.put("operation_timeout_s",DirectClientTiming.seconds(args));validateAction(step);}return;
         }
         if(action.equals("open_choice_form")){
-            if(!Set.of("action","expected_window","expected_form","target_form","snapshot_id","element",
-                    "wait_timeout_ms","operation_timeout_s","first_rpc_timeout_s","response_mode").containsAll(args.keySet()))
+            if(!OPEN_CHOICE_FORM_FIELDS.containsAll(args.keySet()))
                 throw new IllegalArgumentException("Unexpected choice form argument");
             String source=required(args,"expected_form"),target=required(args,"target_form");
             if(source.equals(target)||source.length()>1024||target.length()>1024)

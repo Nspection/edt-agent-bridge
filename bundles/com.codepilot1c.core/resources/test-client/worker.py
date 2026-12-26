@@ -488,6 +488,9 @@ class Worker:
             except FormTraversalLimit as error:
                 if not request.get("_allow_window_proof_on_tree_limit"):
                     raise
+                expected_caption = request.get("_tree_limit_expected_caption")
+                if expected_caption is not None and public["title"] != expected_caption:
+                    raise
                 elements, tree_limit = [], str(error)
         else:
             elements = []
@@ -498,6 +501,8 @@ class Worker:
         signature = (window["key"], (form or {}).get("handle"), public["title"])
         if ((*signature, public["form_name"]) != (again_window["key"], (again_form or {}).get("handle"),
                                                   again_public["title"], again_public["form_name"])):
+            if tree_limit and request.get("_tree_limit_expected_caption") and not request.get("_expected_form"):
+                raise Rejected("Active form changed before the expected window could be verified")
             raise ConditionPending("Active form changed during observation")
         identifier = "tc-form-" + uuid.uuid4().hex
         self.snapshots[identifier] = {"signature": signature, "elements": elements, "window": public}
@@ -649,8 +654,11 @@ class Worker:
         destination = expect.get("form")
         view = "values" if expect.get("fields") else "windows"
         read = {"view": view, "fields": list(expect.get("fields", {}))}
-        if (expect.get("fields") or expect.get("elements")) and request["action"] == "open" and destination is not None:
+        caption = expect.get("window")
+        if ((expect.get("fields") or expect.get("elements")) and request["action"] == "open"
+                and (destination is not None or (isinstance(caption, str) and caption.strip()))):
             read["_allow_window_proof_on_tree_limit"] = True
+            read["_tree_limit_expected_caption"] = caption
         observed = self.wait_capture(read, expect, request.get("wait_timeout_ms", 10000 if expect else 1500),
                                      destination)
         if (self.dispatched and destination is not None
@@ -663,12 +671,12 @@ class Worker:
     def choice_windows(self):
         windows = [item for item in self.collection(self.guids.GET_CHILD_OBJECTS)
                    if item["class"] in {"MainFrame", "SecondaryFrame", "HomePage"}]
-        if len(windows) > 64 or any(not item.get("key") for item in windows):
+        if len(windows) > 64 or any(not item.get("key") or not item.get("handle") for item in windows):
             raise Rejected("Choice verification requires at most 64 identifiable application windows")
-        keys = {item["key"] for item in windows}
-        if len(keys) != len(windows):
+        identities = {item["key"]: item["handle"] for item in windows}
+        if len(identities) != len(windows):
             raise Rejected("Ambiguous application window inventory")
-        return keys
+        return identities
 
     def choice_context(self, source, target_form):
         before = self.choice_windows()
@@ -677,24 +685,53 @@ class Worker:
         return {"source": source, "before": before, "target_form": target_form,
                 "operation_id": getattr(self, "current_operation_id", None), "expires": time.monotonic() + 300}
 
-    def probe_choice_form(self, choice):
-        window, form, public = self.form()
-        signature = window["key"], (form or {}).get("handle")
-        if signature == choice["source"] or form is None:
-            return None
-        current = self.choice_windows()
-        if (not signature[1] or public.get("form_name") != choice["target_form"]
-                or signature[0] in choice["before"]
-                or choice["source"][0] not in current
-                or (current - choice["before"]) != {signature[0]}):
+    def choice_candidate(self, choice):
+        try:
+            current = self.choice_windows()
+        except Rejected:
+            choice["conflict"] = True
+            raise
+        before = choice["before"]
+        new_keys = current.keys() - before.keys()
+        source_key = choice["source"][0]
+        if (len(new_keys) > 1 or current.get(source_key) != before[source_key]
+                or any(current[key] != before[key] for key in current.keys() & before.keys())):
             choice["conflict"] = True
             return None
+        key = next(iter(new_keys), None)
+        candidate = (key, current[key]) if key is not None else None
+        if "candidate" in choice and choice["candidate"] != candidate:
+            choice["conflict"] = True
+            return None
+        if candidate is not None:
+            choice["candidate"] = candidate
+        return candidate
+
+    def probe_choice_form(self, choice):
+        candidate = self.choice_candidate(choice)
+        if choice.get("conflict"):
+            return None
         try:
+            window, form, public = self.form()
+            signature = window["key"], (form or {}).get("handle")
+            if signature == choice["source"] or form is None:
+                return None
+            # A window can become active between the first inventory and the active-form read.
+            candidate = self.choice_candidate(choice)
+            if choice.get("conflict"):
+                return None
+            if (not signature[1] or public.get("form_name") != choice["target_form"]
+                    or (signature[0], window.get("handle")) != candidate):
+                choice["conflict"] = True
+                return None
             observed = self.capture({"view": "windows", "_expected_signature": (*signature, public["title"]),
                                      "_expected_form": choice["target_form"]})
+            return observed if self.choice_candidate(choice) == candidate else None
         except ConditionPending:
             return None
-        return observed
+        except Rejected:
+            choice["conflict"] = True
+            raise
 
     def wait_choice_form(self, choice, timeout_ms):
         deadline = min(self.deadline, time.monotonic() + timeout_ms / 1000, choice["expires"])

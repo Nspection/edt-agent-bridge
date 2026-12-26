@@ -109,17 +109,19 @@ class ChoiceWindowProbe(module.Worker):
         self.guids = types.SimpleNamespace(GET_CHILD_OBJECTS="children")
         self.active = ("source", "source-h", "Fixture.Source")
         self.windows = ["source"]
+        self.window_handles = {}
 
     def identity(self):
         pass
 
     def form(self):
         key, handle, name = self.active
-        return {"key":key}, {"key":key+".form","handle":handle}, {"title":name,"form_name":name}
+        return {"key":key,"handle":self.window_handles.get(key, key+"-window")}, {"key":key+".form","handle":handle}, {"title":name,"form_name":name}
 
     def collection(self, guid, parent=None):
         assert parent is None
-        return [{"class":"SecondaryFrame","key":key} for key in self.windows]
+        return [{"class":"SecondaryFrame","key":key,"handle":self.window_handles.get(key, key+"-window")}
+                for key in self.windows]
 
 
 class ChoiceWindowContract(unittest.TestCase):
@@ -147,6 +149,32 @@ class ChoiceWindowContract(unittest.TestCase):
         self.assertEqual(result["scope"],"active_window")
         self.assertFalse(w.mutations_blocked)
         self.assertFalse(w.dispatched)
+
+    def test_competing_windows_while_source_active_permanently_block_reconciliation(self):
+        w=ChoiceWindowProbe()
+        self.pending(w)
+        w.windows.extend(["other","choice"])
+        self.assertTrue(self.reconcile(w)["conflicting_window"])
+        w.windows.remove("other")
+        w.active=("choice","choice-h","Fixture.Choice")
+        self.assertTrue(self.reconcile(w)["conflicting_window"])
+        self.assertTrue(w.mutations_blocked)
+        self.assertFalse(w.dispatched)
+
+    def test_replacing_a_single_observed_window_does_not_resolve(self):
+        for same_key in (False, True):
+            with self.subTest(same_key=same_key):
+                w=ChoiceWindowProbe()
+                self.pending(w)
+                w.windows.append("choice")
+                self.assertFalse(self.reconcile(w)["success"])
+                self.assertEqual(w.pending_choice["candidate"],("choice","choice-window"))
+                key = "choice" if same_key else "replacement"
+                w.windows[-1]=key
+                w.window_handles[key]="new-window"
+                w.active=(key,"choice-h","Fixture.Choice")
+                self.assertTrue(self.reconcile(w)["conflicting_window"])
+                self.assertTrue(w.mutations_blocked)
 
     def test_preexisting_window_wrong_name_and_two_new_windows_cannot_resolve(self):
         for prior,new,name in ((["old"],[],"Fixture.Choice"),
@@ -185,6 +213,34 @@ class LargeFormContract(unittest.TestCase):
         self.assertEqual(opened["state"],"postcondition_read_limited")
         self.assertEqual(worker.capture({"view":"values","element_paths":[self.paths[0]],
                                          "fields":["ProbeField"]})["values"], {"ProbeField":"owned-value"})
+
+    def test_large_target_exact_caption_without_form_preserves_client(self):
+        w=LargeFormProbe()
+        opened=self.run_action(w,w.capture({"view":"windows"}),"open",
+                               navigation_link="e1cib/app/Fixture",
+                               expect={"window":"Card","fields":{"ProbeField":"owned-value"}})
+        self.assertEqual(opened["state"],"postcondition_read_limited")
+        self.assertTrue(opened["window_verified"])
+        self.assertFalse(opened["outcome_unknown"])
+        self.assertFalse(w.mutations_blocked)
+        self.assertEqual(w.capture({"view":"windows"})["window"]["title"],"Card")
+
+    def test_large_target_wrong_or_ambiguous_caption_preserves_barrier(self):
+        for ambiguous in (False,True):
+            with self.subTest(ambiguous=ambiguous):
+                w=LargeFormProbe()
+                original=w.form
+                def form():
+                    if ambiguous and w.screen=="Card":
+                        raise module.Rejected("Ambiguous active TestClient window")
+                    return original()
+                w.form=form
+                opened=self.run_action(w,w.capture({"view":"windows"}),"open",
+                                       navigation_link="e1cib/app/Fixture",
+                                       expect={"window":"Card" if ambiguous else "Wrong",
+                                               "fields":{"ProbeField":"owned-value"}})
+                self.assertTrue(opened["outcome_unknown"])
+                self.assertTrue(w.mutations_blocked)
 
     def test_opens_large_card_and_verifies_exact_contacts_form_without_full_tree(self):
         worker = LargeFormProbe()

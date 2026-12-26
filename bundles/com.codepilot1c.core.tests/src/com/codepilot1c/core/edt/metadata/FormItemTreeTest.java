@@ -45,6 +45,18 @@ public class FormItemTreeTest {
   assertThrows(MetadataOperationException.class,()->service.validateNewGroupProperties(java.util.List.of(java.util.Map.of("op","add_group","name","Bad","set",java.util.Map.of("extInfo.noSuchProperty",true)))));
   assertThrows(MetadataOperationException.class,()->service.validateNewGroupProperties(java.util.List.of(good,java.util.Map.of("op","set_item","item_name","Card","set",java.util.Map.of("extInfo.noSuchProperty",true)))));
  }
+ @Test public void wholeExtensionNullCannotBeOverwrittenByTheOtherPatchAlias() {
+  var service = new EdtMetadataService();
+  var clear = java.util.Collections.singletonMap("extInfo", null);
+  var assign = java.util.Map.of("extInfo", java.util.Map.of("showCheckBoxesInDropList", false));
+  var operation = java.util.Map.<String,Object>of("op", "set_item", "item_name", "Field",
+          "properties", clear, "set", assign);
+  var failure = assertThrows(MetadataOperationException.class,
+          () -> service.validateNewGroupProperties(java.util.List.of(operation)));
+  assertEquals(MetadataOperationCode.INVALID_PROPERTY_VALUE, failure.getCode());
+  assertTrue(failure.getMessage().contains("clear individual properties"));
+ }
+
  @Test public void invalidBooleanGroupPropertiesNeverBecomeFalse()throws Exception {
   var service=new EdtMetadataService();var group=FormFactory.eINSTANCE.createFormGroup();var extension=FormFactory.eINSTANCE.createUsualGroupExtInfo();group.setExtInfo(extension);extension.setShowAsCard(true);
   var apply=EdtMetadataService.class.getDeclaredMethod("applyFormPropertySet",org.eclipse.emf.ecore.EObject.class,java.util.Map.class);apply.setAccessible(true);
