@@ -42,6 +42,10 @@ class ElementSnapshotRequired(Rejected):
     pass
 
 
+class FormTraversalLimit(Rejected):
+    pass
+
+
 def port_owner(port):
     """TCP_TABLE_OWNER_PID_LISTENER, IPv4 loopback only; never accept another PID."""
     size = wintypes.ULONG(0)
@@ -246,22 +250,32 @@ class Worker:
         return window, form, public
 
     def elements(self, form):
+        return self.walk_elements(form, 200, 100, tables_only=False)
+
+    def table_items(self, form):
+        return self.walk_elements(form, 1024, 256, tables_only=True)
+
+    def walk_elements(self, form, max_items, max_containers, *, tables_only):
         if not form:
             return []
         pending = [(form["key"], 0)]
         found, visited = [], set()
+        count = 0
         while pending:
             parent, depth = pending.pop(0)
             if parent in visited:
                 raise Rejected("Cyclic UI tree")
             visited.add(parent)
-            if len(visited) > 100 or depth > 10:
-                raise Rejected("UI tree exceeds stage1 limits")
+            if len(visited) > max_containers or depth > 10:
+                limit = f"{max_containers} containers" if len(visited) > max_containers else "10 levels"
+                raise FormTraversalLimit(f"UI tree exceeds {limit}; inspect the window or use exact element_paths")
             for item in self.collection(self.guids.GET_CHILD_OBJECTS, parent):
-                if len(found) >= 200:
-                    raise Rejected("UI tree exceeds 200 elements; use a simpler form")
-                item["parent"] = parent
-                found.append(item)
+                count += 1
+                if count > max_items:
+                    next_step = "use a narrower form" if tables_only else "inspect the window or use exact element_paths"
+                    raise FormTraversalLimit(f"UI tree exceeds {max_items} elements; {next_step}")
+                if not tables_only or item["class"] == "Table":
+                    found.append(dict(item, parent=parent))
                 if item["class"] in {"Group", "ManagedForm"}:
                     pending.append((item["key"], depth + 1))
         return found
@@ -366,7 +380,7 @@ class Worker:
                         or button["key"] != panel_key + ".Button[" + name + "]"):
                     continue
                 if len(elements) + len(commands) >= 200:
-                    raise Rejected("UI tree exceeds 200 elements; use a simpler form")
+                    raise FormTraversalLimit("UI tree exceeds 200 elements; inspect the window or use exact element_paths")
                 button_enabled = engine.flag(self.guids.CURRENT_ENABLE, button)
                 enabled = (False if table_enabled is False or button_enabled is False
                            else True if table_enabled is True and button_enabled is True else None)
@@ -437,6 +451,10 @@ class Worker:
 
     def capture(self, request):
         window, form, public = self.form()
+        expected_signature = request.get("_expected_signature")
+        if expected_signature is not None and expected_signature != (
+                window["key"], (form or {}).get("handle"), public["title"]):
+            raise ConditionPending("Verified destination form instance is no longer active")
         if request.get("_expected_form") is not None and public["form_name"] != request["_expected_form"]:
             raise ConditionPending("Expected managed form is not present yet")
         original_dialog = getattr(self, "window_ui_source", None)
@@ -452,7 +470,7 @@ class Worker:
             raise Rejected("Direct stage1 supports elements, values and windows")
         if view == "values" and not names:
             raise Rejected("Explicit fields are required for values")
-        scoped = None
+        scoped, tree_limit = None, None
         if "element_paths" in request:
             if view not in {"elements", "values"}:
                 raise Rejected("element_paths requires view=elements or view=values")
@@ -460,14 +478,21 @@ class Worker:
             if any(name not in scoped for name in names):
                 raise Rejected("Each requested field requires an exact element path")
             elements = [chain[-1] for _, chain in scoped.values()]
+        elif view == "table" and not names and not request.get("_observe_table_commands"):
+            elements = self.table_items(form)
         elif view in {"elements", "values", "table"} or names or request.get("_observe_table_commands"):
-            elements = self.elements(form)
-            if view == "elements" or request.get("_observe_table_commands"):
-                elements += self.table_commands(elements)
+            try:
+                elements = self.elements(form)
+                if view == "elements" or request.get("_observe_table_commands"):
+                    elements += self.table_commands(elements)
+            except FormTraversalLimit as error:
+                if not request.get("_allow_window_proof_on_tree_limit"):
+                    raise
+                elements, tree_limit = [], str(error)
         else:
             elements = []
-        table = TableEngine(self, Rejected).describe(request) if view == "table" else None
-        values = {name: self.value(self.one(elements, name, {"EditField"})) for name in names}
+        table = TableEngine(self, Rejected).describe(request, (window, form, elements)) if view == "table" else None
+        values = {} if tree_limit else {name: self.value(self.one(elements, name, {"EditField"})) for name in names}
         # Recheck active form after traversal, not just the caption.
         again_window, again_form, again_public = self.form()
         signature = (window["key"], (form or {}).get("handle"), public["title"])
@@ -491,7 +516,11 @@ class Worker:
         if table is not None:
             result["table"] = table
             result["scope"] = "table_columns" if table["scope"] == "column_inventory" else "current_table_row"
-        if view == "elements":
+        if tree_limit is not None:
+            result.update(success=False, scope="active_window", complete=False, state="postcondition_read_limited",
+                          reason="form_tree_limit", message=tree_limit, window_verified=True, outcome_unknown=False,
+                          retry_safe=False, mutation_blocked=False)
+        elif view == "elements":
             result["elements"] = [self.public_element(item, scoped is not None) for item in elements]
             if any(item.get("class") == "Group" and item.get("type") == "Popup" for item in elements):
                 result["popup_reveal_supported"] = False
@@ -535,6 +564,12 @@ class Worker:
                     ready = bool(last["window"]["title"])
                     matched = ready and (expected_form is None or last["window"].get("form_name") == expected_form)
                     matched = matched and ("window" not in expect or last["window"]["title"] == expect["window"])
+                    if last.get("state") == "postcondition_read_limited":
+                        if matched:
+                            last["wait"] = {"satisfied": False, "attempts": attempts,
+                                            "elapsed_ms": int((time.monotonic() - started) * 1000)}
+                            return last
+                        raise ConditionPending("Expected window is not present yet")
                     matched = matched and all(last["values"].get(k) == v for k, v in expect.get("fields", {}).items())
                     if matched and expect.get("elements"):
                         snapshot = self.snapshots.get(last.get("snapshot_id"))
@@ -611,15 +646,90 @@ class Worker:
     def postcondition(self, request):
         self.stage = "postcondition"
         expect = request.get("expect", {})
-        observed = self.wait_capture({"view": "values" if expect.get("fields") else "windows",
-                                      "fields": list(expect.get("fields", {}))}, expect,
-                                     request.get("wait_timeout_ms", 10000 if expect else 1500))
         destination = expect.get("form")
+        view = "values" if expect.get("fields") else "windows"
+        read = {"view": view, "fields": list(expect.get("fields", {}))}
+        if (expect.get("fields") or expect.get("elements")) and request["action"] == "open" and destination is not None:
+            read["_allow_window_proof_on_tree_limit"] = True
+        observed = self.wait_capture(read, expect, request.get("wait_timeout_ms", 10000 if expect else 1500),
+                                     destination)
         if (self.dispatched and destination is not None
                 and (observed.get("window") or {}).get("form_name") != destination):
             raise Rejected("Action acknowledged but the exact resulting form was not verified; inspect before retrying")
         observed.update(action=request["action"], action_dispatched=self.dispatched,
                         postcondition_verified=observed["success"] and bool(expect))
+        return observed
+
+    def choice_windows(self):
+        windows = [item for item in self.collection(self.guids.GET_CHILD_OBJECTS)
+                   if item["class"] in {"MainFrame", "SecondaryFrame", "HomePage"}]
+        if len(windows) > 64 or any(not item.get("key") for item in windows):
+            raise Rejected("Choice verification requires at most 64 identifiable application windows")
+        keys = {item["key"] for item in windows}
+        if len(keys) != len(windows):
+            raise Rejected("Ambiguous application window inventory")
+        return keys
+
+    def choice_context(self, source, target_form):
+        before = self.choice_windows()
+        if source[0] not in before:
+            raise Rejected("Source window is missing from the application window inventory")
+        return {"source": source, "before": before, "target_form": target_form,
+                "operation_id": getattr(self, "current_operation_id", None), "expires": time.monotonic() + 300}
+
+    def probe_choice_form(self, choice):
+        window, form, public = self.form()
+        signature = window["key"], (form or {}).get("handle")
+        if signature == choice["source"] or form is None:
+            return None
+        current = self.choice_windows()
+        if (not signature[1] or public.get("form_name") != choice["target_form"]
+                or signature[0] in choice["before"]
+                or choice["source"][0] not in current
+                or (current - choice["before"]) != {signature[0]}):
+            choice["conflict"] = True
+            return None
+        try:
+            observed = self.capture({"view": "windows", "_expected_signature": (*signature, public["title"]),
+                                     "_expected_form": choice["target_form"]})
+        except ConditionPending:
+            return None
+        return observed
+
+    def wait_choice_form(self, choice, timeout_ms):
+        deadline = min(self.deadline, time.monotonic() + timeout_ms / 1000, choice["expires"])
+        first = True
+        while (not choice.get("conflict") and time.monotonic() < self.deadline
+               and time.monotonic() < choice["expires"]):
+            if not first and time.monotonic() >= deadline:
+                break
+            first = False
+            self.identity()
+            try:
+                observed = self.probe_choice_form(choice)
+            except (ConditionPending, ReadNotReady):
+                observed = None
+            if observed is not None:
+                return observed
+            if choice.get("conflict") or time.monotonic() >= deadline:
+                break
+            time.sleep(min(.1, max(0, deadline - time.monotonic())))
+        return None
+
+    def reconcile_choice_form(self, request):
+        choice = getattr(self, "pending_choice", None)
+        if (choice is None or not choice["operation_id"]
+                or request.get("blocking_operation_id") != choice["operation_id"]):
+            raise Rejected("Original acknowledged choice operation is unavailable on this client")
+        if time.monotonic() >= choice["expires"]:
+            raise Rejected("Original choice observation expired; no action was replayed")
+        self.stage = "control.open_choice_form.reconcile"
+        observed = self.wait_choice_form(choice, request.get("wait_timeout_ms", 2000))
+        if observed is None:
+            return {"success": False, "state": "choice_form_unverified", "action_dispatched": False,
+                    "mutation_blocked": self.mutations_blocked, "conflicting_window": bool(choice.get("conflict"))}
+        self.mutations_blocked = False
+        observed.update(reconciled=True, original_operation_id=choice["operation_id"], postcondition_verified=True)
         return observed
 
     def mutate(self, guid, key, middle=b"", handle=None):
@@ -670,15 +780,15 @@ class Worker:
                     or not isinstance(target_form, str) or not target_form.strip()
                     or len(target_form) > 1024 or target_form == source_form):
                 raise Rejected("Choice form requires standalone exact source and distinct target form names")
+            self.pending_choice = None
             control = ControlEngine(self, Rejected).run(request, form, self.elements(form), snapshot)
             self.stage = "control.open_choice_form.postcondition"
-            observed = self.wait_capture({"view": "elements"}, {},
-                                         request.get("wait_timeout_ms", 10000), target_form)
-            target = self.snapshots.get(observed.get("snapshot_id"), {}).get("signature")
-            if (not observed.get("success") or not target or target[:2] == (window["key"], form["handle"])
-                    or observed.get("window", {}).get("form_name") != target_form):
-                raise Rejected("Choice request was acknowledged but the expected choice form was not verified; inspect before any retry")
-            control.update(state_verified=True, verification="exact_changed_choice_form")
+            observed = self.wait_choice_form(self.pending_choice, request.get("wait_timeout_ms", 10000))
+            if observed is None:
+                raise Rejected("Choice request was acknowledged but its new exact form was not verified. "
+                               "Inspect the original operation before any retry.")
+            self.pending_choice = None
+            control.update(state_verified=True, verification="exact_new_choice_window")
             observed.update(action=action, action_dispatched=self.dispatched,
                             control=control, postcondition_verified=True)
             return observed
@@ -905,6 +1015,8 @@ class Worker:
         self.identity()
         if request.get("operation") in {"recording_begin", "recording_finish"}:
             return self.recording(request)
+        if request.get("operation") == "choice_reconcile":
+            return self.reconcile_choice_form(request)
         if request.get("operation") == "dialog_inspect":
             return DialogEngine(self, Rejected).inspect(request.get("blocking_operation_id"))
         if request.get("operation") == "dialog_answer":
@@ -1073,7 +1185,9 @@ class Worker:
                 diagnostics["observation_reconnect_available"] = True
             state = ("outcome_unknown" if unknown else "operation_timeout" if local_expiry
                      else "operation_rejected" if protocol_rejection else "rejected" if logical else "transport_failed")
-            reason = ("choice_list_unavailable" if getattr(error, "choice_list_unavailable", False)
+            reason = ("form_tree_limit" if isinstance(error, FormTraversalLimit)
+                      else "choice_form_required" if getattr(error, "choice_form_required", None)
+                      else "choice_list_unavailable" if getattr(error, "choice_list_unavailable", False)
                       else "element_snapshot_required" if isinstance(error, ElementSnapshotRequired)
                       else type(error).__name__)
             return {"success": False, "outcome_unknown": unknown, "action_dispatched": any_action,
@@ -1081,6 +1195,10 @@ class Worker:
                     "transport_state": "broken" if broken else "usable", "retry_safe": not any_action and not broken and not self.mutations_blocked,
                     "mutation_blocked": self.mutations_blocked,
                     "dialog_available": bool(getattr(self, "blocked_dialog", None)) and not self.blocked_dialog.get("answer_attempted", False) and not broken,
+                    "choice_reconcile_available": (unknown and not broken
+                        and self.stage == "control.open_choice_form.postcondition"
+                        and self.pending_choice is not None and not self.pending_choice.get("conflict")),
+                    "target_form": getattr(error, "choice_form_required", None),
                     "state": state, "reason": reason,
                     "diagnostics": diagnostics,
                     "results": self.partial, "stage": self.stage, "failed_step_index": self.step_index,

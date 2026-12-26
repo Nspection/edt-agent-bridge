@@ -21,6 +21,7 @@ class Fake:
   if g=='CURRENT_ENABLE':return self.enabled
   if g=='CURRENT_READONLY':return self.readonly
   if g=='DROP_LIST_IS_OPEN':return True
+  if g=='FORM_GET_CURRENT_ITEM':return [self.item]
   if g=='GET_CHOICE_LIST':return [{'text':'One','presentation':'1'},{'text':'Two','presentation':'2'}]
   if g=='GET_CURRENT_PAGE':return [dict(key='p2' if self.switch else 'p1',handle='p2-h' if self.switch else 'p1-h')]
   raise AssertionError(g)
@@ -106,6 +107,24 @@ class Controls(unittest.TestCase):
   w=Fake('InputField','One');base=w.send
   w.send=lambda g,*a,**k: bool(w.effects) if g=='DROP_LIST_IS_OPEN' else base(g,*a,**k)
   r=w.run('open_choices');self.assertTrue(r['state_verified']);self.assertEqual(w.effects,['OPEN_DROP_LIST']);self.assertEqual(w.text,'One')
+ def test_another_fields_open_popup_is_never_read_or_reused(self):
+  w=Fake('InputField','One')
+  original=w.send
+  def send(g,*args,**kwargs):
+   if g=='FORM_GET_CURRENT_ITEM':return [{'key':'other','handle':'other-h'}]
+   if g=='GET_CHOICE_LIST':raise AssertionError('must not read the other field choice list')
+   return original(g,*args,**kwargs)
+  w.send=send
+  with self.assertRaisesRegex(Reject,'exact current field'):
+   w.run('open_choices')
+  self.assertEqual(w.effects,[])
+ def test_explicit_metadata_proof_refuses_reference_dropdown_without_dispatch(self):
+  w=Fake('InputField','One')
+  target='Справочник.Items.Форма.Choice'
+  with self.assertRaises(Reject) as refused:
+   w.run('open_choices',_choice_form_only=target)
+  self.assertEqual(refused.exception.choice_form_required,target)
+  self.assertEqual(w.effects,[])
  def test_unavailable_choices_on_verified_popup_have_known_ui_outcome(self):
   w=Fake('InputField','One');base=w.send
   w.send=lambda g,*a,**k: bool(w.effects) if g=='DROP_LIST_IS_OPEN' else [] if g=='GET_CHOICE_LIST' else base(g,*a,**k)
@@ -115,7 +134,7 @@ class Controls(unittest.TestCase):
   self.assertEqual(w.text,'One')
  def test_disappearing_popup_does_not_prove_completed_choice_observation(self):
   w=Fake('InputField','One');base=w.send;flags=iter((False,True,False))
-  w.send=lambda g,*a,**k: next(flags) if g=='DROP_LIST_IS_OPEN' else [] if g=='GET_CHOICE_LIST' else base(g,*a,**k)
+  w.send=lambda g,*a,**k: next(flags,False) if g=='DROP_LIST_IS_OPEN' else [] if g=='GET_CHOICE_LIST' else base(g,*a,**k)
   with self.assertRaises(Reject) as refused:w.run('open_choices')
   self.assertFalse(getattr(refused.exception,'choice_popup_verified',False))
  def test_choice_form_uses_native_start_choosing_after_confirmed_close(self):

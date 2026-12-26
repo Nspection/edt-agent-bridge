@@ -583,11 +583,11 @@ public class EdtMetadataService {
                             : FormFactory.eINSTANCE.createLabelDecorationExtInfo());
                     drafts.put(spec.name().toLowerCase(java.util.Locale.ROOT), decoration);
                 } else if (java.util.Set.of("setitemprops","setitem","updateitem","set").contains(kind)) {
+                    var patch = extractItemPropertySet(operation);
                     String target=asString(getMapValueIgnoreCase(operation,"item_name"));var draft=target==null?null:drafts.get(target.toLowerCase(java.util.Locale.ROOT));
                     if(draft!=null){
-                        var patch=extractOperationSet(operation);
                         rejectTableAsSetItemType(operation,patch,draft);
-                        applyFormPropertySet(draft,patch);
+                        applyItemPropertySet(draft, patch, null);
                         drafts.remove(target.toLowerCase(java.util.Locale.ROOT));
                         if(draft.getName()!=null)drafts.put(draft.getName().toLowerCase(java.util.Locale.ROOT),draft);
                     }
@@ -606,18 +606,52 @@ public class EdtMetadataService {
             "moveitem","addcommand","createcommand","removecommand","removecolumn",
             "addbutton","createbutton","addeventhandler","seteventhandler","removeeventhandler");
 
-    /** Design-time selection capability only. Live row identity and values still require TestClient proof. */
-    public String tableSelectionMode(String projectName,String runtimeForm,String tableName) {
-        String[] parts=runtimeForm.split("[.]",-1);
-        if(parts.length!=4 || !("Форма".equals(parts[2])||"Form".equals(parts[2])))return "unknown";
-        String owner=switch(parts[0]){
+    private String runtimeFormModelFqn(String runtimeForm) {
+        String[] parts = runtimeForm.split("[.]", -1);
+        if (parts.length != 4 || !("Форма".equals(parts[2]) || "Form".equals(parts[2]))) return null;
+        String kind = switch (parts[0]) {
             case "Обработка" -> "DataProcessor";
             case "Документ" -> "Document";
             case "Справочник" -> "Catalog";
             case "Отчет" -> "Report";
             default -> parts[0];
         };
-        String fqn=owner+"."+parts[1]+".Form."+parts[3];
+        return kind + "." + parts[1] + ".Form." + parts[3];
+    }
+
+    /** Only an explicitly configured reference choice form with disabled drop-down is proof. */
+    public String choiceFormWithoutDropDown(String projectName, String runtimeForm, String fieldName) {
+        String fqn = runtimeFormModelFqn(runtimeForm);
+        if (fqn == null) return null;
+        IProject project = requireProject(projectName);
+        Configuration configuration = gateway.getConfigurationProvider().getConfiguration(project);
+        return executeRead(project, tx -> {
+            var object = resolveObjectForTransaction(project, asPlatformTransaction(tx),
+                    toTransactionConfigurationOrNull(tx, configuration), fqn);
+            if (!(object instanceof BasicForm form)) return null;
+            if (!(findFormItem(resolveManagedFormModel(form, fqn), null, fieldName) instanceof FormField field)
+                    || !(field.getExtInfo() instanceof com._1c.g5.v8.dt.form.model.InputFieldExtInfo input)
+                    || !Boolean.FALSE.equals(input.getDropListButton())
+                    || !Boolean.FALSE.equals(input.getQuickChoice())
+                    || input.isListChoiceMode() || !input.getChoiceList().isEmpty()
+                    || input.getChoiceForm() == null
+                    || !(input.getChoiceForm().eContainer() instanceof MdObject owner)) return null;
+            String kind = switch (owner.eClass().getName()) {
+                case "Catalog" -> "Справочник";
+                case "Document" -> "Документ";
+                case "DataProcessor" -> "Обработка";
+                case "Report" -> "Отчет";
+                default -> null;
+            };
+            return kind == null ? null
+                    : kind + "." + owner.getName() + ".Форма." + input.getChoiceForm().getName();
+        });
+    }
+
+    /** Design-time selection capability only. Live row identity and values still require TestClient proof. */
+    public String tableSelectionMode(String projectName,String runtimeForm,String tableName) {
+        String fqn = runtimeFormModelFqn(runtimeForm);
+        if (fqn == null) return "unknown";
         IProject project=requireProject(projectName);
         Configuration configuration=gateway.getConfigurationProvider().getConfiguration(project);
         return executeRead(project,tx->{
@@ -709,13 +743,13 @@ public class EdtMetadataService {
                     else {
                         FormItem item=targetName==null?null:propertyCopies.get(targetName.toLowerCase(java.util.Locale.ROOT));
                         if(item==null)item=EcoreUtil.copy(resolveRequiredItem(model,op));
-                        Map<String,Object> patch=extractOperationSet(op);rejectTableAsSetItemType(op,patch,item);
+                        Map<String,Object> patch=extractItemPropertySet(op);rejectTableAsSetItemType(op,patch,item);
                         String renamed=asString(getMapValueIgnoreCase(patch,"name"));
                         if(renamed!=null&&!renamed.equalsIgnoreCase(item.getName())) {
                             if(FormItemTree.find(model,null,renamed)!=null||propertyCopies.values().stream().anyMatch(copy->renamed.equalsIgnoreCase(copy.getName())))
                                 throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,"Form item name already exists: " + renamed,false);
                         }
-                        applyFormPropertySet(item, patch, model);
+                        applyItemPropertySet(item, patch, model);
                         if(item.getName()!=null)propertyCopies.put(item.getName().toLowerCase(java.util.Locale.ROOT),item);
                         checks.add("Existing form item property names and values validated on a detached native model copy.");
                     }
@@ -2071,14 +2105,9 @@ public class EdtMetadataService {
                 }
                 case "setitemprops", "setitem", "updateitem", "set" -> {
                     FormItem item = resolveRequiredItem(formModel, operation);
-                    Map<String, Object> set = extractOperationSet(operation);
-                    if (set.isEmpty()) {
-                        throw new MetadataOperationException(
-                                MetadataOperationCode.INVALID_METADATA_CHANGE,
-                                "set_item operation requires non-empty 'set' or 'properties' map", false); //$NON-NLS-1$
-                    }
+                    Map<String, Object> set = extractItemPropertySet(operation);
                     rejectTableAsSetItemType(operation, set, item);
-                    applyFormPropertySet(item, set, formModel);
+                    applyItemPropertySet(item, set, formModel);
                     if (item instanceof FormField) {
                         ensureFormFieldExtInfo((FormField) item);
                     }
@@ -2723,6 +2752,40 @@ public class EdtMetadataService {
             merged.putAll(set);
         }
         return merged;
+    }
+
+    private Map<String, Object> extractItemPropertySet(Map<String, Object> operation) {
+        var seen = new LinkedHashMap<String, Object>();
+        for (String source : List.of("properties", "set")) {
+            asMap(operation.get(source)).forEach((key, value) -> {
+                if ("extInfo".equalsIgnoreCase(key) && value instanceof Map<?, ?>) {
+                    asMap(value).forEach((property, patch) -> checkClearConflict(seen, "extInfo." + property, patch));
+                } else {
+                    checkClearConflict(seen, key, value);
+                }
+            });
+        }
+        var patch = extractOperationSet(operation);
+        // A nested set.extInfo map replaces properties.extInfo in the legacy merge.
+        // Preserve explicit clears from either alias even when the other map sets a different property.
+        seen.forEach((key, value) -> {
+            if (value == null && key.startsWith("extinfo.")) patch.putIfAbsent(key, null);
+        });
+        if (patch.isEmpty()) {
+            throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,
+                    "set_item operation requires non-empty 'set' or 'properties' map", false);
+        }
+        return patch;
+    }
+
+    private void checkClearConflict(Map<String, Object> seen, String key, Object value) {
+        String path = key.toLowerCase(Locale.ROOT);
+        if (seen.containsKey(path) && (seen.get(path) == null || value == null)
+                && !java.util.Objects.equals(seen.get(path), value)) {
+            throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,
+                    "Conflicting clear and assignment for form property: " + key, false);
+        }
+        seen.put(path, value);
     }
 
     private Map<String, Object> extractAddFieldSet(Map<String, Object> operation) {
@@ -3523,11 +3586,28 @@ public class EdtMetadataService {
         return null;
     }
 
-    private void applyFormPropertySet(EObject target, Map<String, Object> set) {
-        applyFormPropertySet(target, set, null);
+    private void applyItemPropertySet(FormItem item, Map<String, Object> patch, Form context) {
+        var edits = new LinkedHashMap<String, Object>();
+        for (var entry : patch.entrySet()) {
+            String key = entry.getKey();
+            Object value = entry.getValue();
+            if ("extInfo".equalsIgnoreCase(key) && value instanceof Map<?, ?>) {
+                asMap(value).forEach((name, change) -> checkClearConflict(edits, "extInfo." + name, change));
+            } else {
+                EObject extension = formExtension(item);
+                String path = extension != null && resolveStructuralFeatureIgnoreCase(item, key) == null
+                        && resolveStructuralFeatureIgnoreCase(extension, key) != null ? "extInfo." + key : key;
+                checkClearConflict(edits, path, value);
+            }
+        }
+        applyFormPropertySet(item, patch, context, true);
     }
 
-    private void applyFormPropertySet(EObject target, Map<String, Object> set, Form context) {
+    private void applyFormPropertySet(EObject target, Map<String, Object> set) {
+        applyFormPropertySet(target, set, null, false);
+    }
+
+    private void applyFormPropertySet(EObject target, Map<String, Object> set, Form context, boolean explicitClear) {
         for (Map.Entry<String, Object> entry : set.entrySet()) {
             String key = entry.getKey();
             if (key == null || key.isBlank()) {
@@ -3540,12 +3620,16 @@ public class EdtMetadataService {
                 if (extension == null) throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,"Form item has no supported extInfo",false);
                 if ("extinfo".equals(normalized)) {
                     if (!(value instanceof Map<?,?>)) throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,"extInfo requires a property map",false);
-                    applyFormPropertySet(extension, asMap(value), context);
+                    applyFormPropertySet(extension, asMap(value), context, explicitClear);
                 } else {
                     String property=key.substring(8);
                     if (property.isBlank() || property.contains(".")) throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,"Only direct extInfo properties are supported",false);
-                    applyFormPropertySet(extension, java.util.Collections.singletonMap(property, value), context);
+                    applyFormPropertySet(extension, java.util.Collections.singletonMap(property, value), context, explicitClear);
                 }
+                continue;
+            }
+            if (explicitClear && value == null) {
+                clearFormProperty(target, key);
                 continue;
             }
             if ("commandsource".equals(normalized) && target instanceof PopupGroupExtInfo popup) {
@@ -3598,6 +3682,31 @@ public class EdtMetadataService {
                 continue;
             }
             applySimpleFeatureValue(target, key, value);
+        }
+    }
+
+    private void clearFormProperty(EObject target, String key) {
+        EStructuralFeature feature = resolveStructuralFeatureIgnoreCase(target, key);
+        if (feature == null) {
+            EObject extension = formExtension(target);
+            if (extension != null && resolveStructuralFeatureIgnoreCase(extension, key) != null) {
+                clearFormProperty(extension, key);
+                return;
+            }
+        }
+        if (!(feature instanceof EAttribute attribute) || attribute.isMany() || !attribute.isChangeable()
+                || attribute.isDerived() || attribute.isRequired()
+                || protectedFormProperty(target, key) != null
+                || (target instanceof FormItem
+                        && attribute.getEAttributeType().getInstanceClass() != Boolean.class)
+                || (!attribute.isUnsettable() && attribute.getDefaultValue() != null)) {
+            throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,
+                    "Form property cannot be cleared: " + key, false);
+        }
+        target.eUnset(attribute);
+        if (target.eIsSet(attribute)) {
+            throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,
+                    "EDT did not clear form property: " + key, false);
         }
     }
 

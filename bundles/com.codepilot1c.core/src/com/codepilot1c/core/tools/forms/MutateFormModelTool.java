@@ -141,7 +141,7 @@ public class MutateFormModelTool extends AbstractTool {
 
     @Override
     public String getDescription() {
-        return "Меняет visual items существующей формы; Для новых реквизитов используйте apply_form_recipe. Прямое присваивание и очистка ссылок extInfo.valuesPicture, rowsPicture, rowPictureDataPath, extInfo.titleDataPath через set_item не поддерживаются, используйте редактор формы EDT."; //$NON-NLS-1$
+        return "Меняет visual items существующей формы; Для новых реквизитов используйте apply_form_recipe. В set_item свойство со значением null явно снимает допускающую очистку настройку, в том числе опциональный EBooleanObject и скаляр extInfo. Отсутствующий ключ сохраняет значение, false задаёт ложь. Прямое присваивание и очистка ссылок extInfo.valuesPicture, rowsPicture, rowPictureDataPath, extInfo.titleDataPath через set_item не поддерживаются, используйте редактор формы EDT."; //$NON-NLS-1$
     }
 
     @Override

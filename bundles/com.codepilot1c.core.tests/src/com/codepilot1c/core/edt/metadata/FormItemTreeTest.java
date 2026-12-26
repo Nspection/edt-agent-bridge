@@ -71,8 +71,8 @@ public class FormItemTreeTest {
   menu.setExtInfo(popup);
   model.getItems().add(menu);
   var service = new EdtMetadataService();
-  var apply = EdtMetadataService.class.getDeclaredMethod("applyFormPropertySet",
-          org.eclipse.emf.ecore.EObject.class, java.util.Map.class, Form.class);
+  var apply = EdtMetadataService.class.getDeclaredMethod("applyItemPropertySet",
+          com._1c.g5.v8.dt.form.model.FormItem.class, java.util.Map.class, Form.class);
   apply.setAccessible(true);
   apply.invoke(service, menu, java.util.Map.of("extInfo.commandSource", "Item.Nodes"), model);
   assertSame(nodes, popup.getCommandSource());

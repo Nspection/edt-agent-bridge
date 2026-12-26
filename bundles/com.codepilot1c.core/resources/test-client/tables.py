@@ -2,7 +2,7 @@
 """Bounded flat-table operations. Bulk reads explicitly change owned UI selection."""
 import json
 import re
-from collections import Counter
+from collections import Counter, deque
 from controls import checked
 
 
@@ -11,6 +11,11 @@ class RowsUnproven(ValueError):
 
 
 class TableEngine:
+    MAX_COLUMN_DEPTH = 16
+    MAX_COLUMN_CONTAINERS = 256
+    MAX_COLUMN_NODES = 1024
+    MAX_COLUMNS = 512
+
     def __init__(self, worker, rejected):
         self.w, self.Rejected = worker, rejected
 
@@ -22,9 +27,13 @@ class TableEngine:
         if (window["key"], (form or {}).get("handle")) != signature:
             raise self.Rejected("Active form changed during table operation")
 
-    def resolve(self, name, snapshot=None):
-        window, form, public = self.w.form()
-        table = self.w.one(self.w.elements(form), name, {"Table"})
+    def resolve(self, name, snapshot=None, observed=None):
+        if observed is None:
+            window, form, _ = self.w.form()
+            items = self.w.table_items(form)
+        else:
+            window, form, items = observed
+        table = self.w.one(items, name, {"Table"})
         if snapshot is not None:
             prior = self.w.one(snapshot["elements"], name, {"Table"})
             if (prior["key"], prior["handle"]) != (table["key"], table["handle"]):
@@ -32,19 +41,34 @@ class TableEngine:
         if self.flag(self.w.guids.CURRENT_VISIBLE, table) is not True:
             raise self.Rejected("Table is hidden or visibility is unknown")
         signature = (window["key"], (form or {}).get("handle"))
-        columns, pending, visited = [], [(table["key"], 0)], set()
+        columns, pending, visited = [], deque([(table["key"], 0)]), set()
+        count = 0
         while pending:
-            parent, depth = pending.pop(0)
-            if parent in visited or depth > 5 or len(visited) >= 100 or len(columns) > 100:
-                raise self.Rejected("Table column tree exceeds limits")
+            parent, depth = pending.popleft()
+            if parent in visited:
+                raise self.Rejected("Repeated group in table column tree")
+            if depth > self.MAX_COLUMN_DEPTH:
+                self.column_limit(self.MAX_COLUMN_DEPTH, "levels below the table")
+            if len(visited) >= self.MAX_COLUMN_CONTAINERS:
+                self.column_limit(self.MAX_COLUMN_CONTAINERS, "containers including the table")
             visited.add(parent)
             for item in self.w.collection(self.w.guids.GET_CHILD_OBJECTS, parent):
+                count += 1
+                if count > self.MAX_COLUMN_NODES:
+                    self.column_limit(self.MAX_COLUMN_NODES, "child objects")
                 if item["class"] == "EditField":
+                    if len(columns) >= self.MAX_COLUMNS:
+                        self.column_limit(self.MAX_COLUMNS, "columns")
                     columns.append(item)
                 elif item["class"] == "Group":
                     pending.append((item["key"], depth + 1))
         self.guard(signature)
         return table, columns, signature
+
+    def column_limit(self, limit, unit):
+        raise self.Rejected(f"Table column tree exceeds its limit of {limit} {unit}; "
+                            "use a narrower table or another list form. Exact column filters cannot skip "
+                            "the inventory required to detect duplicate names and titles.")
 
     def columns(self, columns, names):
         result = {}
@@ -154,13 +178,14 @@ class TableEngine:
             result[name] = value
         return result
 
-    def describe(self, request):
-        table, columns, signature = self.resolve(request["table"])
+    def describe(self, request, observed=None):
+        table, columns, signature = self.resolve(request["table"], observed=observed)
         if "columns" not in request:
-            if len(columns) > 100:
-                raise self.Rejected("Table column inventory exceeds limit")
+            inventory = [{key: col.get(key) for key in ("name", "title", "type")} for col in columns]
+            if len(json.dumps(inventory, ensure_ascii=False).encode("utf-8")) > 65536:
+                raise self.Rejected("Table column inventory exceeds 64 KiB; request exact columns")
             return {"name": request["table"], "scope": "column_inventory", "selection_changed": False,
-                    "columns": [{key: col.get(key) for key in ("name", "title", "type")} for col in columns]}
+                    "columns": inventory}
         if not self.modern_rows():raise self.Rejected("table_describe current-row observation requires platform 8.5.1; use native table_select for legacy selection")
         chosen = self.columns(columns, request["columns"])
         row = self.current(table)

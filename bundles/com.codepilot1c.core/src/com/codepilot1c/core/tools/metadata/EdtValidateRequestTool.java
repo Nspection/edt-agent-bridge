@@ -22,7 +22,7 @@ import com.google.gson.JsonObject;
 @ToolMeta(name = "edt_validate_request", category = "metadata", mutating = false, tags = {"workspace", "edt"})
 public class EdtValidateRequestTool extends AbstractTool {
 
-    private static final Gson GSON = new Gson();
+    private static final Gson GSON = new com.google.gson.GsonBuilder().serializeNulls().create();
 
     private static final String SCHEMA = """
             {

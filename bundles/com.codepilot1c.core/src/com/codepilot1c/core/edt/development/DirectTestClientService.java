@@ -686,7 +686,22 @@ public final class DirectTestClientService {
                     if(!"EQUAL".equals(runtime.synchronizationState(project).get("equality")))return "unknown";
                     return new com.codepilot1c.core.edt.metadata.EdtMetadataService().tableSelectionMode(project,form,table);
                 });
+                attachChoiceFormHint(wirePayload, String.valueOf(state.get("project")));
                 try{result=pipe(id).call(wirePayload);}catch(Exception unavailable){result=DirectClientTransport.failure(unavailable,true);}
+                if (Boolean.TRUE.equals(result.get("choice_reconcile_available"))) {
+                    result.put("next_call", RuntimeConsentPolicy.call("edt_test_client",
+                            Map.of("action", "reconcile_choice", "client_id", id, "operation_id", operation)));
+                } else if ("choice_form_required".equals(result.get("reason"))
+                        && result.get("target_form") instanceof String targetForm) {
+                    var next = new LinkedHashMap<>(payload);
+                    next.remove("operation");
+                    next.put("transport", "testclient");
+                    next.put("client_id", id);
+                    next.put("action", "open_choice_form");
+                    next.put("target_form", targetForm);
+                    next.put("idempotency_key", "choice-form:" + operation);
+                    result.put("next_call", RuntimeConsentPolicy.call("edt_form_action", next));
+                }
                 if(!dialog&&Boolean.TRUE.equals(result.get("dialog_available")))result.put("next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_test_client","args",Map.of("action","dialog_inspect","client_id",id,"blocking_operation_id",operation))));
                 DirectClientTransport.describeRecovery(result,id);
                 describeElementObservation(result,id,payload);
@@ -697,6 +712,62 @@ public final class DirectTestClientService {
             });
             if (job==null) return existingReply(journal,journal.read(operation),payload,id);
             return Map.of("job_id",job,"client_id",id,"operation_id",operation,"next_tool","edt_operation_status");
+        }
+    }
+
+    private void attachChoiceFormHint(Map<String, Object> request, String project) {
+        if (!"open_choices".equals(request.get("action"))
+                || !(request.get("expected_form") instanceof String form)
+                || !(request.get("element") instanceof String field)) return;
+        try {
+            if (!"EQUAL".equals(runtime.synchronizationState(project).get("equality"))) return;
+            String target = new com.codepilot1c.core.edt.metadata.EdtMetadataService()
+                    .choiceFormWithoutDropDown(project, form, field);
+            if (target != null) request.put("_choice_form_only", target);
+        } catch (Exception unavailable) {
+            // Metadata absence is not evidence that a live field cannot offer a drop-down.
+        }
+    }
+
+    public Map<String, Object> reconcileChoice(Map<String, Object> args) throws Exception {
+        if (!Set.of("action", "client_id", "operation_id", "operation_timeout_s").containsAll(args.keySet()))
+            throw new IllegalArgumentException("Unsupported choice reconciliation field");
+        String id = required(args, "client_id"), operation = required(args, "operation_id");
+        synchronized (lock(id)) {
+            var journal = journal(id);
+            var record = journal.read(operation);
+            if (!(record.get("result") instanceof Map<?, ?> original))
+                throw new IllegalStateException("Original choice operation has no recorded result");
+            if ("completed".equals(record.get("state")) && Boolean.TRUE.equals(original.get("reconciled")))
+                return journal.result(operation);
+            if (!"outcome_unknown".equals(record.get("state"))
+                    || !Boolean.TRUE.equals(original.get("choice_reconcile_available"))
+                    || !journal.blockingOperation().filter(operation::equals).isPresent())
+                throw new IllegalStateException("Original choice operation does not support reconciliation");
+            var state = load(id);
+            verifyTarget(state);
+            var payload = new LinkedHashMap<String, Object>();
+            payload.put("operation", "choice_reconcile");
+            payload.put("blocking_operation_id", operation);
+            if (args.containsKey("operation_timeout_s")) payload.put("operation_timeout_s", args.get("operation_timeout_s"));
+            DirectClientTiming.validate(payload);
+            var observed = pipe(id).call(payload);
+            observed.put("operation_id", operation);
+            if (!Boolean.TRUE.equals(observed.get("success"))) {
+                observed.put("mutation_blocked", true);
+                observed.put("original_outcome_unknown", true);
+                return observed;
+            }
+            if (!Boolean.TRUE.equals(observed.get("reconciled"))
+                    || !operation.equals(observed.get("original_operation_id")))
+                throw new IllegalStateException("Worker receipt does not match the original choice operation");
+            observed.put("action", "open_choice_form");
+            observed.put("action_dispatched", true);
+            observed.put("reconciliation_action_dispatched", false);
+            observed.put("outcome_unknown", false);
+            observed.put("mutation_blocked", false);
+            DirectActionCompletion.finish(journal, operation, observed, null);
+            return journal.result(operation);
         }
     }
 
@@ -911,7 +982,7 @@ public final class DirectTestClientService {
     static Map<String,Object> present(Map<String,Object> full,Map<String,Object> request,String operation){
         if(!"summary".equals(request.get("response_mode")))return full;
         var out=new LinkedHashMap<String,Object>();
-        for(String key:List.of("success","state","outcome_unknown","action_dispatched","postcondition_verified","message","reason","recovery","help_text","element","stage","failed_step_index","wait","transport_state","execution_state","action_dispatch_state","retry_safe","diagnostics","mutation_blocked","payload_truncated","execution_success","original_state","dialog_available","next_call","scope","scope_note","ui_backend","native_capture","native_dialog_close","viewport"))if(full.containsKey(key))out.put(key,full.get(key));
+        for(String key:List.of("success","state","outcome_unknown","action_dispatched","postcondition_verified","message","reason","recovery","help_text","element","stage","failed_step_index","wait","transport_state","execution_state","action_dispatch_state","retry_safe","diagnostics","mutation_blocked","payload_truncated","execution_success","original_state","dialog_available","next_call","scope","scope_note","ui_backend","native_capture","native_dialog_close","viewport","choice_reconcile_available","target_form","window_verified"))if(full.containsKey(key))out.put(key,full.get(key));
         out.put("operation_id",operation);out.put("details_tool","edt_test_client");out.put("details_action","result");
         Object results=full.get("results");var steps=new ArrayList<Map<String,Object>>();
         List<?> entries="batch".equals(request.get("action"))?(results instanceof List<?> list?list:List.of()):List.of(full);

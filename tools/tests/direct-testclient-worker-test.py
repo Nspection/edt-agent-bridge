@@ -101,6 +101,68 @@ class LargeFormProbe(module.Worker):
         self.screen = "Card" if guid == "open" else "Wrong" if self.wrong_dialog else "Contacts"
 
 
+class ChoiceWindowProbe(module.Worker):
+    def __init__(self):
+        super().__init__()
+        self.client = types.SimpleNamespace(close=lambda: None)
+        self.wire = types.SimpleNamespace()
+        self.guids = types.SimpleNamespace(GET_CHILD_OBJECTS="children")
+        self.active = ("source", "source-h", "Fixture.Source")
+        self.windows = ["source"]
+
+    def identity(self):
+        pass
+
+    def form(self):
+        key, handle, name = self.active
+        return {"key":key}, {"key":key+".form","handle":handle}, {"title":name,"form_name":name}
+
+    def collection(self, guid, parent=None):
+        assert parent is None
+        return [{"class":"SecondaryFrame","key":key} for key in self.windows]
+
+
+class ChoiceWindowContract(unittest.TestCase):
+    def pending(self, w):
+        w.current_operation_id = "original"
+        w.pending_choice = w.choice_context(("source","source-h"), "Fixture.Choice")
+        w.mutations_blocked = True
+
+    def reconcile(self,w,operation="original"):
+        return w.handle(dict(operation="choice_reconcile",blocking_operation_id=operation,wait_timeout_ms=0))
+
+    def test_original_ack_can_be_resolved_after_target_appears_without_a_tree_read(self):
+        w=ChoiceWindowProbe()
+        self.pending(w)
+        self.assertFalse(self.reconcile(w)["success"])
+        self.assertTrue(w.mutations_blocked)
+        w.windows.append("choice")
+        w.active=("choice","choice-h","Fixture.Choice")
+        bad=self.reconcile(w,"other")
+        self.assertFalse(bad["success"])
+        self.assertTrue(w.mutations_blocked)
+        result=self.reconcile(w)
+        self.assertTrue(result["success"])
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["scope"],"active_window")
+        self.assertFalse(w.mutations_blocked)
+        self.assertFalse(w.dispatched)
+
+    def test_preexisting_window_wrong_name_and_two_new_windows_cannot_resolve(self):
+        for prior,new,name in ((["old"],[],"Fixture.Choice"),
+                               ([],["old"],"Fixture.Unrelated"),
+                               ([],["old","another"],"Fixture.Choice")):
+            with self.subTest(prior=prior,new=new,name=name):
+                w=ChoiceWindowProbe()
+                w.windows.extend(prior)
+                self.pending(w)
+                w.windows.extend(new)
+                w.active=("old","choice-h",name)
+                result=self.reconcile(w)
+                self.assertFalse(result["success"])
+                self.assertTrue(result["conflicting_window"])
+                self.assertTrue(w.mutations_blocked)
+
 class LargeFormContract(unittest.TestCase):
     paths = [["Tabs", "Main", "ProbeField"], ["Tabs", "Main", "LaunchContacts"]]
 
@@ -109,6 +171,20 @@ class LargeFormContract(unittest.TestCase):
         return worker.handle(dict(operation="action", action=action, snapshot_id=observed["snapshot_id"],
                                   expected_window=window["title"], expected_form=window["form_name"],
                                   wait_timeout_ms=0, **args))
+
+    def test_large_target_read_limit_preserves_proven_open_and_client(self):
+        worker = LargeFormProbe()
+        start = worker.capture({"view": "windows"})
+        opened = self.run_action(worker, start, "open", navigation_link="e1cib/app/Fixture",
+                                 expect={"form": "Fixture.Card", "fields": {"ProbeField": "owned-value"}})
+        self.assertFalse(opened["success"])
+        self.assertTrue(opened["window_verified"])
+        self.assertTrue(opened["action_dispatched"])
+        self.assertFalse(opened["outcome_unknown"])
+        self.assertFalse(worker.mutations_blocked)
+        self.assertEqual(opened["state"],"postcondition_read_limited")
+        self.assertEqual(worker.capture({"view":"values","element_paths":[self.paths[0]],
+                                         "fields":["ProbeField"]})["values"], {"ProbeField":"owned-value"})
 
     def test_opens_large_card_and_verifies_exact_contacts_form_without_full_tree(self):
         worker = LargeFormProbe()
