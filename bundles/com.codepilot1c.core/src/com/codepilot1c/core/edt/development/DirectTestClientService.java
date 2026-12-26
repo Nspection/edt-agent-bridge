@@ -697,6 +697,11 @@ public final class DirectTestClientService {
                 }
                 if(!dialog&&Boolean.TRUE.equals(result.get("dialog_available")))result.put("next_call",Map.of("tool","edt.run","arguments",Map.of("op","edt_test_client","args",Map.of("action","dialog_inspect","client_id",id,"blocking_operation_id",operation))));
                 DirectClientTransport.describeRecovery(result,id);
+                if (Boolean.TRUE.equals(result.get("outcome_unknown")) && result.get("table") instanceof Map<?,?> table
+                        && table.containsKey("before_row_count")) {
+                    result.putIfAbsent("next_call", RuntimeConsentPolicy.call("edt_test_client",
+                            Map.of("action", "result", "client_id", id, "operation_id", operation)));
+                }
                 describeElementObservation(result,id,payload);
                 var primary=result;
                 java.util.concurrent.Callable<Map<String,Object>> optionalCapture="menu_open".equals(payload.get("action"))&&!Boolean.FALSE.equals(payload.get("capture"))&&Boolean.TRUE.equals(primary.get("success"))

@@ -28,7 +28,7 @@ public final class DirectClientTransport {
   }else attachTableMode(wire,null,resolver);
  }
  private static void attachTableMode(Map<String,Object> step,Object initialForm,SelectionMode resolver){
-  if(!"table_read".equals(step.get("action"))&&!"table_set".equals(step.get("action")))return;
+  if(!"table_read".equals(step.get("action"))&&!"table_set".equals(step.get("action"))&&!"table_add".equals(step.get("action")))return;
   if(!(step.getOrDefault("expected_form",initialForm) instanceof String form)||form.isBlank()
       ||!(step.get("table") instanceof String table))return;
   try{

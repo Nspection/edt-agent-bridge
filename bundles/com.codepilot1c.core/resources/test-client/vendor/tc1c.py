@@ -1187,6 +1187,13 @@ def decode_area_text(raw, area):
 
 
 
+def no_current_row(raw, method_guid):
+    """The exact empty GET_CURRENT_ROW result; an arbitrary undecodable row is not empty."""
+    start = _reply_status_offset(raw, method_guid)
+    end = result_end(raw)
+    return start is not None and end > start and raw[start:end] == b'\x81\x81\x81\xe0\x4b\x55\x20'
+
+
 def decode_rows(raw):
     """Ответ ПолучитьВыделенныеСтроки -> [{колонка: значение}] (по Соответствию на строку).
     Разбор ПО СТРУКТУРЕ: строку открывает c0 4b, внутри пары <колонка> eb 53 <значение>.

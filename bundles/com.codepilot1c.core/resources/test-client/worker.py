@@ -886,7 +886,9 @@ class Worker:
                 request = dict(request, _selection_mode=None)
             table_result = TableEngine(self, Rejected).run(request, None if batch else snapshot)
             if not table_result["success"]:
-                return dict(success=False,action=action,action_dispatched=self.dispatched,postcondition_verified=False,reason=table_result.get("reason","table_postcondition_failed"),table=table_result)
+                return dict(success=False, action=action, action_dispatched=self.dispatched,
+                            postcondition_verified=False, reason=table_result.get("reason", "table_postcondition_failed"),
+                            table=table_result, **{key:table_result[key] for key in ("stage", "message") if key in table_result})
             expect = request.get("expect", {})
             if action == "table_open":
                 self.stage = "table_open.postcondition"
@@ -1101,6 +1103,7 @@ class Worker:
             for index, step in enumerate(steps):
                 self.step_index = index
                 self.dispatched = False
+                self.table_add_evidence = None
                 self.identity()
                 result = self.act(step, batch=True, batch_snapshot=snapshot)
                 result["step_index"] = index
@@ -1123,6 +1126,7 @@ class Worker:
         self.stage = "preflight"
         self.window_ui_failure = None
         self.window_ui_pending_source = None
+        self.table_add_evidence = None
         self.current_operation_id = request.get("_operation_id")
         self.step_index = None
         previous_client = self.client
@@ -1227,7 +1231,14 @@ class Worker:
                       else "choice_list_unavailable" if getattr(error, "choice_list_unavailable", False)
                       else "element_snapshot_required" if isinstance(error, ElementSnapshotRequired)
                       else type(error).__name__)
+            evidence = self.table_add_evidence
+            table_failure = {}
+            if evidence is not None:
+                reason = evidence.get("reason", "table_add_outcome_unverified")
+                table_failure["table"] = dict(evidence, success=False, postcondition_verified=False,
+                                              reason=reason, stage=self.stage)
             return {"success": False, "outcome_unknown": unknown, "action_dispatched": any_action,
+                    **table_failure,
                     "execution_state": "not_proven" if unknown else "not_dispatched" if not any_action else "partial_completed",
                     "transport_state": "broken" if broken else "usable", "retry_safe": not any_action and not broken and not self.mutations_blocked,
                     "mutation_blocked": self.mutations_blocked,
