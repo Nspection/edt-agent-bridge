@@ -374,24 +374,39 @@ class Worker:
                 continue
             panel = panels[0]
             table_enabled = engine.flag(self.guids.CURRENT_ENABLE, table)
-            for button in self.collection(self.guids.GET_CHILD_OBJECTS, panel_key):
-                name = button.get("name")
-                if (button["class"] != "Button" or not name or not button.get("handle")
-                        or button["key"] != panel_key + ".Button[" + name + "]"):
-                    continue
-                if len(elements) + len(commands) >= 200:
-                    raise FormTraversalLimit("UI tree exceeds 200 elements; inspect the window or use exact element_paths")
-                button_enabled = engine.flag(self.guids.CURRENT_ENABLE, button)
-                enabled = (False if table_enabled is False or button_enabled is False
-                           else True if table_enabled is True and button_enabled is True else None)
-                commands.append(dict(button, table=table.get("name"),
-                    table_command_scope=(table["key"], table["handle"], panel_key, panel["handle"]),
-                    visible=engine.flag(self.guids.CURRENT_VISIBLE, button), enabled=enabled))
+            pending = [(panel_key, (), table_enabled)]
+            visited = set()
+            while pending:
+                parent, ancestors, enabled = pending.pop()
+                if parent in visited or len(visited) >= 100 or len(ancestors) > 10:
+                    raise FormTraversalLimit("Table command tree is cyclic or exceeds traversal limits")
+                visited.add(parent)
+                for item in self.collection(self.guids.GET_CHILD_OBJECTS, parent):
+                    name, kind = item.get("name"), item["class"]
+                    if (not name or not item.get("handle") or kind not in {"Group", "Button"}
+                            or item["key"] != f"{parent}.{kind}[{name}]"):
+                        continue
+                    if kind == "Group" and item.get("type") != "Popup":
+                        continue
+                    visible = engine.flag(self.guids.CURRENT_VISIBLE, item)
+                    own = engine.flag(self.guids.CURRENT_ENABLE, item)
+                    available = (False if enabled is False or own is False
+                                 else True if enabled is True and own is True else None)
+                    if kind == "Group":
+                        if visible is True:
+                            chain = ancestors + ((item["key"], item["handle"]),)
+                            pending.append((item["key"], chain, available))
+                        continue
+                    if len(elements) + len(commands) >= 200:
+                        raise FormTraversalLimit("UI tree exceeds 200 elements; inspect the window or use exact element_paths")
+                    commands.append(dict(item, table=table.get("name"), popup_scope=ancestors,
+                        table_command_scope=(table["key"], table["handle"], panel_key, panel["handle"]),
+                        visible=visible, enabled=available))
         return commands
 
     @staticmethod
     def command_identity(item):
-        return tuple(item.get(key) for key in ("key", "handle", "table_command_scope"))
+        return tuple(item.get(key) for key in ("key", "handle", "table_command_scope", "popup_scope"))
 
     def command_scope(self, form):
         elements = self.elements(form)

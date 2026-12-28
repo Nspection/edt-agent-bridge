@@ -732,6 +732,35 @@ class TableCommandContract(unittest.TestCase):
         return w.handle(dict(operation="action", action="command", element=target,
                       expected_form=w.form_name, expected_window="Card", snapshot_id=observed["snapshot_id"]))
 
+    def test_popup_commands_follow_their_table_and_live_parent(self):
+        w = TableCommandProbe()
+        panel = w.tables["Tools"]["key"] + ".CommandPanel"
+        popup = dict(w.object(panel, "Group", "Templates"), type="Popup")
+        nested = dict(w.object(popup["key"], "Group", "More"), type="Popup")
+        original = w.collection
+
+        def children(guid, key):
+            if key == panel:
+                return original(guid, key) + [popup]
+            if key == popup["key"]:
+                return [nested, w.object(key, "Button", "Template1")]
+            if key == nested["key"]:
+                return [w.object(key, "Button", "Template2"), w.object(panel, "Button", "Foreign")]
+            return original(guid, key)
+
+        w.collection = children
+        state = w.capture({"view":"elements"})
+        found = {item["name"]:item for item in state["elements"]}
+        self.assertIn("Template1", found)
+        self.assertNotIn("Foreign", found)
+        self.assertEqual(found["Template2"]["table"], "Tools")
+        self.assertTrue(self.click(w, state, "Template1")["action_dispatched"])
+        w.disabled.add("More")
+        self.assertFalse(self.click(w, state, "Template2")["action_dispatched"])
+        w.disabled.clear()
+        popup["handle"] = "replacement"
+        self.assertFalse(self.click(w, state, "Template1")["action_dispatched"])
+
     def test_reads_visible_table_own_panel_not_columns_or_rows(self):
         w = TableCommandProbe()
         window = w.capture({"view":"windows"})
