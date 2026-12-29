@@ -25,14 +25,19 @@ public class McpHostManager {
     }
 
     /**
-     * Starts or adopts the shared MCP host for one explicit application invocation.
-     *
-     * <p>The returned lease is the only application-scoped stop boundary. Closing it stops the
-     * server only if it is still the same server that this invocation started or adopted; it
-     * cannot stop a replacement server or call the manager-wide shutdown.</p>
+     * Starts a loopback HTTP host for one explicit application invocation.
+     * Closing the lease cannot stop a replacement server or call manager-wide shutdown.
      */
-    public synchronized ApplicationHostLease startForApplication() {
-        return new ApplicationHostLease(this, startIfEnabledLocked(true));
+    public synchronized ApplicationHostLease startForApplication(int port) {
+        if (server != null) {
+            throw new IllegalStateException("This process already owns an MCP host"); //$NON-NLS-1$
+        }
+        McpHostConfig config = McpHostConfigStore.getInstance().load();
+        config.setEnabled(true);
+        config.setHttpEnabled(true);
+        config.setBindAddress("127.0.0.1"); //$NON-NLS-1$
+        config.setPort(port);
+        return new ApplicationHostLease(this, startLocked(config));
     }
 
     public synchronized void restart() {
@@ -56,16 +61,10 @@ public class McpHostManager {
     }
 
     private IMcpHostServer startIfEnabledLocked() {
-        return startIfEnabledLocked(false);
+        return startLocked(McpHostConfigStore.getInstance().load());
     }
 
-    private IMcpHostServer startIfEnabledLocked(boolean forceEnabled) {
-        McpHostConfig cfg = McpHostConfigStore.getInstance().load();
-        if (forceEnabled) {
-            // An explicit -application launch is an opt-in request for this host. Keep the
-            // object in memory and do not write the user's GUI preference back to storage.
-            cfg.setEnabled(true);
-        }
+    private IMcpHostServer startLocked(McpHostConfig cfg) {
         if (!cfg.isEnabled()) {
             LOG.info("MCP host is disabled by preference"); //$NON-NLS-1$
             return null;

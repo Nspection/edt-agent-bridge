@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <plugin>
 
+    <extension point="org.eclipse.core.runtime.applications" id="headless">
+        <application cardinality="singleton-global" thread="main" visible="true">
+            <run class="com.codepilot1c.core.internal.HeadlessApplication" />
+        </application>
+    </extension>
+
     <extension-point id="toolProvider" name="%extensionPoint.toolProvider.name" schema="schema/toolProvider.exsd" />
 
 

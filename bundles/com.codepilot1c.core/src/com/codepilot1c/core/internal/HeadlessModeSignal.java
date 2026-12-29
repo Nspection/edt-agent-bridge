@@ -39,6 +39,11 @@ public final class HeadlessModeSignal {
         return signal;
     }
 
+    public static boolean isActive() {
+        return Boolean.getBoolean(HEADLESS_PROPERTY)
+                || APPLICATION_ID.equals(System.getProperty(ECLIPSE_APPLICATION_PROPERTY));
+    }
+
     /** Restores the process properties that were present before activation. */
     public synchronized void restore() {
         if (restored) {
