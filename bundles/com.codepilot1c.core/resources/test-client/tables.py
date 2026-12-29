@@ -17,8 +17,9 @@ class TableEngine:
     MAX_COLUMN_NODES = 1024
     MAX_COLUMNS = 512
 
-    def __init__(self, worker, rejected):
+    def __init__(self, worker, rejected, scoped_guard=None):
         self.w, self.Rejected = worker, rejected
+        self.scoped_guard = scoped_guard
 
     def flag(self, guid, item):
         return self.w.wire.decode_bool(self.w.send(guid, item["key"], middle=b"\xe1", handle=item["handle"]))
@@ -27,6 +28,8 @@ class TableEngine:
         window, form, public = self.w.form()
         if (window["key"], (form or {}).get("handle")) != signature:
             raise self.Rejected("Active form changed during table operation")
+        if self.scoped_guard is not None:
+            self.scoped_guard(form)
 
     def resolve(self, name, snapshot=None, observed=None):
         if observed is None:
@@ -39,9 +42,11 @@ class TableEngine:
             prior = self.w.one(snapshot["elements"], name, {"Table"})
             if (prior["key"], prior["handle"]) != (table["key"], table["handle"]):
                 raise self.Rejected("Table changed since observation")
+        signature = (window["key"], (form or {}).get("handle"))
+        if self.scoped_guard is not None:
+            self.guard(signature)
         if self.flag(self.w.guids.CURRENT_VISIBLE, table) is not True:
             raise self.Rejected("Table is hidden or visibility is unknown")
-        signature = (window["key"], (form or {}).get("handle"))
         columns, pending, visited = [], deque([(table["key"], 0)]), set()
         count = 0
         while pending:
@@ -183,14 +188,14 @@ class TableEngine:
         self.navigate(table, guid)
         return self.current(table, strict_empty=True)
 
-    def verified_empty(self, table, signature):
+    def verified_empty(self, table, signature, *, cursor_only=False):
         if self.flag(self.w.guids.CURRENT_ENABLE, table) is not True:
             return False
         for guid in (self.w.guids.GOTO_FIRST_ROW, self.w.guids.GOTO_LAST_ROW):
             if self.cursor_row(table, guid, signature) is not None:
                 return False
         self.guard(signature)
-        return not self.selection(table)
+        return cursor_only or not self.selection(table)
 
     def prefix_to_current(self, table, signature, original, deadline):
         """Recover the ordinal of the original row, including repeated nonadjacent descriptors."""
@@ -211,7 +216,7 @@ class TableEngine:
     def walk_rows(self, table, signature, deadline, *, cursor_only=False, stop_after=None):
         first = self.cursor_row(table, self.w.guids.GOTO_FIRST_ROW, signature)
         if first is None:
-            if not cursor_only and self.verified_empty(table, signature):
+            if self.verified_empty(table, signature, cursor_only=cursor_only):
                 return [], None
             return [], "table_row_boundary_unverified"
         rows = [first]
@@ -244,8 +249,8 @@ class TableEngine:
     def restore_single_cursor(self, table, signature, prefix, original, selected):
         if original is None:
             if selected is None:
-                # Navigation can establish a cursor, but cannot restore an absent cursor.
-                return False, None
+                self.guard(signature)
+                return self.current(table, strict_empty=True) is None, None
             if self.current(table, strict_empty=True) is not None or self.selection(table):
                 self.guard(signature)
                 self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
@@ -256,6 +261,9 @@ class TableEngine:
                 for expected in prefix[1:]:
                     if self.cursor_row(table, self.w.guids.GOTO_NEXT_ROW, signature) != expected:
                         return False, False
+            elif selected is None:
+                # Native exact search can change selection. The cursor mode never uses it.
+                return False, None
             else:
                 # Adjacent equal rows can hide the ordinal of a different original row.
                 # Restore it only if native exact search proves a unique matching descriptor.
@@ -300,7 +308,8 @@ class TableEngine:
         rows, reason = self.walk_rows(table, signature, scan_deadline, cursor_only=cursor_only, stop_after=stop_after)
         if not prefix and reason is None and rows.count(original) == 1:
             prefix = rows[:rows.index(original)+1]
-        if prefix and rows[:len(prefix)] != prefix[:len(rows)] and reason in (None, "requested_slice"):
+        if prefix and ((reason is None and rows[:len(prefix)] != prefix)
+                       or (reason == "requested_slice" and rows[:len(prefix)] != prefix[:len(rows)])):
             reason = "table_row_boundary_unverified"
         try:
             current_restored, selection_restored = self.restore_single_cursor(
@@ -310,7 +319,7 @@ class TableEngine:
         self.guard(signature)
         return rows, reason, {
             "selection_changed": None if cursor_only else not selection_restored,
-            "selection_restored": selection_restored,
+            "selection_restored": None if cursor_only else selection_restored,
             "current_row_restored": current_restored,
             "had_current_row": original is not None,
         }
@@ -512,7 +521,8 @@ class TableEngine:
             self.guard(signature)
             return dict(result, success=False, postcondition_verified=False, data_changed=False,
                         reason="table_rows_unavailable", stage="table_read.rows",
-                        complete=False, row_count=None, selection_changed=self.w.dispatched,
+                        complete=False, row_count=None,
+                        selection_changed=None if request.get("read_mode") == "cursor" else self.w.dispatched,
                         message=str(error) + ". Observe the active table and supply exact expected_form on an EQUAL project.")
         match = request.get("row_match", {})
         projected = (self.project(row, columns) for row in native_rows)

@@ -357,12 +357,26 @@ class Worker:
         # Tab selection needs the Pages owner and any outer pages for verification.
         return chain if request["action"] == "tab" else [item]
 
+    def scoped_table_guard(self, selection):
+        path, prior = selection
+
+        def verify(form):
+            _, chain = self.scoped_paths(form, [path])[path[-1]]
+            if self.path_identity(chain) != self.path_identity(prior):
+                raise Rejected("Exact table path or live identity changed during table operation")
+            engine = ControlEngine(self, Rejected)
+            if not engine.on_active_page(chain[-1], {item["key"]: item for item in chain}):
+                raise Rejected("Table belongs to an inactive page; activate its page first")
+
+        return verify
+
     def table_commands(self, elements):
         """Table command panels are derived objects, outside the ordinary children."""
         engine = ControlEngine(self, Rejected)
         commands = []
         by_key = {item["key"]: item for item in elements}
         selected_pages = {}
+        inspected = 0
         for table in elements:
             if (table["class"] != "Table" or not table.get("handle")
                     or engine.flag(self.guids.CURRENT_VISIBLE, table) is not True):
@@ -387,7 +401,11 @@ class Worker:
                 if parent in visited or len(visited) >= 100 or len(ancestors) > 10:
                     raise FormTraversalLimit("Table command tree is cyclic or exceeds traversal limits")
                 visited.add(parent)
-                for item in self.collection(self.guids.GET_CHILD_OBJECTS, parent):
+                children = self.collection(self.guids.GET_CHILD_OBJECTS, parent)
+                inspected += len(children)
+                if inspected > 2048:
+                    raise FormTraversalLimit("Table panels exceed 2048 child descriptors")
+                for item in children:
                     name, kind = item.get("name"), item["class"]
                     if (not name or not item.get("handle") or kind not in {"Group", "Button"}
                             or item["key"] != f"{parent}.{kind}[{name}]"):
@@ -521,7 +539,10 @@ class Worker:
                 elements, tree_limit = [], str(error)
         else:
             elements = []
-        table = TableEngine(self, Rejected).describe(request, (window, form, elements)) if view == "table" else None
+        table = None
+        if view == "table":
+            scoped_guard = self.scoped_table_guard(scoped[request["table"]]) if scoped is not None else None
+            table = TableEngine(self, Rejected, scoped_guard).describe(request, (window, form, elements))
         values = {} if tree_limit else {name: self.value(self.one(elements, name, {"EditField"})) for name in names}
         # Recheck active form after traversal, not just the caption.
         again_window, again_form, again_public = self.form()
@@ -911,11 +932,12 @@ class Worker:
             # A preceding batch step can navigate away from the initial form.
             if "_selection_form" in request and request["_selection_form"] != public.get("form_name"):
                 request = dict(request, _selection_mode=None)
-            engine = TableEngine(self, Rejected)
             if scoped_elements is not None:
-                table_result = engine.run(request, snapshot, observed=(window, form, scoped_elements))
+                scoped_guard = self.scoped_table_guard(snapshot["scoped_paths"][request["table"]])
+                table_result = TableEngine(self, Rejected, scoped_guard).run(
+                    request, snapshot, observed=(window, form, scoped_elements))
             else:
-                table_result = engine.run(request, None if batch else snapshot)
+                table_result = TableEngine(self, Rejected).run(request, None if batch else snapshot)
             if not table_result["success"]:
                 return dict(success=False, action=action, action_dispatched=self.dispatched,
                             postcondition_verified=False, reason=table_result.get("reason", "table_postcondition_failed"),

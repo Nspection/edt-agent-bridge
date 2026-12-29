@@ -107,6 +107,7 @@ import com._1c.g5.v8.dt.form.model.Visible;
 import com._1c.g5.v8.dt.mcore.Command;
 import com._1c.g5.v8.dt.mcore.CommandGroup;
 import com._1c.g5.v8.dt.form.service.item.FormNewItemDescriptor;
+import com._1c.g5.v8.dt.form.service.datasourceinfo.IDataSourceInfoAssociationService;
 import com._1c.g5.v8.dt.form.service.item.IFormItemManagementService;
 import com._1c.g5.v8.dt.form.service.item.IFormItemTypeInformationService;
 import com._1c.g5.v8.dt.mcore.DateQualifiers;
@@ -3056,12 +3057,13 @@ public class EdtMetadataService {
 
     // EDT cannot infer a widget from a fixed row. Create an unbound input and
     // bind it in the same transaction, as for set_item on an existing field.
-    private DataPath indexedFieldPath(Form form, Object value) {
+    DataPath indexedFieldPath(Form form, Object value) {
         if (value == null) return null;
         String path = value instanceof String raw ? raw.trim()
                 : String.join(".", toDataPathSegments(value, "data_path"));
         if (!path.contains("[") && !path.contains("]")) return null;
-        String[] parts = path.split("\\.", -1);
+        String[] segments = path.split("\\.", -1);
+        String[] parts = segments.clone();
         for (int i = 0; i < parts.length; i++) {
             int bracket = parts[i].indexOf('[');
             String name = bracket < 0 ? parts[i] : parts[i].substring(0, bracket);
@@ -3070,18 +3072,29 @@ public class EdtMetadataService {
                 throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,
                         "Expected an indexed path such as Rows[0].Amount: " + path, false);
             }
+            if (bracket >= 0) {
+                try {
+                    Integer.parseInt(parts[i], bracket + 1, parts[i].length() - 1, 10);
+                } catch (NumberFormatException overflow) {
+                    throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,
+                            "Row index exceeds EDT's integer range: " + path, false);
+                }
+            }
             parts[i] = name;
         }
         if (form != null) {
             FormAttribute attribute = resolveRequiredFormAttribute(form, Map.of("name", parts[0]));
             String column = parts[1];
-            if (!attribute.getColumns().isEmpty() && attribute.getColumns().stream()
-                    .noneMatch(c -> column.equalsIgnoreCase(c.getName()))) {
+            boolean indexedRoot = segments[0].endsWith("]");
+            if (indexedRoot && attribute.getColumns().stream().noneMatch(c -> column.equalsIgnoreCase(c.getName()))) {
                 throw new MetadataOperationException(MetadataOperationCode.METADATA_NOT_FOUND,
                         "Form column not found: " + column, false);
             }
+            if (!indexedRoot || parts.length > 2) {
+                requireResolvedBinding(form, toDataPath(List.of(parts), "data_path"), path);
+            }
         }
-        return toDataPath(List.of(path), "data_path");
+        return toDataPath(List.of(segments), "data_path");
     }
 
     private FormField addFieldItem(
@@ -3822,10 +3835,29 @@ public class EdtMetadataService {
                 throw new MetadataOperationException(MetadataOperationCode.METADATA_NOT_FOUND,
                         "Form attribute not found: " + root, false);
             }
-            owner.eSet(feature, toDataPath(List.of(path), "titleDataPath"));
+            DataPath dataPath = toDataPath(path, "titleDataPath");
+            if (form != null && dataPath.getSegments().size() > 1) {
+                requireResolvedBinding(form, dataPath, path);
+            }
+            owner.eSet(feature, dataPath);
             return true;
         }
         return false;
+    }
+
+    private void requireResolvedBinding(Form form, DataPath dataPath, String requestedPath) {
+        try {
+            Object injector = resolveFormInjector(requireBundle(FORM_BUNDLE_ID));
+            var sources = (IDataSourceInfoAssociationService) resolveInjectorService(
+                    injector, IDataSourceInfoAssociationService.class);
+            if (!sources.isPathResolved(form, dataPath)) {
+                throw new MetadataOperationException(MetadataOperationCode.METADATA_NOT_FOUND,
+                        "Form binding path not found: " + requestedPath, false);
+            }
+        } catch (ReflectiveOperationException error) {
+            throw new MetadataOperationException(MetadataOperationCode.EDT_SERVICE_UNAVAILABLE,
+                    "Native EDT form data path resolution is unavailable", false, error);
+        }
     }
 
     private void clearFormProperty(EObject target, String key) {

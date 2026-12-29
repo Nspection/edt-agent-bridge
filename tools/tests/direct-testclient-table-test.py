@@ -105,6 +105,26 @@ class Tables(unittest.TestCase):
   self.assertEqual(w.index,0)
   self.assertNotIn("GET_SELECTED_ROWS",w.rpcs)
 
+ def test_cursor_empty_uses_no_selection_rpc_and_verifies_absent_cursor(self):
+  w=Fake()
+  out=self.engine(w).run(request("table_read",columns=["Key"],read_mode="cursor",expect_count=0))
+  self.assertTrue(out["postcondition_verified"],out)
+  self.assertTrue(out["complete"])
+  self.assertEqual(out["row_count"],0)
+  self.assertTrue(out["current_row_restored"])
+  self.assertIsNone(out["selection_restored"])
+  self.assertNotIn("GET_SELECTED_ROWS",w.rpcs)
+
+ def test_cursor_read_does_not_fall_back_to_selection_when_ordinal_unproven(self):
+  w=Fake([{"Key":key} for key in "AABC"])
+  for row in w.rows:row.pop("N")
+  w.index=2
+  out=self.engine(w).run(request("table_read",columns=["Key"],read_mode="cursor",max_rows=1))
+  self.assertFalse(out["success"],out)
+  self.assertFalse(out["current_row_restored"])
+  self.assertIsNone(out["selection_restored"])
+  self.assertNotIn("GOTO_ROW",w.rpcs)
+
  def test_exact_path_table_read_on_deep_form_rechecks_identity(self):
   w=Fake([{"Key":"A"},{"Key":"B"}])
   w.table.update(key="form.Lines")
@@ -121,6 +141,32 @@ class Tables(unittest.TestCase):
   w.rpcs.clear()
   with self.assertRaises(worker.Rejected):w.act(action)
   self.assertNotIn("GOTO_FIRST_ROW",w.rpcs)
+
+ def test_scoped_table_rejects_page_change_during_cursor_traversal(self):
+  w=Fake([{"Key":key} for key in "ABC"])
+  w.table.update(key="form.Pages.Active.Lines")
+  pages={"name":"Pages","key":"form.Pages","class":"Group","type":"Pages","handle":"pages-h"}
+  page={"name":"Active","key":"form.Pages.Active","class":"Group","type":"Page","handle":"page-h"}
+  other=dict(page, name="Other", key="form.Pages.Other", handle="other-h")
+  active=page
+  w.guids.GET_CURRENT_PAGE="GET_CURRENT_PAGE"
+  w.wire.decode_collection=lambda raw,key:raw
+  w.form=lambda: ({"key":"window"},{"key":"form","handle":"form-h"},{"title":"Card","form_name":"Document.Card"})
+  w.collection=lambda guid,key: {"form":[pages],pages["key"]:[page,other],page["key"]:[w.table],w.table["key"]:w.cols}[key]
+  send=w.send
+  def change_page(guid,*args,**kwargs):
+   nonlocal active
+   if guid=="GET_CURRENT_PAGE":return [active]
+   result=send(guid,*args,**kwargs)
+   if guid=="GOTO_FIRST_ROW":active=other
+   return result
+  w.send=change_page
+  observed={"view":"table","element_paths":[["Pages","Active","Lines"]],"table":"Lines","columns":["Key"]}
+  obs=w.capture(observed)
+  req=request("table_read",columns=["Key"],read_mode="cursor",expect_count=3,
+              snapshot_id=obs["snapshot_id"],expected_window="Card",expected_form="Document.Card")
+  with self.assertRaisesRegex(worker.Rejected,"inactive page"):w.act(req)
+  with self.assertRaisesRegex(worker.Rejected,"inactive page"):w.capture(observed)
 
  def test_cursor_starts_on_unfocused_table_without_claiming_restore(self):
   w=Fake([{"Key":"A"},{"Key":"B"}])

@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import java.util.List;
 import java.util.Map;
 import org.junit.Test;
+import com._1c.g5.v8.dt.form.model.FormFactory;
 
 public class FormBindingTest {
     private final EdtMetadataService service = new EdtMetadataService();
@@ -19,9 +20,28 @@ public class FormBindingTest {
         validateField("Характеристики[123].Объем");
         validateField("Объект.Дата");
         for (String path : List.of("Строки[-1].Поле", "Строки[0]", "Строки[].Поле",
-                "Строки[1].", "Строки[1]..Поле", "Строки[1.5].Поле")) {
+                "Строки[1].", "Строки[1]..Поле", "Строки[1.5].Поле", "Строки[2147483648].Поле")) {
             assertThrows(path, MetadataOperationException.class, () -> validateField(path));
         }
+    }
+
+    @Test public void indexedFieldsUseSeparateNativeSegmentsAndRequireADeclaredColumn() {
+        var factory = FormFactory.eINSTANCE;
+        var form = factory.createForm();
+        var rows = factory.createFormAttribute();
+        rows.setName("Rows");
+        var amount = factory.createFormAttributeColumn();
+        amount.setName("Amount");
+        rows.getColumns().add(amount);
+        form.getAttributes().add(rows);
+        var scalar = factory.createFormAttribute();
+        scalar.setName("Scalar");
+        form.getAttributes().add(scalar);
+
+        assertEquals(List.of("Rows[0]", "Amount"),
+                service.indexedFieldPath(form, "Rows[0].Amount").getSegments());
+        assertThrows(MetadataOperationException.class, () -> service.indexedFieldPath(form, "Rows[0].Unknown"));
+        assertThrows(MetadataOperationException.class, () -> service.indexedFieldPath(form, "Scalar[0].Unknown"));
     }
 
     @Test public void pageCounterAndDividerSupportTypedReferences() {
