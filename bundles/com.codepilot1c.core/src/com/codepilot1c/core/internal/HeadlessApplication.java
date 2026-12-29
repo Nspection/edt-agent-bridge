@@ -3,6 +3,7 @@ package com.codepilot1c.core.internal;
 
 import java.io.IOException;
 import java.net.BindException;
+import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -15,6 +16,7 @@ import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.Platform;
+import org.eclipse.core.runtime.URIUtil;
 import org.eclipse.equinox.app.IApplication;
 import org.eclipse.equinox.app.IApplicationContext;
 import org.eclipse.osgi.service.datalocation.Location;
@@ -184,11 +186,19 @@ public final class HeadlessApplication implements IApplication {
     }
 
     private static Path locationPath(Location location) throws IOException {
-        if (location == null || !location.isSet() || !"file".equals(location.getURL().getProtocol())) {
+        if (location == null || !location.isSet()) {
+            throw new StartupFailure("invalid_equinox_location");
+        }
+        return equinoxFilePath(location.getURL());
+    }
+
+    static Path equinoxFilePath(URL location) throws IOException {
+        if (location == null || !"file".equals(location.getProtocol())) {
             throw new StartupFailure("invalid_equinox_location");
         }
         try {
-            return Path.of(location.getURL().toURI()).toFile().getCanonicalFile().toPath();
+            // Equinox file locations use literal path text, including spaces and percent signs.
+            return Path.of(URIUtil.toURI(location)).toFile().getCanonicalFile().toPath();
         } catch (java.net.URISyntaxException e) {
             throw new StartupFailure("invalid_equinox_location");
         }

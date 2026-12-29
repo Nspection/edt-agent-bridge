@@ -6,6 +6,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.net.BindException;
+import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -53,6 +54,23 @@ public class HeadlessApplicationTest {
         assertThrows(RuntimeException.class, () -> HeadlessApplication.validateArguments(
                 new String[] {"--port", "52421", "--control-dir", "isolated",
                         "--configuration-dir", "config", "--token", "unexpected"}));
+    }
+
+    @Test
+    public void equinoxLocationKeepsSpacesCyrillicAndLiteralPercentEscapesDistinct() throws Exception {
+        Path parent = folder.newFolder().toPath().toRealPath();
+        URL rawParent = new URL("file", "", parent.toUri().getPath());
+        Path workspace = Files.createDirectory(parent.resolve("Пустая область"));
+        Path literalPercent = Files.createDirectory(parent.resolve("Пустая%20область"));
+        Path literalUtf8Escapes = Files.createDirectory(parent.resolve("%D0%AF%20x"));
+        Files.createDirectory(parent.resolve("Я x"));
+
+        assertEquals(workspace,
+                HeadlessApplication.equinoxFilePath(new URL(rawParent, "Пустая область")));
+        assertEquals(literalPercent,
+                HeadlessApplication.equinoxFilePath(new URL(rawParent, "Пустая%20область")));
+        assertEquals(literalUtf8Escapes,
+                HeadlessApplication.equinoxFilePath(new URL(rawParent, "%D0%AF%20x")));
     }
 
     @Test
