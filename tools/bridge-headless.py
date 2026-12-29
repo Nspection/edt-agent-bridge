@@ -82,6 +82,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def failure(control, pid, fallback):
+    file = control / "error"
+    if file.exists():
+        receipt = json.loads(file.read_text(encoding="utf8"))
+        reason = receipt.get("reason")
+        if receipt.get("pid") == pid and isinstance(reason, str) and reason.replace("_", "").isalnum():
+            return reason
+    return fallback
+
+
 def run(args):
     home, workspace = args.edt_home.resolve(), args.workspace.resolve()
     token = os.environ.get("CODEPILOT_MCP_BEARER_TOKEN", "").strip()
@@ -113,11 +123,7 @@ def run(args):
         try:
             while not (control / "ready").exists():
                 if proc.poll() is not None:
-                    error = control / "error"
-                    reason = json.loads(error.read_text(encoding="utf8"))["reason"] if error.exists() else "application_start_failed"
-                    if not isinstance(reason, str) or not reason.replace("_", "").isalnum():
-                        reason = "application_start_failed"
-                    raise RuntimeError(reason)
+                    raise RuntimeError(failure(control, proc.pid, "application_start_failed"))
                 if time.monotonic() >= deadline:
                     raise RuntimeError("startup_timeout")
                 time.sleep(0.1)
@@ -131,7 +137,6 @@ def run(args):
             print(json.dumps(dict(ready, version=version, stop=str(control / "stop"))), flush=True)
             while proc.poll() is None:
                 time.sleep(0.2)
-            return proc.returncode
         except KeyboardInterrupt:
             pass
         finally:
@@ -143,6 +148,8 @@ def run(args):
                     proc.kill()
                     proc.wait()
                     raise RuntimeError("shutdown_timeout")
+        if proc.returncode:
+            raise RuntimeError(failure(control, proc.pid, "application_exit_failed"))
         return proc.returncode
 
 
