@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -92,6 +93,28 @@ def failure(control, pid, fallback):
     return fallback
 
 
+def preflight(workspace, port):
+    # Eclipse may load workspace plug-ins before IApplication.start(). Avoid opening
+    # an already locked workspace in that interval. Equinox still owns the final lock.
+    if os.name == "nt":
+        import msvcrt
+
+        lock = workspace / ".metadata" / ".lock"
+        try:
+            with lock.open("r+b") as stream:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise RuntimeError("workspace_busy") from exc
+    try:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", port))
+    except OSError as exc:
+        raise RuntimeError("port_unavailable") from exc
+
+
 def run(args):
     home, workspace = args.edt_home.resolve(), args.workspace.resolve()
     token = os.environ.get("CODEPILOT_MCP_BEARER_TOKEN", "").strip()
@@ -104,6 +127,7 @@ def run(args):
     root = args.state_root.resolve()
     if root == workspace or workspace in root.parents or root == home or home in root.parents:
         raise RuntimeError("Choose a state root outside the workspace and EDT installation")
+    preflight(workspace, args.port)
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="bridge-", dir=root, ignore_cleanup_errors=True) as tmp:
         state = Path(tmp)
