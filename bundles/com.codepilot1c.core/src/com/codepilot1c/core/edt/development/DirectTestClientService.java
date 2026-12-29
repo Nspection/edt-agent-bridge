@@ -871,7 +871,7 @@ public final class DirectTestClientService {
     }
 
     private static final Set<String> TABLE_ACTIONS=Set.of("table_read","table_select","table_add","table_set","table_open");
-    private static final Set<String> TABLE_FIELDS=Set.of("table","columns","row_match","cells","max_rows","offset","expect_count","expect_rows","target_form");
+    private static final Set<String> TABLE_FIELDS=Set.of("table","read_mode","columns","row_match","cells","max_rows","offset","expect_count","expect_rows","target_form");
     private static void textMap(Object value,String name){
         if(!(value instanceof Map<?,?> map)||map.isEmpty()||map.size()>8||map.entrySet().stream().anyMatch(e->!(e.getKey() instanceof String key)||key.isBlank()||key.length()>128||!(e.getValue() instanceof String text)||text.length()>4096))throw new IllegalArgumentException(name+" requires 1..8 named text values");
     }
@@ -883,6 +883,8 @@ public final class DirectTestClientService {
         if(!(value instanceof List<?> cols)||cols.isEmpty()||cols.size()>8||new HashSet<>(cols).size()!=cols.size()||cols.stream().anyMatch(v->!(v instanceof String name)||name.isBlank()||name.length()>128))throw new IllegalArgumentException("columns requires 1..8 unique element names");
     }
     private static void validateTable(Map<String,Object> args,String action){
+        if(args.containsKey("read_mode") && (!"table_read".equals(action) || !"cursor".equals(args.get("read_mode"))))
+            throw new IllegalArgumentException("read_mode=cursor requires table_read");
         String table=required(args,"table");if(table.length()>128)throw new IllegalArgumentException("Table name exceeds limit");
         if(action.equals("table_open")){
             String source=required(args,"expected_form"),target=required(args,"target_form");
@@ -910,8 +912,8 @@ public final class DirectTestClientService {
     }
     static void validateObservationPaths(Map<String,Object> args) {
         Object view = args.getOrDefault("view", "elements");
-        if (!("elements".equals(view) || "values".equals(view)) || args.containsKey("snapshot_id"))
-            throw new IllegalArgumentException("element_paths requires a live view=elements or view=values");
+        if (!("elements".equals(view) || "values".equals(view) || "table".equals(view)) || args.containsKey("snapshot_id"))
+            throw new IllegalArgumentException("element_paths requires a live view=elements, values or table");
         if (!(args.get("element_paths") instanceof List<?> paths) || paths.isEmpty() || paths.size() > 16)
             throw new IllegalArgumentException("element_paths requires 1..16 exact paths");
         var terminals = new HashSet<>();
@@ -922,6 +924,8 @@ public final class DirectTestClientService {
             if (!terminals.add(path.get(path.size() - 1)))
                 throw new IllegalArgumentException("element_paths requires distinct terminal names");
         }
+        if ("table".equals(view) && (paths.size() != 1 || !terminals.contains(args.get("table"))))
+            throw new IllegalArgumentException("Table observation requires one exact path to the requested table");
         if (args.containsKey("fields") && (!(args.get("fields") instanceof List<?> fields) || !terminals.containsAll(fields)))
             throw new IllegalArgumentException("Each requested field requires an exact element path");
     }

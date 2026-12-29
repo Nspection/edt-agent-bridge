@@ -42,7 +42,7 @@ class LargeFormProbe(module.Worker):
         self.client = types.SimpleNamespace()
         self.guids = types.SimpleNamespace(GET_CHILD_OBJECTS="children", EXECUTE_COMMAND="open",
                 CLICK="click", CURRENT_VISIBLE="visible", CURRENT_ENABLE="enabled",
-                GET_CURRENT_PAGE="current_page")
+                GET_CURRENT_PAGE="current_page", ACTIVATE="activate")
         self.wire = types.SimpleNamespace(mk_command=lambda x: x, decode_bool=lambda x: x,
                 decode_collection=lambda value, parent: value)
         self.screen = "Start"
@@ -98,6 +98,9 @@ class LargeFormProbe(module.Worker):
     def mutate(self, guid, key, middle=b"", handle=None):
         self.dispatched = True
         self.effects.append((guid, key, handle))
+        if guid == "activate":
+            self.active_page = handle == "Main"
+            return
         self.screen = "Card" if guid == "open" else "Wrong" if self.wrong_dialog else "Contacts"
 
 
@@ -305,12 +308,56 @@ class LargeFormContract(unittest.TestCase):
         self.assertIn("inactive page", failed["message"])
         self.assertEqual(worker.effects, [])
 
+    def test_scoped_tab_switches_and_verifies_without_scanning_large_form(self):
+        w = LargeFormProbe()
+        w.screen = "Card"
+        for changed in (True, False):
+            snapshot = w.capture({"view": "elements", "element_paths": [["Tabs", "Other"]]})
+            result = self.run_action(w, snapshot, "tab", element="Other")
+            self.assertTrue(result["success"], result)
+            self.assertTrue(result["postcondition_verified"])
+            self.assertEqual(result["control"]["changed"], changed)
+        self.assertEqual([effect[2] for effect in w.effects], ["Other"])
+
+    def test_scoped_tab_checks_outer_page_and_rejects_replaced_owner(self):
+        w = LargeFormProbe()
+        w.screen = "Card"
+        original = w.collection
+        owner = w.item("Inner", "Group", "Pages")
+        target = w.item("Details", "Group", "Page")
+        def children(guid, parent, middle=None):
+            if parent.endswith("[Main]"):
+                return [owner]
+            if parent == owner["key"]:
+                return [target]
+            return original(guid, parent, middle)
+        with patch.object(w, "collection", side_effect=children):
+            selected = w.capture({"view": "elements", "element_paths": [["Tabs", "Main", "Inner", "Details"]]})
+            w.active_page = False
+            denied = self.run_action(w, selected, "tab", element="Details")
+            self.assertIn("inactive page", denied["message"])
+            w.active_page = True
+            owner["handle"] = "replacement"
+            denied = self.run_action(w, selected, "tab", element="Details")
+            self.assertIn("identity changed", denied["message"])
+            self.assertEqual(w.effects, [])
+
+    def test_scoped_tab_requires_confirmed_selection(self):
+        w = LargeFormProbe()
+        w.screen = "Card"
+        selected = w.capture({"view": "elements", "element_paths": [["Tabs", "Other"]]})
+        with patch.object(w, "mutate") as activate:
+            result = self.run_action(w, selected, "tab", element="Other")
+        activate.assert_called_once()
+        self.assertFalse(result["success"])
+        self.assertFalse(result["control"]["state_verified"])
+
     def test_scope_advertises_only_actions_supported_by_that_snapshot(self):
         worker = LargeFormProbe()
         worker.screen = "Card"
         selected = worker.capture({"view": "elements", "element_paths": self.paths + [["Tabs","Main"]]})
         actions = {item["name"]: item["potential_actions"] for item in selected["elements"]}
-        self.assertEqual(actions, {"ProbeField": ["input"], "LaunchContacts": ["command"], "Main": []})
+        self.assertEqual(actions, {"ProbeField": ["input"], "LaunchContacts": ["command"], "Main": ["tab"]})
         self.assertIn("tab", worker.public_element(worker.item("Main","Group","Page"))["potential_actions"])
         failure = self.run_action(worker, selected, "activate", element="LaunchContacts")
         self.assertFalse(failure["action_dispatched"])
@@ -732,6 +779,53 @@ class TableCommandContract(unittest.TestCase):
         return w.handle(dict(operation="action", action="command", element=target,
                       expected_form=w.form_name, expected_window="Card", snapshot_id=observed["snapshot_id"]))
 
+    def test_table_button_group_in_popup_inherits_availability_and_identity(self):
+        w = TableCommandProbe()
+        panel = w.tables["Tools"]["key"] + ".CommandPanel"
+        popup = dict(w.object(panel, "Group", "Actions"), type="Popup")
+        group = dict(w.object(popup["key"], "Group", "Standard"), type="ButtonGroup")
+        nested = dict(w.object(group["key"], "Group", "Events"), type="Popup")
+        original = w.collection
+
+        def children(guid, key):
+            if key == panel:
+                return original(guid, key) + [popup]
+            if key == popup["key"]:
+                return [group, dict(w.object(key, "Group", "Other"), type="UsualGroup")]
+            if key == group["key"]:
+                return [nested]
+            if key == nested["key"]:
+                return [w.object(key, "Button", "Event")]
+            return original(guid, key)
+
+        w.collection = children
+        state = w.capture({"view":"elements"})
+        self.assertIn("Event", [item["name"] for item in state["elements"]])
+        self.assertTrue(self.click(w, state, "Event")["action_dispatched"])
+        w.disabled.add("Standard")
+        disabled = w.capture({"view":"elements"})
+        button = next(item for item in disabled["elements"] if item["name"] == "Event")
+        self.assertTrue(button["own_enabled"])
+        self.assertEqual([g["name"] for g in button["command_groups"]], ["Actions", "Standard", "Events"])
+        self.assertFalse(button["enabled"])
+        self.assertEqual(button["potential_actions"], [])
+        self.assertFalse(self.click(w, state, "Event")["action_dispatched"])
+        w.disabled.clear()
+        group["handle"] = "replacement"
+        self.assertFalse(self.click(w, state, "Event")["action_dispatched"])
+
+    def test_table_command_budget_is_independent_and_bounded(self):
+        w = TableCommandProbe()
+        panel = w.tables["Tools"]["key"] + ".CommandPanel"
+        original = w.collection
+        buttons = [w.object(panel, "Button", f"Run{i}") for i in range(200)]
+        w.collection = lambda guid, key: buttons if key == panel else original(guid, key)
+        state = w.capture({"view":"elements"})
+        self.assertTrue(self.click(w, state, "Run199")["action_dispatched"])
+        buttons.append(w.object(panel, "Button", "Overflow"))
+        with self.assertRaises(module.FormTraversalLimit):
+            w.capture({"view":"elements"})
+
     def test_popup_commands_follow_their_table_and_live_parent(self):
         w = TableCommandProbe()
         panel = w.tables["Tools"]["key"] + ".CommandPanel"
@@ -949,6 +1043,42 @@ class WireProbe(module.Worker):
         else: self.send("opaque")
         return {"success":True,"action_dispatched":self.dispatched}
 class Stability(unittest.TestCase):
+    def test_row_read_timeout_after_acknowledged_navigation_only_allows_observe(self):
+        for rpc in ("GET_SELECTED_ROWS", "GET_CURRENT_ROW", "GOTO_NEXT_ROW"):
+            w=WireProbe([b"ok",TimeoutError(),b"ok"])
+            w.guids=types.SimpleNamespace(**{rpc:"row"})
+            w.client.platform_version="8.5.1.1529"
+            w.process_started_at="original"
+            w.client.s.completed_sends=0
+            def command(*a,**kw):
+                w.client.s.completed_sends+=1
+                return w.command(*a,**kw)
+            w.client.send_cmd=command
+            def read(request):
+                w.send("navigation",ui_effect=True)
+                w.send("row",ui_effect=rpc.startswith("GOTO"))
+            w.dispatch=read
+            failed=w.handle({"operation":"action","action":"table_read"})
+            self.assertTrue(failed["action_dispatched"])
+            if rpc.startswith("GOTO"):
+                self.assertTrue(failed["outcome_unknown"])
+                self.assertNotIn("observation_reconnect_available",failed["diagnostics"])
+                continue
+            self.assertFalse(failed["outcome_unknown"])
+            self.assertTrue(failed["diagnostics"]["observation_reconnect_available"])
+            self.assertFalse(failed["retry_safe"])
+            w.snapshots["old"]={}
+            def reconnect(request):
+                self.assertEqual(request["process_started_at"],"original")
+                w.client=WireProbe([]).client
+                w.client.send_cmd=w.command
+                w.broken=False
+            w.connect=reconnect
+            w.dispatch=lambda request: WireProbe.dispatch(w,request)
+            self.assertTrue(w.handle({"operation":"observe"})["observation_reconnected"])
+            self.assertFalse(w.snapshots)
+            self.assertEqual(w.calls,["read","read","read"])
+
     def test_first_window_timeout_reconnects_only_for_observation(self):
         w=WireProbe([TimeoutError(),b"ok"])
         w.guids=types.SimpleNamespace(GET_ACTIVE_WINDOW="opaque")

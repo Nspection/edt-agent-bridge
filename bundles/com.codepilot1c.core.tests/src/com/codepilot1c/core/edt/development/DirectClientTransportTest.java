@@ -58,6 +58,42 @@ public class DirectClientTransportTest {
   assertFalse(json.contains("last_screenshot"));
  }
 
+ @Test public void acknowledgedCursorMovementRequiresObservationNotReplay(){
+  var info=new LinkedHashMap<String,Object>(Map.of("failure_kind","wire_timeout","last_rpc_method","GET_SELECTED_ROWS",
+    "last_rpc_phase","incomplete_exchange","last_rpc_socket_send_completed",true,"last_rpc_bytes_received",0,
+    "observation_reconnect_available",true,"interrupted_table_read",true,"last_rpc_kind","read"));
+  var result=new LinkedHashMap<String,Object>(Map.of("transport_state","broken","action_dispatched",true,
+    "outcome_unknown",false,"execution_state","partial_completed","diagnostics",info));
+  DirectClientTransport.describeRecovery(result,"owned");
+  assertEquals("observe_original_client",result.get("recovery"));
+  assertFalse(DirectClientTransport.shouldClose(result));
+  info.put("last_rpc_bytes_received",1);
+  assertTrue(DirectClientTransport.shouldClose(result));
+  info.put("last_rpc_bytes_received",0);
+  info.put("last_rpc_method","GOTO_NEXT_ROW");
+  assertTrue(DirectClientTransport.shouldClose(result));
+ }
+ @Test public void cursorModeIsOnlyForTableReadAndAvailableInSteps(){
+  var args=new LinkedHashMap<String,Object>(Map.of("action","table_read","snapshot_id","owned","expected_window","List",
+    "table","Rows","columns",List.of("Code"),"read_mode","cursor"));
+  DirectTestClientService.validateAction(args);
+  args.put("read_mode","invalid");
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(args));
+  args.put("read_mode","cursor");args.put("action","table_select");args.remove("columns");args.put("row_match",Map.of("Code","A"));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateAction(args));
+  var schema=com.google.gson.JsonParser.parseString(new com.codepilot1c.core.tools.development.EdtFormActionTool()
+    .getParameterSchema()).getAsJsonObject().getAsJsonObject("properties");
+  for(var props:List.of(schema,schema.getAsJsonObject("steps").getAsJsonObject("items").getAsJsonObject("properties")))
+   assertTrue(props.has("read_mode"));
+ }
+ @Test public void tableObservationRequiresOneMatchingPath(){
+  var args=new LinkedHashMap<String,Object>(Map.of("view","table","table","Rows","element_paths",List.of(List.of("Group","Rows"))));
+  DirectTestClientService.validateObservationPaths(args);
+  args.put("table","Other");
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateObservationPaths(args));
+  args.put("element_paths",List.of(List.of("Rows"),List.of("Other")));
+  assertThrows(IllegalArgumentException.class,()->DirectTestClientService.validateObservationPaths(args));
+ }
  @Test public void reconnectRequiresNoReplyAndNoDispatch(){
   var record=new LinkedHashMap<String,Object>(Map.of("transport_state","broken","action_dispatched",false,
     "outcome_unknown",false,"execution_state","not_dispatched","diagnostics",Map.of(

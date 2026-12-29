@@ -322,6 +322,10 @@ class Worker:
 
     @staticmethod
     def scoped_control_actions(item):
+        if item["class"] == "Table":
+            return ["table_read"]
+        if item["class"] == "Group" and item.get("type") == "Page":
+            return ["tab"]
         if item["class"] == "Button":
             return ["command"]
         if item["class"] == "EditField" and item.get("type") == "InputField":
@@ -332,7 +336,8 @@ class Worker:
         if (not form or not public.get("form_name") or request.get("expected_form") != public["form_name"]
                 or snapshot["window"].get("form_name") != public["form_name"]):
             raise Rejected("An exact source form name is required for a scoped action")
-        selection = snapshot["scoped_paths"].get(request.get("element"))
+        target = request.get("table") if request["action"] == "table_read" else request.get("element")
+        selection = snapshot["scoped_paths"].get(target)
         if not selection:
             raise Rejected("Element was not observed in the exact path scope")
         path, prior = selection
@@ -349,7 +354,8 @@ class Worker:
         # Page changes can leave the same form handle and title. No further read follows this guard.
         if not engine.on_active_page(item, {ancestor["key"]: ancestor for ancestor in chain}):
             raise Rejected("Control belongs to an inactive page; activate its page first")
-        return item
+        # Tab selection needs the Pages owner and any outer pages for verification.
+        return chain if request["action"] == "tab" else [item]
 
     def table_commands(self, elements):
         """Table command panels are derived objects, outside the ordinary children."""
@@ -386,7 +392,7 @@ class Worker:
                     if (not name or not item.get("handle") or kind not in {"Group", "Button"}
                             or item["key"] != f"{parent}.{kind}[{name}]"):
                         continue
-                    if kind == "Group" and item.get("type") != "Popup":
+                    if kind == "Group" and item.get("type") not in {"Popup", "ButtonGroup"}:
                         continue
                     visible = engine.flag(self.guids.CURRENT_VISIBLE, item)
                     own = engine.flag(self.guids.CURRENT_ENABLE, item)
@@ -394,12 +400,12 @@ class Worker:
                                  else True if enabled is True and own is True else None)
                     if kind == "Group":
                         if visible is True:
-                            chain = ancestors + ((item["key"], item["handle"]),)
+                            chain = ancestors + ((item["key"], item["handle"], item["type"], name),)
                             pending.append((item["key"], chain, available))
                         continue
-                    if len(elements) + len(commands) >= 200:
-                        raise FormTraversalLimit("UI tree exceeds 200 elements; inspect the window or use exact element_paths")
-                    commands.append(dict(item, table=table.get("name"), popup_scope=ancestors,
+                    if len(commands) >= 200:
+                        raise FormTraversalLimit("Table panels exceed 200 commands; no partial command snapshot is available")
+                    commands.append(dict(item, table=table.get("name"), popup_scope=ancestors, own_enabled=own,
                         table_command_scope=(table["key"], table["handle"], panel_key, panel["handle"]),
                         visible=visible, enabled=available))
         return commands
@@ -433,6 +439,9 @@ class Worker:
         if scoped:
             result["potential_actions"] = self.scoped_control_actions(item)
         elif "table_command_scope" in item:
+            if item.get("popup_scope"):
+                result["command_groups"] = [{"type": g[2], "name": g[3]} for g in item["popup_scope"]]
+                result["own_enabled"] = item["own_enabled"]
             result.update(table=item["table"], visible=item["visible"], enabled=item["enabled"],
                           potential_actions=["command"] if item["visible"] is True and item["enabled"] is True else [])
         else:
@@ -487,8 +496,11 @@ class Worker:
             raise Rejected("Explicit fields are required for values")
         scoped, tree_limit = None, None
         if "element_paths" in request:
-            if view not in {"elements", "values"}:
-                raise Rejected("element_paths requires view=elements or view=values")
+            if view not in {"elements", "values", "table"}:
+                raise Rejected("element_paths requires view=elements, values or table")
+            if view == "table" and (len(request["element_paths"]) != 1 or
+                                    request["element_paths"][0][-1:] != [request.get("table")]):
+                raise Rejected("Table observation requires one exact path to the requested table")
             scoped = self.scoped_paths(form, request["element_paths"])
             if any(name not in scoped for name in names):
                 raise Rejected("Each requested field requires an exact element path")
@@ -813,12 +825,12 @@ class Worker:
             raise Rejected("Active form differs from expected_form")
         action = request.get("action")
         scoped = snapshot is not None and snapshot.get("scoped_paths") is not None
-        scoped_item = None
-        if scoped and action in {"command", "input", "open", "close"}:
+        scoped_elements = None
+        if scoped and action in {"command", "input", "tab", "open", "close", "table_read"}:
             if {"fields", "elements"} & request.get("expect", {}).keys():
                 raise Rejected("Use only window/form conditions with an exact path snapshot; read the resulting controls separately")
-            if action in {"command", "input"}:
-                scoped_item = self.scoped_action(request, snapshot, form, public, signature)
+            if action in {"command", "input", "tab", "table_read"}:
+                scoped_elements = self.scoped_action(request, snapshot, form, public, signature)
         elif scoped:
             raise Rejected("This action requires a different observation scope")
         if (not batch and snapshot.get("result", {}).get("scope") == "active_window"
@@ -899,7 +911,11 @@ class Worker:
             # A preceding batch step can navigate away from the initial form.
             if "_selection_form" in request and request["_selection_form"] != public.get("form_name"):
                 request = dict(request, _selection_mode=None)
-            table_result = TableEngine(self, Rejected).run(request, None if batch else snapshot)
+            engine = TableEngine(self, Rejected)
+            if scoped_elements is not None:
+                table_result = engine.run(request, snapshot, observed=(window, form, scoped_elements))
+            else:
+                table_result = engine.run(request, None if batch else snapshot)
             if not table_result["success"]:
                 return dict(success=False, action=action, action_dispatched=self.dispatched,
                             postcondition_verified=False, reason=table_result.get("reason", "table_postcondition_failed"),
@@ -923,8 +939,8 @@ class Worker:
             observed.update(success=passed,action=action,action_dispatched=self.dispatched,
                             postcondition_verified=passed and (bool(expect) or table_result["postcondition_verified"]),table=table_result)
             return observed
-        elements = [scoped_item] if scoped_item is not None else None
-        if action == "command" and scoped_item is None:
+        elements = scoped_elements
+        if action == "command" and scoped_elements is None:
             name = request.get("element")
             prior = None
             if snapshot and (not batch or any(item.get("name") == name for item in snapshot["elements"])):
@@ -936,7 +952,7 @@ class Worker:
             command = self.one(elements, name)
             if prior is not None and self.command_identity(prior) != self.command_identity(command):
                 raise Rejected("Element changed since observation")
-        if action in CONTROL_ACTIONS or (action == "command" and scoped_item is None and command.get("class") != "Button"):
+        if action in CONTROL_ACTIONS or (action == "command" and scoped_elements is None and command.get("class") != "Button"):
             if not form: raise Rejected("Managed form is required for control actions")
             if elements is None: elements = self.elements(form)
             control = ControlEngine(self, Rejected).run(request, form, elements, None if batch else snapshot)
@@ -961,7 +977,7 @@ class Worker:
         elif action in {"input", "command"}:
             if elements is None: elements = self.elements(form)
             item = self.one(elements, request.get("element"), {"EditField"} if action == "input" else {"Button"})
-            if action == "input" and not batch and scoped_item is None:
+            if action == "input" and not batch and scoped_elements is None:
                 prior = self.one(snapshot["elements"], request.get("element"))
                 if self.command_identity(prior) != self.command_identity(item):
                     raise Rejected("Element changed since observation")
@@ -986,7 +1002,7 @@ class Worker:
                 text = request.get("value")
                 if not isinstance(text, str) or len(text) > 4096 or item.get("type") != "InputField":
                     raise Rejected("Only ordinary InputField text up to 4096 characters is supported")
-                if scoped_item is None:
+                if scoped_elements is None:
                     for guid in (self.guids.CURRENT_VISIBLE, self.guids.CURRENT_ENABLE):
                         if self.wire.decode_bool(self.send(guid, item["key"], middle=b"\xe1", handle=item["handle"])) is not True:
                             raise Rejected("Input field is not visible/enabled")
@@ -1200,7 +1216,19 @@ class Worker:
             protocol_rejection = isinstance(error, getattr(getattr(self, "wire", None), "OperationError", ()))
             logical = isinstance(error, (Rejected, ConditionPending, ReadNotReady))
             popup_verified = logical and getattr(error, "choice_popup_verified", False)
-            unknown = self.dispatched and not popup_verified
+            # A single table_read can already have moved the cursor. Only a
+            # silent read after acknowledged calls qualifies, never a navigation
+            # timeout, a write, a partial batch or an unconfirmed response.
+            silent_read = (isinstance(error, TimeoutError) and not local_expiry
+                           and not protocol_rejection and not self.mutations_blocked
+                           and self.last_rpc.get("phase") == "incomplete_exchange"
+                           and self.last_rpc.get("socket_send_completed") is True
+                           and self.last_rpc.get("bytes_received") == 0)
+            row_timeout = (silent_read and not self.partial
+                           and request.get("operation") == "action" and request.get("action") == "table_read"
+                           and self.last_rpc.get("kind") == "read"
+                           and self.last_rpc.get("method") in {"GET_SELECTED_ROWS", "GET_CURRENT_ROW"})
+            unknown = self.dispatched and not popup_verified and not row_timeout
             broken = (self.broken or (self.client is not None and hasattr(self.client, "s") and self.client.s is None)
                       or not (local_expiry or protocol_rejection or logical))
             failure_kind = ("local_budget_expired" if local_expiry else "protocol_rejected" if protocol_rejection
@@ -1232,11 +1260,11 @@ class Worker:
                             broken = self.broken = True
                             self.client.close()
             any_action = self.dispatched or any(r.get("action_dispatched") for r in self.partial)
-            if (broken and failure_kind == "wire_timeout" and not any_action and not self.mutations_blocked
-                    and request.get("operation") in {"action","observe","batch"}
-                    and self.rpc_count == 1 and self.last_rpc.get("method") == "GET_ACTIVE_WINDOW"
-                    and self.last_rpc.get("phase") == "incomplete_exchange"
-                    and self.last_rpc.get("socket_send_completed") is True and self.last_rpc.get("bytes_received") == 0):
+            initial_read = (not any_action and request.get("operation") in {"action","observe","batch"}
+                            and self.rpc_count == 1 and self.last_rpc.get("method") == "GET_ACTIVE_WINDOW")
+            if broken and failure_kind == "wire_timeout" and silent_read and (initial_read or row_timeout):
+                if row_timeout:
+                    diagnostics["interrupted_table_read"] = True
                 self.recover_observation = True
                 diagnostics["observation_reconnect_available"] = True
             state = ("outcome_unknown" if unknown else "operation_timeout" if local_expiry
