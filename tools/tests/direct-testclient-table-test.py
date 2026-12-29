@@ -142,8 +142,9 @@ class Tables(unittest.TestCase):
   with self.assertRaises(worker.Rejected):w.act(action)
   self.assertNotIn("GOTO_FIRST_ROW",w.rpcs)
 
- def test_scoped_table_rejects_page_change_during_cursor_traversal(self):
+ def scoped_table_page_change(self, trigger, **params):
   w=Fake([{"Key":key} for key in "ABC"])
+  w.identity=lambda:None
   w.table.update(key="form.Pages.Active.Lines")
   pages={"name":"Pages","key":"form.Pages","class":"Group","type":"Pages","handle":"pages-h"}
   page={"name":"Active","key":"form.Pages.Active","class":"Group","type":"Page","handle":"page-h"}
@@ -154,19 +155,36 @@ class Tables(unittest.TestCase):
   w.form=lambda: ({"key":"window"},{"key":"form","handle":"form-h"},{"title":"Card","form_name":"Document.Card"})
   w.collection=lambda guid,key: {"form":[pages],pages["key"]:[page,other],page["key"]:[w.table],w.table["key"]:w.cols}[key]
   send=w.send
+  collection=w.collection
+  after_switch=[]
+  def collect(guid,key):
+   if active is other and key==w.table["key"]:after_switch.append(guid)
+   return collection(guid,key)
+  w.collection=collect
   def change_page(guid,*args,**kwargs):
    nonlocal active
    if guid=="GET_CURRENT_PAGE":return [active]
    result=send(guid,*args,**kwargs)
-   if guid=="GOTO_FIRST_ROW":active=other
+   if guid==trigger:active=other
    return result
   w.send=change_page
   observed={"view":"table","element_paths":[["Pages","Active","Lines"]],"table":"Lines","columns":["Key"]}
   obs=w.capture(observed)
-  req=request("table_read",columns=["Key"],read_mode="cursor",expect_count=3,
-              snapshot_id=obs["snapshot_id"],expected_window="Card",expected_form="Document.Card")
+  w.rpcs.clear()
+  req=request("table_read",columns=["Key"],expect_count=3,
+              snapshot_id=obs["snapshot_id"],expected_window="Card",expected_form="Document.Card",**params)
   with self.assertRaisesRegex(worker.Rejected,"inactive page"):w.act(req)
+  self.assertIn(trigger,w.rpcs)
+  self.assertEqual(w.rpcs[w.rpcs.index(trigger)+1:],[])
   with self.assertRaisesRegex(worker.Rejected,"inactive page"):w.capture(observed)
+  self.assertEqual(after_switch,[])
+  self.assertEqual(w.rpcs[w.rpcs.index(trigger)+1:],[])
+
+ def test_scoped_table_rejects_page_change_during_cursor_traversal(self):
+  self.scoped_table_page_change("GOTO_FIRST_ROW",read_mode="cursor")
+
+ def test_scoped_table_rejects_page_change_during_bulk_selection(self):
+  self.scoped_table_page_change("GET_SELECTED_ROWS",_selection_mode="MULTI_ROW")
 
  def test_cursor_starts_on_unfocused_table_without_claiming_restore(self):
   w=Fake([{"Key":"A"},{"Key":"B"}])

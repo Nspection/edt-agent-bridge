@@ -357,10 +357,13 @@ class Worker:
         # Tab selection needs the Pages owner and any outer pages for verification.
         return chain if request["action"] == "tab" else [item]
 
-    def scoped_table_guard(self, selection):
+    def scoped_table_guard(self, selection, signature):
         path, prior = selection
 
-        def verify(form):
+        def verify():
+            window, form, public = self.form()
+            if (window["key"], (form or {}).get("handle"), public["title"], public["form_name"]) != signature:
+                raise Rejected("Active form changed during table operation")
             _, chain = self.scoped_paths(form, [path])[path[-1]]
             if self.path_identity(chain) != self.path_identity(prior):
                 raise Rejected("Exact table path or live identity changed during table operation")
@@ -539,14 +542,16 @@ class Worker:
                 elements, tree_limit = [], str(error)
         else:
             elements = []
+        signature = (window["key"], (form or {}).get("handle"), public["title"])
         table = None
         if view == "table":
-            scoped_guard = self.scoped_table_guard(scoped[request["table"]]) if scoped is not None else None
+            scoped_guard = None
+            if scoped is not None:
+                scoped_guard = self.scoped_table_guard(scoped[request["table"]], (*signature, public["form_name"]))
             table = TableEngine(self, Rejected, scoped_guard).describe(request, (window, form, elements))
         values = {} if tree_limit else {name: self.value(self.one(elements, name, {"EditField"})) for name in names}
         # Recheck active form after traversal, not just the caption.
         again_window, again_form, again_public = self.form()
-        signature = (window["key"], (form or {}).get("handle"), public["title"])
         if ((*signature, public["form_name"]) != (again_window["key"], (again_form or {}).get("handle"),
                                                   again_public["title"], again_public["form_name"])):
             if tree_limit and request.get("_tree_limit_expected_caption") and not request.get("_expected_form"):
@@ -933,7 +938,8 @@ class Worker:
             if "_selection_form" in request and request["_selection_form"] != public.get("form_name"):
                 request = dict(request, _selection_mode=None)
             if scoped_elements is not None:
-                scoped_guard = self.scoped_table_guard(snapshot["scoped_paths"][request["table"]])
+                scoped_guard = self.scoped_table_guard(snapshot["scoped_paths"][request["table"]],
+                                                       (*signature, public["form_name"]))
                 table_result = TableEngine(self, Rejected, scoped_guard).run(
                     request, snapshot, observed=(window, form, scoped_elements))
             else:

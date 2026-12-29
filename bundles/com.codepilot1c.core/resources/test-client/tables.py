@@ -21,15 +21,21 @@ class TableEngine:
         self.w, self.Rejected = worker, rejected
         self.scoped_guard = scoped_guard
 
+    def verify_scope(self):
+        if self.scoped_guard is not None:
+            self.scoped_guard()
+
     def flag(self, guid, item):
+        self.verify_scope()
         return self.w.wire.decode_bool(self.w.send(guid, item["key"], middle=b"\xe1", handle=item["handle"]))
 
     def guard(self, signature):
-        window, form, public = self.w.form()
+        if self.scoped_guard is not None:
+            self.verify_scope()
+            return
+        window, form, _ = self.w.form()
         if (window["key"], (form or {}).get("handle")) != signature:
             raise self.Rejected("Active form changed during table operation")
-        if self.scoped_guard is not None:
-            self.scoped_guard(form)
 
     def resolve(self, name, snapshot=None, observed=None):
         if observed is None:
@@ -43,8 +49,6 @@ class TableEngine:
             if (prior["key"], prior["handle"]) != (table["key"], table["handle"]):
                 raise self.Rejected("Table changed since observation")
         signature = (window["key"], (form or {}).get("handle"))
-        if self.scoped_guard is not None:
-            self.guard(signature)
         if self.flag(self.w.guids.CURRENT_VISIBLE, table) is not True:
             raise self.Rejected("Table is hidden or visibility is unknown")
         columns, pending, visited = [], deque([(table["key"], 0)]), set()
@@ -58,6 +62,7 @@ class TableEngine:
             if len(visited) >= self.MAX_COLUMN_CONTAINERS:
                 self.column_limit(self.MAX_COLUMN_CONTAINERS, "containers including the table")
             visited.add(parent)
+            self.verify_scope()
             for item in self.w.collection(self.w.guids.GET_CHILD_OBJECTS, parent):
                 count += 1
                 if count > self.MAX_COLUMN_NODES:
@@ -93,11 +98,13 @@ class TableEngine:
         return tuple(map(int, version.split("."))) >= (8, 5, 1, 0)
 
     def navigate(self, table, guid, middle=b"\xe1", pad=None):
+        self.verify_scope()
         return self.w.send(guid, table["key"], middle=middle, handle=table["handle"], pad=pad, ui_effect=True)
 
     def selected_current(self, table):
         # Legacy-compatible: select the actual cursor, then verify ONE selected descriptor.
         self.navigate(table,self.w.guids.GOTO_ROW,self.w.wire.mk_gotorow())
+        self.verify_scope()
         rows=self.w.wire.decode_rows(self.w.send(self.w.guids.GET_SELECTED_ROWS,table["key"],middle=b"\xe0\x4b\x55",handle=table["handle"]))
         if len(rows)!=1:raise RowsUnproven("Cannot prove exactly one selected current row")
         return rows[0]
@@ -165,6 +172,7 @@ class TableEngine:
         return actual,None
 
     def current(self, table, *, strict_empty=False):
+        self.verify_scope()
         self.w.stage = "table.current_row"
         guid = self.w.guids.GET_CURRENT_ROW
         raw = self.w.send(guid, table["key"], middle=b"\xe0\x4b\x55", handle=table["handle"])
@@ -178,12 +186,18 @@ class TableEngine:
         return None
 
     def selection(self, table):
+        self.verify_scope()
         self.w.stage = "table.selected_rows"
         return self.w.wire.decode_rows(self.w.send(self.w.guids.GET_SELECTED_ROWS, table["key"],
                                                   middle=b"\xe0\x4b\x55", handle=table["handle"]))
 
+    def change_selection(self, table, guid):
+        self.verify_scope()
+        self.w.mutate(guid, table["key"], handle=table["handle"])
+
     def cursor_row(self, table, guid, signature):
-        self.guard(signature)
+        if self.scoped_guard is None:
+            self.guard(signature)
         self.w.stage = "table.cursor_navigation"
         self.navigate(table, guid)
         return self.current(table, strict_empty=True)
@@ -253,7 +267,7 @@ class TableEngine:
                 return self.current(table, strict_empty=True) is None, None
             if self.current(table, strict_empty=True) is not None or self.selection(table):
                 self.guard(signature)
-                self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
+                self.change_selection(table, self.w.guids.DESELECT_ALL_ROWS)
         else:
             if prefix:
                 if self.cursor_row(table, self.w.guids.GOTO_FIRST_ROW, signature) != prefix[0]:
@@ -283,7 +297,7 @@ class TableEngine:
             active_selection = self.selection(table)
             if active_selection and not selected:
                 self.guard(signature)
-                self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
+                self.change_selection(table, self.w.guids.DESELECT_ALL_ROWS)
             elif selected and not active_selection:
                 self.guard(signature)
                 self.navigate(table, self.w.guids.GOTO_ROW, self.w.wire.mk_gotorow())
@@ -360,15 +374,17 @@ class TableEngine:
         self.guard(signature)
         # Start with known empty selection: a no-op SelectAllRows on a single-selection
         # table must not masquerade as a complete one-row table.
-        self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
+        self.change_selection(table, self.w.guids.DESELECT_ALL_ROWS)
+        self.verify_scope()
         before = self.w.wire.decode_rows(self.w.send(self.w.guids.GET_SELECTED_ROWS, table["key"],
                                                     middle=b"\xe0\x4b\x55", handle=table["handle"]))
         if before:
             raise self.Rejected("Could not establish empty table selection")
-        self.w.mutate(self.w.guids.SELECT_ALL_ROWS, table["key"], handle=table["handle"])
+        self.change_selection(table, self.w.guids.SELECT_ALL_ROWS)
+        self.verify_scope()
         rows = self.w.wire.decode_rows(self.w.send(self.w.guids.GET_SELECTED_ROWS, table["key"],
                                                   middle=b"\xe0\x4b\x55", handle=table["handle"]))
-        self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
+        self.change_selection(table, self.w.guids.DESELECT_ALL_ROWS)
         self.guard(signature)
         if not rows and verify_empty and self.verified_empty(table, signature):
             return []
