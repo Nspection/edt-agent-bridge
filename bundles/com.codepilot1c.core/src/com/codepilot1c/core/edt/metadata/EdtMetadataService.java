@@ -570,7 +570,11 @@ public class EdtMetadataService {
                 } else if (java.util.Set.of("addfield","createfield").contains(kind)) {
                     var field=FormFactory.eINSTANCE.createFormField();
                     field.setName(asString(operation.get("name")));
-                    applyFormPropertySet(field,stripMapKeysIgnoreCase(extractAddFieldSet(operation),"name","title","data_path","dataPath"));
+                    var binding = extractAddFieldSet(operation);
+                    Object path = getMapValueIgnoreCase(binding, "data_path");
+                    if (path == null) path = getMapValueIgnoreCase(binding, "dataPath");
+                    if (path != null) indexedFieldPath(null, path);
+                    applyFormPropertySet(field, stripMapKeysIgnoreCase(binding, "name", "title", "data_path", "dataPath"));
                     ensureFormFieldExtInfo(field);
                     if(field.getName()!=null)drafts.put(field.getName().toLowerCase(java.util.Locale.ROOT),field);
                 } else if (kind.equals("adddecoration")) {
@@ -719,7 +723,21 @@ public class EdtMetadataService {
             }
             Form model = resolveManagedFormModel(basic, request.formFqn());
             validateDecorationLayout(model, request.operations(), txConfiguration);
-            if(!attributes.isEmpty())validateAttributeSequence(model,attributes);
+            if (!attributes.isEmpty()) validateAttributeSequence(model, attributes);
+            Form validationForm = model;
+            if (!attributes.isEmpty() && !request.operations().isEmpty()) {
+                validationForm = EcoreUtil.copy(model);
+                for (var descriptor : attributes) {
+                    String action = resolveFormAttributeAction(descriptor);
+                    String attr = asString(getMapValueIgnoreCase(descriptor, "name"));
+                    if (attr != null && ("create".equals(action) || "upsert".equals(action))
+                            && validationForm.getAttributes().stream().noneMatch(a -> attr.equalsIgnoreCase(a.getName()))) {
+                        FormAttribute draft = FormFactory.eINSTANCE.createFormAttribute();
+                        draft.setName(attr);
+                        validationForm.getAttributes().add(draft);
+                    }
+                }
+            }
             var checks = new java.util.ArrayList<String>();var created = new java.util.HashSet<String>();var propertyCopies = new java.util.HashMap<String,FormItem>();boolean changedContext = false;
             boolean precedingOperation = false;
             for (var op : request.operations()) {
@@ -749,7 +767,7 @@ public class EdtMetadataService {
                             if(FormItemTree.find(model,null,renamed)!=null||propertyCopies.values().stream().anyMatch(copy->renamed.equalsIgnoreCase(copy.getName())))
                                 throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,"Form item name already exists: " + renamed,false);
                         }
-                        applyItemPropertySet(item, patch, model);
+                        applyItemPropertySet(item, patch, validationForm, txConfiguration);
                         if(item.getName()!=null)propertyCopies.put(item.getName().toLowerCase(java.util.Locale.ROOT),item);
                         checks.add("Existing form item property names and values validated on a detached native model copy.");
                     }
@@ -1747,7 +1765,37 @@ public class EdtMetadataService {
         }
     }
 
+    private String bindingType(EObject owner, String name) {
+        if ("picture".equals(name) && (owner instanceof Button || owner instanceof PopupGroupExtInfo
+                || owner instanceof PageGroupExtInfo || owner instanceof PictureDecorationExtInfo)) {
+            return "CommonPicture.<name>";
+        }
+        if ("titleDataPath".equals(name) && (owner instanceof PageGroupExtInfo || owner instanceof UsualGroupExtInfo)) {
+            return "Form attribute path";
+        }
+        return null;
+    }
+
+    private String bindingValue(Object value) {
+        if (value instanceof com._1c.g5.v8.dt.mcore.PictureRef ref
+                && ref.getPicture() instanceof CommonPicture picture && !picture.eIsProxy()) {
+            return "CommonPicture." + picture.getName();
+        }
+        return value instanceof AbstractDataPath path ? dataPathToString(path) : null;
+    }
+
     private void collectEditableScalars(EObject target, String prefix, Map<String, Map<String, Object>> result) {
+        for (String name : List.of("picture", "titleDataPath")) {
+            String type = bindingType(target, name);
+            if (type == null) continue;
+            var feature = target.eClass().getEStructuralFeature(name);
+            var property = new LinkedHashMap<String, Object>();
+            property.put("key", prefix + name);
+            property.put("model_is_set", target.eIsSet(feature));
+            property.put("type", type);
+            property.put("current", bindingValue(target.eGet(feature)));
+            result.put(prefix + name, property);
+        }
         for (EAttribute attribute : target.eClass().getEAllAttributes()) {
             if (!attribute.isChangeable() || attribute.isDerived() || attribute.isMany()
                     || protectedFormProperty(target, attribute.getName()) != null) continue;
@@ -2107,7 +2155,7 @@ public class EdtMetadataService {
                     FormItem item = resolveRequiredItem(formModel, operation);
                     Map<String, Object> set = extractItemPropertySet(operation);
                     rejectTableAsSetItemType(operation, set, item);
-                    applyItemPropertySet(item, set, formModel);
+                    applyItemPropertySet(item, set, formModel, configuration);
                     if (item instanceof FormField) {
                         ensureFormFieldExtInfo((FormField) item);
                     }
@@ -2891,11 +2939,15 @@ public class EdtMetadataService {
 
     private CommonPicture resolveDecorationPicture(Configuration configuration, DecorationSpec spec) {
         if (spec.picture() == null) return null;
-        if (configuration != null && resolveByFqn(configuration, spec.picture()) instanceof CommonPicture picture
+        return requireCommonPicture(configuration, spec.picture());
+    }
+
+    private CommonPicture requireCommonPicture(Configuration configuration, String fqn) {
+        if (configuration != null && resolveByFqn(configuration, fqn) instanceof CommonPicture picture
                 && !picture.eIsProxy()) {
             return picture;
         }
-        throw invalidDecoration("Common picture is unavailable: " + spec.picture());
+        throw invalidDecoration("Common picture is unavailable: " + fqn);
     }
 
     private void validateDecorationPlacement(Form model, FormItemContainer parent, DecorationSpec spec) {
@@ -3002,6 +3054,36 @@ public class EdtMetadataService {
         return group;
     }
 
+    // EDT cannot infer a widget from a fixed row. Create an unbound input and
+    // bind it in the same transaction, as for set_item on an existing field.
+    private DataPath indexedFieldPath(Form form, Object value) {
+        if (value == null) return null;
+        String path = value instanceof String raw ? raw.trim()
+                : String.join(".", toDataPathSegments(value, "data_path"));
+        if (!path.contains("[") && !path.contains("]")) return null;
+        String[] parts = path.split("\\.", -1);
+        for (int i = 0; i < parts.length; i++) {
+            int bracket = parts[i].indexOf('[');
+            String name = bracket < 0 ? parts[i] : parts[i].substring(0, bracket);
+            if (!MetadataNameValidator.isValidName(name) || (bracket >= 0
+                    && (i == parts.length - 1 || !parts[i].substring(bracket).matches("\\[[0-9]+\\]")))) {
+                throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,
+                        "Expected an indexed path such as Rows[0].Amount: " + path, false);
+            }
+            parts[i] = name;
+        }
+        if (form != null) {
+            FormAttribute attribute = resolveRequiredFormAttribute(form, Map.of("name", parts[0]));
+            String column = parts[1];
+            if (!attribute.getColumns().isEmpty() && attribute.getColumns().stream()
+                    .noneMatch(c -> column.equalsIgnoreCase(c.getName()))) {
+                throw new MetadataOperationException(MetadataOperationCode.METADATA_NOT_FOUND,
+                        "Form column not found: " + column, false);
+            }
+        }
+        return toDataPath(List.of(path), "data_path");
+    }
+
     private FormField addFieldItem(
             Form formModel,
             FormItemContainer parentContainer,
@@ -3014,6 +3096,14 @@ public class EdtMetadataService {
         boolean atIndex = index != null && index.intValue() >= 0
                 && index.intValue() <= parentContainer.getItems().size();
         if (itemManagementService != null) {
+            DataPath indexed = dataPathValue == null ? null : indexedFieldPath(formModel, dataPathValue);
+            if (indexed != null) {
+                FormField field = atIndex
+                        ? itemManagementService.addField(parentContainer, index.intValue(), formModel, descriptor)
+                        : itemManagementService.addField(parentContainer, formModel, descriptor);
+                field.setDataPath(indexed);
+                return field;
+            }
             // When the field is bound to a data path, pass it to EDT so it picks the widget by
             // the attribute's type (Boolean -> CheckBoxField, etc.) — exactly like dragging the
             // attribute onto the form. The path-less overload always yields a plain InputField.
@@ -3587,10 +3677,15 @@ public class EdtMetadataService {
     private EObject formExtension(EObject target) {
         if (target instanceof FormGroup group) return group.getExtInfo();
         if (target instanceof FormField field) return field.getExtInfo();
+        if (target instanceof Decoration decoration) return decoration.getExtInfo();
         return null;
     }
 
     private void applyItemPropertySet(FormItem item, Map<String, Object> patch, Form context) {
+        applyItemPropertySet(item, patch, context, null);
+    }
+
+    private void applyItemPropertySet(FormItem item, Map<String, Object> patch, Form context, Configuration configuration) {
         var edits = new LinkedHashMap<String, Object>();
         for (var entry : patch.entrySet()) {
             String key = entry.getKey();
@@ -3604,14 +3699,14 @@ public class EdtMetadataService {
                 checkClearConflict(edits, path, value);
             }
         }
-        applyFormPropertySet(item, patch, context, true);
+        applyFormPropertySet(item, patch, context, true, configuration);
     }
 
     private void applyFormPropertySet(EObject target, Map<String, Object> set) {
-        applyFormPropertySet(target, set, null, false);
+        applyFormPropertySet(target, set, null, false, null);
     }
 
-    private void applyFormPropertySet(EObject target, Map<String, Object> set, Form context, boolean explicitClear) {
+    private void applyFormPropertySet(EObject target, Map<String, Object> set, Form context, boolean explicitClear, Configuration configuration) {
         for (Map.Entry<String, Object> entry : set.entrySet()) {
             String key = entry.getKey();
             if (key == null || key.isBlank()) {
@@ -3624,14 +3719,15 @@ public class EdtMetadataService {
                 if (extension == null) throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,"Form item has no supported extInfo",false);
                 if ("extinfo".equals(normalized)) {
                     if (!(value instanceof Map<?,?>)) throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,"extInfo requires a property map",false);
-                    applyFormPropertySet(extension, asMap(value), context, explicitClear);
+                    applyFormPropertySet(extension, asMap(value), context, explicitClear, configuration);
                 } else {
                     String property=key.substring(8);
                     if (property.isBlank() || property.contains(".")) throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE,"Only direct extInfo properties are supported",false);
-                    applyFormPropertySet(extension, java.util.Collections.singletonMap(property, value), context, explicitClear);
+                    applyFormPropertySet(extension, java.util.Collections.singletonMap(property, value), context, explicitClear, configuration);
                 }
                 continue;
             }
+            if (explicitClear && applyFormBinding(target, normalized, value, context, configuration)) continue;
             if (explicitClear && value == null) {
                 clearFormProperty(target, key);
                 continue;
@@ -3682,11 +3778,54 @@ public class EdtMetadataService {
             }
             if (("datapath".equals(normalized) || "fielddatapath".equals(normalized)) //$NON-NLS-1$ //$NON-NLS-2$
                     && target instanceof FormField field) {
-                applyDataPath(field, value);
+                DataPath indexed = indexedFieldPath(context, value);
+                if (indexed != null) field.setDataPath(indexed);
+                else applyDataPath(field, value);
                 continue;
             }
             applySimpleFeatureValue(target, key, value);
         }
+    }
+
+    private boolean applyFormBinding(EObject target, String key, Object value, Form form, Configuration config) {
+        if (!"picture".equals(key) && !"titledatapath".equals(key)) return false;
+        EObject owner = target instanceof FormGroup || target instanceof Decoration ? formExtension(target) : target;
+        if ("picture".equals(key) && bindingType(owner, "picture") != null) {
+            var feature = owner.eClass().getEStructuralFeature("picture");
+            if (value == null) {
+                owner.eUnset(feature);
+                return true;
+            }
+            if (!(value instanceof String fqn) || !fqn.startsWith("CommonPicture.")
+                    || !MetadataNameValidator.isValidName(fqn.substring("CommonPicture.".length()))) {
+                throw invalidDecoration("picture requires CommonPicture.<name>");
+            }
+            // Operation-only validation has no configuration. Resolve against the transaction, never a draft proxy.
+            if (form == null && config == null) return true;
+            var reference = McoreFactory.eINSTANCE.createPictureRef();
+            reference.setPicture(requireCommonPicture(config, fqn));
+            owner.eSet(feature, reference);
+            return true;
+        }
+        if ("titledatapath".equals(key) && bindingType(owner, "titleDataPath") != null) {
+            var feature = owner.eClass().getEStructuralFeature("titleDataPath");
+            if (value == null) {
+                owner.eUnset(feature);
+                return true;
+            }
+            if (!(value instanceof String path) || !path.matches("[\\p{L}_][\\p{L}\\p{N}_]*(?:\\.[\\p{L}_][\\p{L}\\p{N}_]*)*")) {
+                throw new MetadataOperationException(MetadataOperationCode.INVALID_PROPERTY_VALUE,
+                        "titleDataPath requires a form attribute path", false);
+            }
+            String root = path.split("\\.")[0];
+            if (form != null && form.getAttributes().stream().noneMatch(a -> root.equalsIgnoreCase(a.getName()))) {
+                throw new MetadataOperationException(MetadataOperationCode.METADATA_NOT_FOUND,
+                        "Form attribute not found: " + root, false);
+            }
+            owner.eSet(feature, toDataPath(List.of(path), "titleDataPath"));
+            return true;
+        }
+        return false;
     }
 
     private void clearFormProperty(EObject target, String key) {
@@ -5082,6 +5221,10 @@ public class EdtMetadataService {
                 continue;
             }
             if (feature instanceof EReference reference && reference.isContainment()) {
+                if (bindingType(object, feature.getName()) != null) {
+                    String binding = bindingValue(object.eGet(feature));
+                    if (binding != null) result.put(feature.getName(), binding);
+                }
                 continue;
             }
             Object value = object.eGet(feature);
@@ -5098,7 +5241,13 @@ public class EdtMetadataService {
                 result.put(feature.getName(), simplified);
             }
         }
-        if(object instanceof FormGroup group&&group.getExtInfo()!=null){result.put("extInfoType",group.getExtInfo().eClass().getName());result.put("extInfo",collectScalarProperties(group.getExtInfo(),includeTitles));}
+        if (object instanceof FormGroup || object instanceof Decoration) {
+            EObject extension = formExtension(object);
+            if (extension != null) {
+                result.put("extInfoType", extension.eClass().getName());
+                result.put("extInfo", collectScalarProperties(extension, includeTitles));
+            }
+        }
         return result;
     }
 
@@ -5246,6 +5395,11 @@ public class EdtMetadataService {
             throw new MetadataOperationException(MetadataOperationCode.INVALID_METADATA_CHANGE, blockedProperty, false);
         }
         if (feature == null) {
+            if (target instanceof Decoration decoration && decoration.getExtInfo() instanceof PictureDecorationExtInfo info
+                    && "picturesize".equals(normalizeToken(fieldName))) {
+                applySimpleFeatureValue(info, "pictureSize", value);
+                return;
+            }
             if (target instanceof FormGroup group && group.getExtInfo() != null && resolveStructuralFeatureIgnoreCase(group.getExtInfo(), fieldName) != null) {
                 applySimpleFeatureValue(group.getExtInfo(),fieldName,value);return;
             }

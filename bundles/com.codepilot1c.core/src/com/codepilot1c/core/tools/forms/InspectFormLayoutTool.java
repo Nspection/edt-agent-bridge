@@ -48,6 +48,21 @@ public class InspectFormLayoutTool extends AbstractTool {
                   "type": "boolean",
                   "description": "Включить невидимые элементы, если нужно полное дерево формы"
                 },
+                "item_names": {
+                  "type": "array", "items": {"type":"string"}, "minItems": 1,
+                  "description": "Точные имена без учёта регистра. Возвращает плоский список items без children и commands."
+                },
+                "parent_name": {
+                  "type":"string", "description":"Только непосредственные дети указанной группы. Совмещается с item_names."
+                },
+                "properties": {
+                  "type":"array", "items":{"type":"string"}, "minItems":1,
+                  "description":"Оставить указанные свойства узла и модели, например visible, dataPath, width, extInfo.textSize. id, parentId, name и kind сохраняются."
+                },
+                "bindings_only": {
+                  "type":"boolean",
+                  "description":"Плоский список только с привязками dataPath, titleDataPath и commandRef. Несовместимо с properties. Фильтры применяются до max_items, обход до 10000, глубина по умолчанию 64 для выборки."
+                },
                 "max_depth": {
                   "type": "integer",
                   "description": "Максимальная глубина обхода дерева элементов формы (1..64)"
@@ -97,14 +112,15 @@ public class InspectFormLayoutTool extends AbstractTool {
                 int maxDepth = asInt(parameters.get("max_depth"), 12); //$NON-NLS-1$
                 int maxItems = asInt(parameters.get("max_items"), 2000); //$NON-NLS-1$
 
+                FormLayoutProjection projection = new FormLayoutProjection(parameters);
                 InspectFormLayoutRequest request = new InspectFormLayoutRequest(
                         project,
                         formFqn,
-                        includeProperties,
+                        includeProperties || Boolean.TRUE.equals(parameters.get("bindings_only")),
                         includeTitles,
                         includeInvisible,
-                        maxDepth,
-                        maxItems);
+                        projection.active() && !parameters.containsKey("max_depth") ? 64 : maxDepth,
+                        projection.scanLimit(maxItems));
                 InspectFormLayoutResult result = formService.inspectFormLayout(request);
                 LOG.info("[%s] SUCCESS in %s form=%s items=%d truncated=%s", //$NON-NLS-1$
                         opId,
@@ -112,7 +128,7 @@ public class InspectFormLayoutTool extends AbstractTool {
                         result.formFqn(),
                         Integer.valueOf(result.totalItems()),
                         Boolean.valueOf(result.truncated()));
-                return ToolResult.success(GSON.toJson(result), ToolResult.ToolResultType.SEARCH_RESULTS);
+                return ToolResult.success(GSON.toJson(projection.apply(result, request, maxItems)), ToolResult.ToolResultType.SEARCH_RESULTS);
             } catch (MetadataOperationException e) {
                 LOG.warn("[%s] FAILED in %s: %s (%s)", opId, //$NON-NLS-1$
                         LogSanitizer.formatDuration(System.currentTimeMillis() - startedAt),

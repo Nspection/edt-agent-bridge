@@ -220,3 +220,5 @@ com.codepilot1c.core.edt.development.dynamic.EcjSourceCompilerTest
 com.codepilot1c.core.edt.development.dynamic.DynamicCheckCacheTest
 com.codepilot1c.core.edt.development.dynamic.DynamicRuleStoreTest
 com.codepilot1c.core.edt.development.dynamic.DynamicRuleTest
+com.codepilot1c.core.edt.metadata.FormBindingTest
+com.codepilot1c.core.tools.forms.CompactFormLayoutTest
