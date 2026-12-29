@@ -5,8 +5,8 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.jar.JarFile;
 
 import javax.xml.parsers.DocumentBuilderFactory;
 
@@ -19,9 +19,18 @@ public class HeadlessApplicationExtensionTest {
 
     @Test
     public void declaresCanonicalApplicationUsingOfficialRunShape() throws Exception {
-        Path pluginXml = Path.of("..", "com.codepilot1c.core", "plugin.xml").toAbsolutePath().normalize();
-        assertTrue("core plugin.xml must be available from the bundle test module", Files.isRegularFile(pluginXml));
-        Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(pluginXml.toFile());
+        String artifactPath = System.getProperty("core.bundle.path");
+        assertNotNull("The regression must inspect the built core bundle", artifactPath);
+        Document document;
+        try (JarFile bundle = new JarFile(Path.of(artifactPath).toFile())) {
+            var pluginXml = bundle.getJarEntry("plugin.xml");
+            assertNotNull(pluginXml);
+            assertNotNull(bundle.getJarEntry("com/codepilot1c/core/internal/HeadlessApplication.class"));
+            try (var stream = bundle.getInputStream(pluginXml)) {
+                document = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(stream);
+            }
+        }
+        assertTrue(org.eclipse.equinox.app.IApplication.class.isAssignableFrom(HeadlessApplication.class));
 
         NodeList extensions = document.getElementsByTagName("extension"); //$NON-NLS-1$
         Element headlessExtension = null;

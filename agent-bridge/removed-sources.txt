@@ -164,9 +164,7 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/harness/KeywordFeatureInte
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/harness/PatternId.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/http/HttpRequestBodies.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/CoreHeadlessApplicationCoordinator.java
-bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/EdtRuntimeBootstrap.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/EdtRuntimeBootstrapException.java
-bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/HeadlessApplication.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/HeadlessApplicationCoordinator.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/VibePreferenceInitializer.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/java/probe/DiagnosticsMapper.java

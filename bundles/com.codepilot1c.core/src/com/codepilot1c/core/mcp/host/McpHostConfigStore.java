@@ -3,6 +3,7 @@ package com.codepilot1c.core.mcp.host;
 import org.eclipse.core.runtime.preferences.IEclipsePreferences;
 import org.eclipse.core.runtime.preferences.InstanceScope;
 
+import com.codepilot1c.core.internal.HeadlessModeSignal;
 import com.codepilot1c.core.internal.VibeCorePlugin;
 import com.codepilot1c.core.logging.VibeLogger;
 import com.codepilot1c.core.settings.SecureStorageUtil;
@@ -48,14 +49,8 @@ public class McpHostConfigStore {
             VibePreferenceConstants.PREF_MCP_HOST_SESSION_IDLE_TIMEOUT_SECONDS,
             cfg.getSessionIdleTimeoutSeconds()));
 
-        String token = SecureStorageUtil.retrieveSecurely(TOKEN_SECURE_KEY, ""); //$NON-NLS-1$
-        if (token.isBlank()) {
-            token = McpHostConfig.generateToken();
-            SecureStorageUtil.storeSecurely(TOKEN_SECURE_KEY, token);
-        }
-        cfg.setBearerToken(token);
-
         applySystemOverrides(cfg);
+        cfg.setBearerToken(HeadlessModeSignal.isActive() ? headlessBearerToken() : loadGuiToken());
         cfg.setAuthMode(McpHostConfig.AuthMode.BEARER_ONLY);
         cfg.setLlmEnabled(false);
         return cfg;
@@ -124,10 +119,21 @@ public class McpHostConfigStore {
             }
         }
 
-        String bearer = System.getProperty("codepilot.mcp.host.http.bearerToken"); //$NON-NLS-1$
-        if (bearer != null && !bearer.isBlank()) {
-            cfg.setBearerToken(bearer.trim());
+    }
+
+    public static String headlessBearerToken() {
+        String token = System.getenv("CODEPILOT_MCP_BEARER_TOKEN"); //$NON-NLS-1$
+        return token == null ? "" : token.trim(); //$NON-NLS-1$
+    }
+
+    private static String loadGuiToken() {
+        String token = SecureStorageUtil.retrieveSecurely(TOKEN_SECURE_KEY, ""); //$NON-NLS-1$
+        if (token.isBlank()) {
+            token = McpHostConfig.generateToken();
+            SecureStorageUtil.storeSecurely(TOKEN_SECURE_KEY, token);
         }
+        String bearer = System.getProperty("codepilot.mcp.host.http.bearerToken"); //$NON-NLS-1$
+        return bearer != null && !bearer.isBlank() ? bearer.trim() : token;
     }
 
     private String coalesce(String primary, String secondary) {

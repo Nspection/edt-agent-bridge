@@ -8,7 +8,7 @@ import org.eclipse.core.runtime.Platform;
 import org.osgi.framework.Bundle;
 
 import com.codepilot1c.core.edt.metadata.EdtMetadataGateway;
-import com.codepilot1c.core.edt.metadata.MetadataOperationException;
+import com.codepilot1c.core.internal.HeadlessModeSignal;
 
 /**
  * EDT-backed runtime boundary for MCP readiness and discovery metadata.
@@ -96,14 +96,7 @@ public final class DefaultMcpRuntimeInfoGateway implements McpRuntimeInfoGateway
 
     @Override
     public String mode() {
-        return isHeadless()
-            ? "headless" //$NON-NLS-1$
-            : "gui"; //$NON-NLS-1$
-    }
-
-    private boolean isHeadless() {
-        return Boolean.parseBoolean(System.getProperty("codepilot1c.headless", "false")) //$NON-NLS-1$ //$NON-NLS-2$
-                || "com.codepilot1c.core.headless".equals(System.getProperty("eclipse.application")); //$NON-NLS-1$ //$NON-NLS-2$
+        return HeadlessModeSignal.isActive() ? "headless" : "gui"; //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     private McpSemanticReadinessProbe probe() {

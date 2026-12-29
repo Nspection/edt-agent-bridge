@@ -90,20 +90,10 @@ public class VibeCorePlugin extends Plugin {
         // Initialize HTTP client factory
         httpClientFactory = new DefaultHttpClientFactory();
 
-        // Configure VibeLogger for development (DEBUG level + file logging)
-        VibeLogger vibeLogger = VibeLogger.getInstance();
-        vibeLogger.setMinLevel(VibeLogger.Level.DEBUG);
-        vibeLogger.setLogToFile(true);
-        vibeLogger.setLogToEclipse(true);
-
-        logInfo("EDT Agent Bridge Core plugin started"); //$NON-NLS-1$
-        vibeLogger.info("Core", "VibeLogger initialized. Log file: %s", vibeLogger.getLogFilePath()); //$NON-NLS-1$ //$NON-NLS-2$
-
-        WorkspaceProjectBootstrap.importConfiguredProjects();
-
-        // The official headless application owns its host lease. GUI startup keeps using the
-        // existing UI startup path, while core remains the lifecycle owner for shutdown.
-        if (!isHeadlessApplication()) {
+        // Headless startup initializes workspace-backed logging only after acquiring the lock.
+        if (!HeadlessModeSignal.isActive()) {
+            VibeLogger vibeLogger = initializeWorkspaceLogging();
+            WorkspaceProjectBootstrap.importConfiguredProjects();
             CompletableFuture.runAsync(() -> {
                 try {
                     McpHostManager.getInstance().startIfEnabled();
@@ -285,17 +275,23 @@ public class VibeCorePlugin extends Plugin {
     }
 
     /** Starts the existing MCP host through the core plug-in lifecycle for the headless app. */
-    public static McpHostManager.ApplicationHostLease startHeadlessMcpHost() {
+    public static McpHostManager.ApplicationHostLease startHeadlessMcpHost(int port) {
         if (plugin == null) {
             throw new IllegalStateException("Core plug-in is not active"); //$NON-NLS-1$
         }
-        return McpHostManager.getInstance().startForApplication();
+        initializeWorkspaceLogging();
+        WorkspaceProjectBootstrap.importConfiguredProjects();
+        return McpHostManager.getInstance().startForApplication(port);
     }
 
-    private static boolean isHeadlessApplication() {
-        return Boolean.parseBoolean(System.getProperty(HeadlessModeSignal.HEADLESS_PROPERTY, "false")) //$NON-NLS-1$
-                || HeadlessModeSignal.APPLICATION_ID.equals(
-                        System.getProperty(HeadlessModeSignal.ECLIPSE_APPLICATION_PROPERTY));
+    private static VibeLogger initializeWorkspaceLogging() {
+        VibeLogger vibeLogger = VibeLogger.getInstance();
+        vibeLogger.setMinLevel(VibeLogger.Level.DEBUG);
+        vibeLogger.setLogToFile(true);
+        vibeLogger.setLogToEclipse(true);
+        logInfo("EDT Agent Bridge Core plugin started"); //$NON-NLS-1$
+        vibeLogger.info("Core", "VibeLogger initialized. Log file: %s", vibeLogger.getLogFilePath()); //$NON-NLS-1$ //$NON-NLS-2$
+        return vibeLogger;
     }
 
     /**

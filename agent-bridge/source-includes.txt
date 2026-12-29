@@ -280,6 +280,8 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/evaluation/trace/TraceWrit
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/http/DefaultHttpClientFactory.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/http/HttpClientConfig.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/http/HttpClientFactory.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/EdtRuntimeBootstrap.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/HeadlessApplication.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/HeadlessModeSignal.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/VibeCorePlugin.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/internal/WorkspaceProjectBootstrap.java
