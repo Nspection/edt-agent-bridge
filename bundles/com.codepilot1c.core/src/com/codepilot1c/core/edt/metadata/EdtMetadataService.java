@@ -606,7 +606,7 @@ public class EdtMetadataService {
     private static final java.util.Set<String> FORM_OPERATIONS=java.util.Set.of(
             "setformprops","setformproperties","setform","addgroup","creategroup",
             "addfield","createfield","addtable","createtable","adddecoration","setitemprops",
-            "setitem","updateitem","set","removeitem","deleteitem",
+            "setitem","updateitem","set","restoreitem","removeitem","deleteitem",
             "moveitem","addcommand","createcommand","removecommand","removecolumn",
             "addbutton","createbutton","addeventhandler","seteventhandler","removeeventhandler");
 
@@ -722,6 +722,10 @@ public class EdtMetadataService {
                         "Form already exists: " + request.formFqn(), false);
             }
             Form model = resolveManagedFormModel(basic, request.formFqn());
+            if (FormPropertyHistory.restoring(request)) {
+                if (!attributes.isEmpty()) throw new IllegalArgumentException("Restore must run alone");
+                return FormPropertyHistory.restore(request,model,false);
+            }
             validateDecorationLayout(model, request.operations(), txConfiguration);
             if (!attributes.isEmpty()) validateAttributeSequence(model, attributes);
             Form validationForm = model;
@@ -828,6 +832,8 @@ public class EdtMetadataService {
         }
 
         List<PendingStub> pendingStubs = new ArrayList<>();
+        var history = new ArrayList<FormPropertyHistory.Change>();
+        boolean restoring = FormPropertyHistory.restoring(request);
         String[] formContentFqn = new String[1];
         List<String> operationSummaries = executeWrite(project, transaction -> {
             Configuration txConfiguration = toTransactionConfigurationOrNull(transaction, configuration);
@@ -842,15 +848,39 @@ public class EdtMetadataService {
             String actualTop = BmObjectHelper.safeTopFqn((IBmObject) formModel);
             if (formContentFqn[0] == null || formContentFqn[0].isBlank() || !formContentFqn[0].equals(actualTop))
                 throw new MetadataOperationException(MetadataOperationCode.EDT_TRANSACTION_FAILED, "Managed form external BM scope does not match its native FQN", false);
+            if (restoring) return FormPropertyHistory.restore(request,formModel,true);
+            var prior = new LinkedHashMap<Integer,FormPropertyHistory.Snapshot>();
+            for (var op : request.operations()) {
+                if (!java.util.Set.of("setitemprops","setitem","updateitem","set").contains(normalizeToken(asString(op.get("op"))))) continue;
+                FormItem target;
+                try { target = resolveRequiredItem(formModel,op); }
+                catch (MetadataOperationException missing) { continue; } // May be created earlier in this batch.
+                prior.putIfAbsent(target.getId(),FormPropertyHistory.capture(request,target));
+            }
             List<String> applied = applyFormModelOperations(formModel, request.operations(), pendingStubs, txConfiguration);
             initializeFormInterface(project, formModel);
+            prior.forEach((id,before) -> {
+                FormItem target = FormItemTree.find(formModel,id,null);
+                if (target!=null) history.add(new FormPropertyHistory.Change(before,FormPropertyHistory.capture(request,target)));
+            });
             return applied;
         });
 
+        if (restoring && operationSummaries.isEmpty())
+            return new UpdateFormModelResult(request.projectName(),request.formFqn(),0,List.of(),null);
         String topLevelFqn = extractTopLevelFqn(request.formFqn());
         try {
             if (!forceExportFormContent(project, formContentFqn[0], opId)) throw new IllegalStateException("Managed form export did not settle");
             verifyObjectPersisted(project, request.formFqn(), opId);
+            if (restoring) {
+                executeRead(project, tx -> {
+                    var resolved = resolveObjectForTransaction(project, asPlatformTransaction(tx),
+                            toTransactionConfigurationOrNull(tx, configuration),request.formFqn());
+                    var form = resolveManagedFormModel((BasicForm)resolved,request.formFqn());
+                    FormPropertyHistory.verify(request,form);
+                    return Boolean.TRUE;
+                });
+            }
         } catch (RuntimeException failure) {
             throw new com.codepilot1c.core.edt.forms.FormModelExportException(request.projectName(), request.formFqn(), opId, operationSummaries.size(), failure);
         }
@@ -895,12 +925,17 @@ public class EdtMetadataService {
                 Integer.valueOf(stubOutcome.written().size()),
                 Integer.valueOf(stubOutcome.skippedExisting().size()));
 
+        var snapshots = new LinkedHashMap<Integer,String>();
+        for (var change : history) {
+            String snapshot = FormPropertyHistory.remember(change);
+            if (snapshot != null) snapshots.put(change.before().identity().id(),snapshot);
+        }
         return new UpdateFormModelResult(
                 request.projectName(),
                 request.formFqn(),
                 operationSummaries.size(),
                 operationSummaries,
-                stubOutcome.toReport());
+                stubOutcome.toReport(),snapshots);
     }
 
     /**
@@ -1785,6 +1820,16 @@ public class EdtMetadataService {
     }
 
     private void collectEditableScalars(EObject target, String prefix, Map<String, Map<String, Object>> result) {
+        for (String key : List.of("font","textColor")) {
+            if (LabelAppearance.key(target,key)==null) continue;
+            var feature = target.eClass().getEStructuralFeature(key);
+            var info = new LinkedHashMap<String,Object>();
+            info.put("key",prefix+key);
+            info.put("model_is_set",target.eIsSet(feature));
+            info.put("type",LabelAppearance.type(key));
+            info.put("current",LabelAppearance.read(target.eGet(feature)));
+            result.put(prefix+key,info);
+        }
         for (String name : List.of("picture", "titleDataPath")) {
             String type = bindingType(target, name);
             if (type == null) continue;
@@ -3739,6 +3784,11 @@ public class EdtMetadataService {
                 }
                 continue;
             }
+            String appearance = LabelAppearance.key(target,key);
+            if (appearance != null) {
+                LabelAppearance.set(target,appearance,value,configuration,context==null && configuration==null && explicitClear);
+                continue;
+            }
             if (explicitClear && applyFormBinding(target, normalized, value, context, configuration)) continue;
             if (explicitClear && value == null) {
                 clearFormProperty(target, key);
@@ -5257,6 +5307,10 @@ public class EdtMetadataService {
                 continue;
             }
             if (feature instanceof EReference reference && reference.isContainment()) {
+                if (LabelAppearance.key(object,feature.getName()) != null) {
+                    Object appearance = LabelAppearance.read(object.eGet(feature));
+                    if (appearance != null) result.put(feature.getName(),appearance);
+                }
                 if (bindingType(object, feature.getName()) != null) {
                     String binding = bindingValue(object.eGet(feature));
                     if (binding != null) result.put(feature.getName(), binding);
@@ -5277,7 +5331,7 @@ public class EdtMetadataService {
                 result.put(feature.getName(), simplified);
             }
         }
-        if (object instanceof FormGroup || object instanceof Decoration) {
+        if (object instanceof FormGroup || object instanceof Decoration || object instanceof FormField field && field.getExtInfo() instanceof com._1c.g5.v8.dt.form.model.LabelFieldExtInfo) {
             EObject extension = formExtension(object);
             if (extension != null) {
                 result.put("extInfoType", extension.eClass().getName());

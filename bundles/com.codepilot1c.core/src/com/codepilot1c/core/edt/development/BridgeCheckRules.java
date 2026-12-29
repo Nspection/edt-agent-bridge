@@ -25,7 +25,7 @@ import org.eclipse.core.resources.ResourcesPlugin;
  */
 public final class BridgeCheckRules {
     static final String OWNER = "com.codepilot1c.core";
-    private static final CheckUid CATEGORY = new CheckUid("bridge.dynamic", OWNER);
+    private static final CheckUid CATEGORY = new CheckUid("bridge.dynamic", "CP");
     private static final Map<ICheckRepository,List<Provider>> registered = new IdentityHashMap<>();
     private static final Map<ICheckRepository,Map<String,String>> failures = new IdentityHashMap<>();
     private static final Map<String,Provider> built = new LinkedHashMap<>();

@@ -48,9 +48,11 @@ public class MutateFormModelTool extends AbstractTool {
                     "properties": {
                       "op": {
                         "type": "string",
-                        "enum": ["set_form_props", "add_group", "add_decoration", "add_field", "add_table", "add_command", "remove_command", "remove_column", "add_button", "set_item", "remove_item", "move_item", "add_event_handler", "set_event_handler", "remove_event_handler"],
+                        "enum": ["set_form_props", "add_group", "add_decoration", "add_field", "add_table", "add_command", "remove_command", "remove_column", "add_button", "set_item", "restore_item", "remove_item", "move_item", "add_event_handler", "set_event_handler", "remove_event_handler"],
                         "description": "Visual form operation. add_decoration creates a native Picture or Label Decoration. add_field creates a simple UI field; add_table creates a Table item and, with data_path to a ValueTable/ValueTree/tabular attribute, auto-generates its columns. Neither creates the form attribute — create attributes with apply_form_recipe first."
                       },
+                      "snapshot_id": {"type":"string","description":"Session snapshot returned by set_item. Use restore_item alone with restore_properties and the exact validation token."},
+                      "restore_properties": {"type":"array","items":{"enum":["title","formatted","extInfo.formatted"]}},
                       "data_path": {
                         "type": "string",
                         "description": "For add_field/add_table/set_item, data_path must reference an existing form attribute. For add_table point it at a ValueTable/ValueTree/tabular attribute to auto-generate columns. Use inspect_form_layout to confirm names."
@@ -141,7 +143,7 @@ public class MutateFormModelTool extends AbstractTool {
 
     @Override
     public String getDescription() {
-        return "Меняет visual items существующей формы; Для новых реквизитов используйте apply_form_recipe. В set_item свойство со значением null явно снимает допускающую очистку настройку, в том числе опциональный EBooleanObject и скаляр extInfo. Отсутствующий ключ сохраняет значение, false задаёт ложь. add_field принимает путь вида Строки[0].Масса. В set_item доступны picture (CommonPicture.Имя), extInfo.pictureSize (Stretch), extInfo.titleDataPath (имя реквизита или путь до RowsCount). Прямое присваивание и очистка ссылок extInfo.valuesPicture, rowsPicture, rowPictureDataPath через set_item не поддерживаются, используйте редактор формы EDT."; //$NON-NLS-1$
+        return "Меняет visual items существующей формы; Для новых реквизитов используйте apply_form_recipe. В set_item свойство со значением null явно снимает допускающую очистку настройку, в том числе опциональный EBooleanObject и скаляр extInfo. Отсутствующий ключ сохраняет значение, false задаёт ложь. add_field принимает путь вида Строки[0].Масса. Для LabelField используйте extInfo.font, extInfo.textColor или StyleItem.<имя>. Для отката title и formatted используйте restore_item по snapshot_id после edt_validate_request. В set_item доступны picture (CommonPicture.Имя), extInfo.pictureSize (Stretch), extInfo.titleDataPath (имя реквизита или путь до RowsCount). Прямое присваивание и очистка ссылок extInfo.valuesPicture, rowsPicture, rowPictureDataPath через set_item не поддерживаются, используйте редактор формы EDT."; //$NON-NLS-1$
     }
 
     @Override

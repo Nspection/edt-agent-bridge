@@ -847,6 +847,16 @@ public class EdtRuntimeService {
         return java.util.Map.of("project",projectName,"name",java.util.Objects.toString(base.getName(),""),"uuid",java.util.Objects.toString(base.getUuid(),""),"connected",Boolean.TRUE.equals(connection),"equality",name,"configuration_synchronized","EQUAL".equals(name),"checked_at",java.time.Instant.now().toString(),"application_migrations_verified",false);
     }
 
+    public java.util.Map<String,Object> sessionState(String projectName) throws Exception {
+        var state = new java.util.LinkedHashMap<>(synchronizationState(projectName));
+        var base = resolveDefaultInfobase(projectName);
+        boolean same = base.getUuid() != null && base.getUuid().toString().equalsIgnoreCase((String)state.get("uuid"));
+        String connection = same && base.getConnectionString() != null ? base.getConnectionString().asConnectionString() : null;
+        state.putAll(com.codepilot1c.core.edt.development.InfobaseSessions.inspect(connection, Boolean.TRUE.equals(state.get("connected"))));
+        if (!same || fullReloadRequired(base)) state.put("incremental_update_ready",false);
+        return state;
+    }
+
     public void applyAccessSettings(RuntimeExecutionCommandBuilder builder, AccessSettings settings) {
         if (builder == null || settings == null) {
             return;

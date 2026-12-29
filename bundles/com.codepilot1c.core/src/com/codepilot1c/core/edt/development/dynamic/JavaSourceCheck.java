@@ -108,6 +108,20 @@ public final class JavaSourceCheck extends BasicCheck<Void> {
         return values;
     }
 
+    private static org.eclipse.xtext.nodemodel.ICompositeNode root(EObject object) {
+        if (object.eResource() instanceof org.eclipse.xtext.resource.XtextResource resource
+                && resource.getParseResult() != null) return resource.getParseResult().getRootNode();
+        throw new IllegalArgumentException("BSL source text is unavailable");
+    }
+
+    static com.e1c.g5.v8.dt.check.DirectLocation location(EObject object, int offset, int length) {
+        var node = root(object);
+        if (offset < 0 || length <= 0 || offset > node.getTotalLength() - length)
+            throw new IllegalArgumentException("Range outside BSL source");
+        int line = org.eclipse.xtext.nodemodel.util.NodeModelUtils.getLineAndColumn(node, offset).getLine();
+        return new com.e1c.g5.v8.dt.check.DirectLocation(offset, length, line, object);
+    }
+
     private final class Sink implements ResultSink {
         private final ResultAcceptor acceptor;
         private final EObject current;
@@ -127,6 +141,12 @@ public final class JavaSourceCheck extends BasicCheck<Void> {
             acceptor.addIssue(text(message), anchor == null ? current : anchor);
         }
 
+        @Override
+        public void addIssue(String message, int offset, int length) {
+            acceptor.addIssue(new com.e1c.g5.v8.dt.check.BslDirectLocationIssue(
+                    text(message), location(current, offset, length)));
+        }
+
         private String text(String message) {
             if (message == null || message.isBlank()) return rule.message();
             return message.length() > 2000 ? message.substring(0, 2000) : message;
@@ -142,6 +162,11 @@ public final class JavaSourceCheck extends BasicCheck<Void> {
             this.object = object;
             this.parameters = parameters;
             this.monitor = monitor;
+        }
+
+        @Override
+        public String sourceText() {
+            return root(object).getText();
         }
 
         @Override
