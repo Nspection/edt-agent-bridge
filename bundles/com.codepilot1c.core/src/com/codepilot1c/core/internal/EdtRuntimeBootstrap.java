@@ -42,6 +42,8 @@ final class EdtRuntimeBootstrap {
         // here, after owning the workspace, because no workbench startup will do so.
         if (Boolean.getBoolean("e1c.wiring.managedInitialization")) {
             ServiceInitialization.startInitialization();
+            // Wait before exposing MCP so an immediate stop cannot unload providers during startup.
+            ServiceInitialization.join();
         }
     }
 }
