@@ -107,7 +107,6 @@ import com._1c.g5.v8.dt.form.model.Visible;
 import com._1c.g5.v8.dt.mcore.Command;
 import com._1c.g5.v8.dt.mcore.CommandGroup;
 import com._1c.g5.v8.dt.form.service.item.FormNewItemDescriptor;
-import com._1c.g5.v8.dt.form.service.datasourceinfo.IDataSourceInfoAssociationService;
 import com._1c.g5.v8.dt.form.service.item.IFormItemManagementService;
 import com._1c.g5.v8.dt.form.service.item.IFormItemTypeInformationService;
 import com._1c.g5.v8.dt.mcore.DateQualifiers;
@@ -3847,10 +3846,15 @@ public class EdtMetadataService {
 
     private void requireResolvedBinding(Form form, DataPath dataPath, String requestedPath) {
         try {
-            Object injector = resolveFormInjector(requireBundle(FORM_BUNDLE_ID));
-            var sources = (IDataSourceInfoAssociationService) resolveInjectorService(
-                    injector, IDataSourceInfoAssociationService.class);
-            if (!sources.isPathResolved(form, dataPath)) {
+            Bundle formBundle = requireBundle(FORM_BUNDLE_ID);
+            Object injector = resolveFormInjector(formBundle);
+            // The data source service package is private to the EDT form bundle.
+            Class<?> sourceService = formBundle.loadClass(
+                    "com._1c.g5.v8.dt.form.service.datasourceinfo.IDataSourceInfoAssociationService");
+            Object sources = resolveInjectorService(injector, sourceService);
+            Object resolved = sourceService.getMethod("isPathResolved", Form.class, AbstractDataPath.class)
+                    .invoke(sources, form, dataPath);
+            if (!Boolean.TRUE.equals(resolved)) {
                 throw new MetadataOperationException(MetadataOperationCode.METADATA_NOT_FOUND,
                         "Form binding path not found: " + requestedPath, false);
             }
