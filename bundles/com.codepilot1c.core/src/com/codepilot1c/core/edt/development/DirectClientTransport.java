@@ -41,9 +41,14 @@ public final class DirectClientTransport {
   }
  }
  static boolean canReconnect(Map<String,Object> result){
-  return activeWindowWithoutReply(result) && Boolean.FALSE.equals(result.get("action_dispatched"))
-    && Boolean.FALSE.equals(result.get("outcome_unknown")) && "not_dispatched".equals(result.get("execution_state"))
-    && result.get("diagnostics") instanceof Map<?,?> data && Boolean.TRUE.equals(data.get("observation_reconnect_available"));
+  if(!Boolean.FALSE.equals(result.get("outcome_unknown")) || !(result.get("diagnostics") instanceof Map<?,?> data)
+    || !Boolean.TRUE.equals(data.get("observation_reconnect_available")))return false;
+  boolean noAction=Boolean.FALSE.equals(result.get("action_dispatched")) && "not_dispatched".equals(result.get("execution_state"));
+  if(activeWindowWithoutReply(result))return noAction;
+  boolean moved=Boolean.TRUE.equals(result.get("action_dispatched")) && "partial_completed".equals(result.get("execution_state"));
+  return (noAction || moved) && silentTimeout(result) && Boolean.TRUE.equals(data.get("interrupted_table_read"))
+    && "read".equals(data.get("last_rpc_kind")) && ("GET_CURRENT_ROW".equals(data.get("last_rpc_method"))
+    || "GET_SELECTED_ROWS".equals(data.get("last_rpc_method")));
  }
  static boolean shouldClose(Map<String,Object> result){if(canReconnect(result))return false;Object health=result.get("transport_state");if(health!=null)return "broken".equals(health);return Set.of("outcome_unknown","transport_failed").contains(result.getOrDefault("state",""));}
  static void describeRecovery(Map<String,Object> result,String clientId){
@@ -54,16 +59,21 @@ public final class DirectClientTransport {
   if(canReconnect(result)){
    result.put("next_call",RuntimeConsentPolicy.call("edt_form_state",Map.of("transport","testclient","view","elements","client_id",clientId)));
    result.put("recovery","observe_original_client");
-   result.put("message","Original action was not sent. Observe the same owned client on a fresh connection. Old snapshots are invalid. No action is replayed.");
+   if(!notDispatched)result.put("message","Table read interrupted. Cursor or selection may have changed. Observe the original client on a fresh connection. No action is replayed.");
+   else result.put("message","Original action was not sent. Observe the same owned client on a fresh connection. Old snapshots are invalid. No action is replayed.");
   }else if(notDispatched){
    result.put("recovery","restart_owned_client_then_observe_and_retry");
    result.put("message","The TestClient connection broke before the UI action was sent. Check status, clean up the owned client, start a new client on the same base, and observe the form again before retrying. The original result is terminal.");
   }
  }
  static boolean activeWindowWithoutReply(Map<String,Object> outcome){
+  return silentTimeout(outcome) && outcome.get("diagnostics") instanceof Map<?,?> data
+    && "GET_ACTIVE_WINDOW".equals(data.get("last_rpc_method"));
+ }
+ private static boolean silentTimeout(Map<String,Object> outcome){
   if(!"broken".equals(outcome.get("transport_state")) || !(outcome.get("diagnostics") instanceof Map<?,?> data))return false;
   Object bytes=data.get("last_rpc_bytes_received");
-  return "wire_timeout".equals(data.get("failure_kind")) && "GET_ACTIVE_WINDOW".equals(data.get("last_rpc_method"))
+  return "wire_timeout".equals(data.get("failure_kind"))
    && "incomplete_exchange".equals(data.get("last_rpc_phase"))
    && Boolean.TRUE.equals(data.get("last_rpc_socket_send_completed"))
    && bytes instanceof Number count && count.doubleValue()==0;

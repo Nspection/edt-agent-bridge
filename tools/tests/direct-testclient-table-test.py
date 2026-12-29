@@ -80,6 +80,127 @@ class Tables(unittest.TestCase):
   w.cols.extend({"name": f"Filler{i}", "title": f"Filler {i}", "key": f"filler-{i}",
                  "handle": f"h-{i}", "class": "EditField", "type": "InputField"} for i in range(count - len(w.cols)))
   return w
+ def test_cursor_read_never_requests_selection(self):
+  for single in (False, True):
+   w=Fake([{"Key":"A"},{"Key":"B"},{"Key":"C"}])
+   w.single=single
+   w.index=1
+   out=self.engine(w).run(request("table_read",columns=["Key"],read_mode="cursor",
+                                   expect_count=3,_selection_mode="SINGLE_ROW" if single else "MULTI_ROW"))
+   self.assertTrue(out["postcondition_verified"])
+   self.assertEqual(out["rows"],[{"Key":key} for key in "ABC"])
+   self.assertEqual(w.index,1)
+   self.assertFalse(set(w.rpcs) & {"GET_SELECTED_ROWS","SELECT_ALL_ROWS","DESELECT_ALL_ROWS"})
+   self.assertIsNone(out["selection_restored"])
+
+ def test_cursor_slice_stops_without_claiming_a_total(self):
+  w=Fake([{"Key":str(i)} for i in range(100)])
+  out=self.engine(w).run(request("table_read",columns=["Key"],read_mode="cursor",offset=1,max_rows=2))
+  self.assertTrue(out["success"])
+  self.assertEqual(out["rows"],[{"Key":"1"},{"Key":"2"}])
+  self.assertFalse(out["complete"])
+  self.assertIsNone(out["row_count"])
+  self.assertTrue(out["truncated"])
+  self.assertLess(w.rpcs.count("GOTO_NEXT_ROW"),6)
+  self.assertEqual(w.index,0)
+  self.assertNotIn("GET_SELECTED_ROWS",w.rpcs)
+
+ def test_cursor_empty_uses_no_selection_rpc_and_verifies_absent_cursor(self):
+  w=Fake()
+  out=self.engine(w).run(request("table_read",columns=["Key"],read_mode="cursor",expect_count=0))
+  self.assertTrue(out["postcondition_verified"],out)
+  self.assertTrue(out["complete"])
+  self.assertEqual(out["row_count"],0)
+  self.assertTrue(out["current_row_restored"])
+  self.assertIsNone(out["selection_restored"])
+  self.assertNotIn("GET_SELECTED_ROWS",w.rpcs)
+
+ def test_cursor_read_does_not_fall_back_to_selection_when_ordinal_unproven(self):
+  w=Fake([{"Key":key} for key in "AABC"])
+  for row in w.rows:row.pop("N")
+  w.index=2
+  out=self.engine(w).run(request("table_read",columns=["Key"],read_mode="cursor",max_rows=1))
+  self.assertFalse(out["success"],out)
+  self.assertFalse(out["current_row_restored"])
+  self.assertIsNone(out["selection_restored"])
+  self.assertNotIn("GOTO_ROW",w.rpcs)
+
+ def test_exact_path_table_read_on_deep_form_rechecks_identity(self):
+  w=Fake([{"Key":"A"},{"Key":"B"}])
+  w.table.update(key="form.Lines")
+  w.form=lambda: ({"key":"window"},{"key":"form","handle":"form-h"},{"title":"Card","form_name":"Document.Card"})
+  w.collection=lambda guid,key,middle=None: [w.table] if key=="form" else w.cols
+  w.table_items=lambda form: self.fail("must not scan unrelated branches")
+  w.postcondition=lambda request: {"success":True,"values":{}}
+  obs=w.capture({"view":"table","element_paths":[["Lines"]],"table":"Lines","columns":["Key"]})
+  self.assertEqual(obs["table"]["current_row"],{"Key":"A"})
+  action=request("table_read",columns=["Key"],read_mode="cursor",max_rows=1,
+                 snapshot_id=obs["snapshot_id"],expected_window="Card",expected_form="Document.Card")
+  self.assertEqual(w.act(action)["table"]["rows"],[{"Key":"A"}])
+  w.table["handle"]="replaced"
+  w.rpcs.clear()
+  with self.assertRaises(worker.Rejected):w.act(action)
+  self.assertNotIn("GOTO_FIRST_ROW",w.rpcs)
+
+ def scoped_table_page_change(self, trigger, **params):
+  w=Fake([{"Key":key} for key in "ABC"])
+  w.identity=lambda:None
+  w.table.update(key="form.Pages.Active.Lines")
+  pages={"name":"Pages","key":"form.Pages","class":"Group","type":"Pages","handle":"pages-h"}
+  page={"name":"Active","key":"form.Pages.Active","class":"Group","type":"Page","handle":"page-h"}
+  other=dict(page, name="Other", key="form.Pages.Other", handle="other-h")
+  active=page
+  w.guids.GET_CURRENT_PAGE="GET_CURRENT_PAGE"
+  w.wire.decode_collection=lambda raw,key:raw
+  w.form=lambda: ({"key":"window"},{"key":"form","handle":"form-h"},{"title":"Card","form_name":"Document.Card"})
+  w.collection=lambda guid,key: {"form":[pages],pages["key"]:[page,other],page["key"]:[w.table],w.table["key"]:w.cols}[key]
+  send=w.send
+  collection=w.collection
+  after_switch=[]
+  def collect(guid,key):
+   if active is other and key==w.table["key"]:after_switch.append(guid)
+   return collection(guid,key)
+  w.collection=collect
+  def change_page(guid,*args,**kwargs):
+   nonlocal active
+   if guid=="GET_CURRENT_PAGE":return [active]
+   result=send(guid,*args,**kwargs)
+   if guid==trigger:active=other
+   return result
+  w.send=change_page
+  observed={"view":"table","element_paths":[["Pages","Active","Lines"]],"table":"Lines","columns":["Key"]}
+  obs=w.capture(observed)
+  w.rpcs.clear()
+  req=request("table_read",columns=["Key"],expect_count=3,
+              snapshot_id=obs["snapshot_id"],expected_window="Card",expected_form="Document.Card",**params)
+  with self.assertRaisesRegex(worker.Rejected,"inactive page"):w.act(req)
+  self.assertIn(trigger,w.rpcs)
+  self.assertEqual(w.rpcs[w.rpcs.index(trigger)+1:],[])
+  with self.assertRaisesRegex(worker.Rejected,"inactive page"):w.capture(observed)
+  self.assertEqual(after_switch,[])
+  self.assertEqual(w.rpcs[w.rpcs.index(trigger)+1:],[])
+
+ def test_scoped_table_rejects_page_change_during_cursor_traversal(self):
+  self.scoped_table_page_change("GOTO_FIRST_ROW",read_mode="cursor")
+
+ def test_scoped_table_rejects_page_change_during_bulk_selection(self):
+  self.scoped_table_page_change("GET_SELECTED_ROWS",_selection_mode="MULTI_ROW")
+
+ def test_cursor_starts_on_unfocused_table_without_claiming_restore(self):
+  w=Fake([{"Key":"A"},{"Key":"B"}])
+  send=w.send
+  def unfocused(guid,*args,**kwargs):
+   if guid=="GET_CURRENT_ROW" and "GOTO_FIRST_ROW" not in w.rpcs:return []
+   return send(guid,*args,**kwargs)
+  w.send=unfocused
+  out=w.dispatch(request("table_read",columns=["Key"],read_mode="cursor",max_rows=2))
+  self.assertTrue(out["success"],out)
+  self.assertFalse(out["had_current_row"])
+  self.assertFalse(out["current_row_restored"])
+  self.assertEqual(out["rows"],[{"Key":"A"},{"Key":"B"}])
+  self.assertNotIn("GET_SELECTED_ROWS",w.rpcs)
+  self.assertNotIn("DESELECT_ALL_ROWS",w.rpcs)
+
  def test_single_row_read_preserves_cursor_and_selection(self):
   w=self.wide([{"Key":"A"},{"Key":"B"},{"Key":"C"}],130)
   w.single=True

@@ -17,14 +17,23 @@ class TableEngine:
     MAX_COLUMN_NODES = 1024
     MAX_COLUMNS = 512
 
-    def __init__(self, worker, rejected):
+    def __init__(self, worker, rejected, scoped_guard=None):
         self.w, self.Rejected = worker, rejected
+        self.scoped_guard = scoped_guard
+
+    def verify_scope(self):
+        if self.scoped_guard is not None:
+            self.scoped_guard()
 
     def flag(self, guid, item):
+        self.verify_scope()
         return self.w.wire.decode_bool(self.w.send(guid, item["key"], middle=b"\xe1", handle=item["handle"]))
 
     def guard(self, signature):
-        window, form, public = self.w.form()
+        if self.scoped_guard is not None:
+            self.verify_scope()
+            return
+        window, form, _ = self.w.form()
         if (window["key"], (form or {}).get("handle")) != signature:
             raise self.Rejected("Active form changed during table operation")
 
@@ -39,9 +48,9 @@ class TableEngine:
             prior = self.w.one(snapshot["elements"], name, {"Table"})
             if (prior["key"], prior["handle"]) != (table["key"], table["handle"]):
                 raise self.Rejected("Table changed since observation")
+        signature = (window["key"], (form or {}).get("handle"))
         if self.flag(self.w.guids.CURRENT_VISIBLE, table) is not True:
             raise self.Rejected("Table is hidden or visibility is unknown")
-        signature = (window["key"], (form or {}).get("handle"))
         columns, pending, visited = [], deque([(table["key"], 0)]), set()
         count = 0
         while pending:
@@ -53,6 +62,7 @@ class TableEngine:
             if len(visited) >= self.MAX_COLUMN_CONTAINERS:
                 self.column_limit(self.MAX_COLUMN_CONTAINERS, "containers including the table")
             visited.add(parent)
+            self.verify_scope()
             for item in self.w.collection(self.w.guids.GET_CHILD_OBJECTS, parent):
                 count += 1
                 if count > self.MAX_COLUMN_NODES:
@@ -88,11 +98,13 @@ class TableEngine:
         return tuple(map(int, version.split("."))) >= (8, 5, 1, 0)
 
     def navigate(self, table, guid, middle=b"\xe1", pad=None):
+        self.verify_scope()
         return self.w.send(guid, table["key"], middle=middle, handle=table["handle"], pad=pad, ui_effect=True)
 
     def selected_current(self, table):
         # Legacy-compatible: select the actual cursor, then verify ONE selected descriptor.
         self.navigate(table,self.w.guids.GOTO_ROW,self.w.wire.mk_gotorow())
+        self.verify_scope()
         rows=self.w.wire.decode_rows(self.w.send(self.w.guids.GET_SELECTED_ROWS,table["key"],middle=b"\xe0\x4b\x55",handle=table["handle"]))
         if len(rows)!=1:raise RowsUnproven("Cannot prove exactly one selected current row")
         return rows[0]
@@ -160,6 +172,7 @@ class TableEngine:
         return actual,None
 
     def current(self, table, *, strict_empty=False):
+        self.verify_scope()
         self.w.stage = "table.current_row"
         guid = self.w.guids.GET_CURRENT_ROW
         raw = self.w.send(guid, table["key"], middle=b"\xe0\x4b\x55", handle=table["handle"])
@@ -173,24 +186,30 @@ class TableEngine:
         return None
 
     def selection(self, table):
+        self.verify_scope()
         self.w.stage = "table.selected_rows"
         return self.w.wire.decode_rows(self.w.send(self.w.guids.GET_SELECTED_ROWS, table["key"],
                                                   middle=b"\xe0\x4b\x55", handle=table["handle"]))
 
+    def change_selection(self, table, guid):
+        self.verify_scope()
+        self.w.mutate(guid, table["key"], handle=table["handle"])
+
     def cursor_row(self, table, guid, signature):
-        self.guard(signature)
+        if self.scoped_guard is None:
+            self.guard(signature)
         self.w.stage = "table.cursor_navigation"
         self.navigate(table, guid)
         return self.current(table, strict_empty=True)
 
-    def verified_empty(self, table, signature):
+    def verified_empty(self, table, signature, *, cursor_only=False):
         if self.flag(self.w.guids.CURRENT_ENABLE, table) is not True:
             return False
         for guid in (self.w.guids.GOTO_FIRST_ROW, self.w.guids.GOTO_LAST_ROW):
             if self.cursor_row(table, guid, signature) is not None:
                 return False
         self.guard(signature)
-        return not self.selection(table)
+        return cursor_only or not self.selection(table)
 
     def prefix_to_current(self, table, signature, original, deadline):
         """Recover the ordinal of the original row, including repeated nonadjacent descriptors."""
@@ -208,10 +227,10 @@ class TableEngine:
             backwards.append(previous)
         return None
 
-    def walk_rows(self, table, signature, deadline):
+    def walk_rows(self, table, signature, deadline, *, cursor_only=False, stop_after=None):
         first = self.cursor_row(table, self.w.guids.GOTO_FIRST_ROW, signature)
         if first is None:
-            if self.verified_empty(table, signature):
+            if self.verified_empty(table, signature, cursor_only=cursor_only):
                 return [], None
             return [], "table_row_boundary_unverified"
         rows = [first]
@@ -219,6 +238,8 @@ class TableEngine:
         # Returning to a distinct predecessor proves the failed advance. Adjacent equal
         # descriptors (including an indistinguishable singleton) do not establish an end.
         while time.monotonic() < deadline:
+            if stop_after and len(rows) >= stop_after:
+                return rows, "requested_slice"
             try:
                 following = self.cursor_row(table, self.w.guids.GOTO_NEXT_ROW, signature)
                 if following is None:
@@ -241,9 +262,12 @@ class TableEngine:
 
     def restore_single_cursor(self, table, signature, prefix, original, selected):
         if original is None:
+            if selected is None:
+                self.guard(signature)
+                return self.current(table, strict_empty=True) is None, None
             if self.current(table, strict_empty=True) is not None or self.selection(table):
                 self.guard(signature)
-                self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
+                self.change_selection(table, self.w.guids.DESELECT_ALL_ROWS)
         else:
             if prefix:
                 if self.cursor_row(table, self.w.guids.GOTO_FIRST_ROW, signature) != prefix[0]:
@@ -251,6 +275,9 @@ class TableEngine:
                 for expected in prefix[1:]:
                     if self.cursor_row(table, self.w.guids.GOTO_NEXT_ROW, signature) != expected:
                         return False, False
+            elif selected is None:
+                # Native exact search can change selection. The cursor mode never uses it.
+                return False, None
             else:
                 # Adjacent equal rows can hide the ordinal of a different original row.
                 # Restore it only if native exact search proves a unique matching descriptor.
@@ -264,23 +291,26 @@ class TableEngine:
                                                  match, signature, open_row=True)
                 if reason or row != original:
                     return False, False
+            if selected is None:
+                self.guard(signature)
+                return self.current(table, strict_empty=True) == original, None
             active_selection = self.selection(table)
             if active_selection and not selected:
                 self.guard(signature)
-                self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
+                self.change_selection(table, self.w.guids.DESELECT_ALL_ROWS)
             elif selected and not active_selection:
                 self.guard(signature)
                 self.navigate(table, self.w.guids.GOTO_ROW, self.w.wire.mk_gotorow())
         self.guard(signature)
         return self.current(table, strict_empty=True) == original, self.selection(table) == selected
 
-    def single_rows(self, table, signature):
+    def single_rows(self, table, signature, *, cursor_only=False, stop_after=None):
         if self.flag(self.w.guids.CURRENT_ENABLE, table) is not True or self.flag(self.w.guids.CURRENT_MODE_IS_EDIT, table) is not False:
             raise RowsUnproven("Single-row traversal requires an enabled table outside row editing")
         self.guard(signature)
         original = self.current(table, strict_empty=True)
-        selected = self.selection(table)
-        if selected not in ([], [original]):
+        selected = None if cursor_only else self.selection(table)
+        if selected is not None and selected not in ([], [original]):
             raise RowsUnproven("The observed selection does not match the single-row model")
         deadline = getattr(self.w, "deadline", float("inf"))
         started = time.monotonic()
@@ -289,11 +319,12 @@ class TableEngine:
         # Leave at least the measured duration of the route to the original row, plus a
         # guard allowance, for restoration. The wire deadline still bounds individual RPCs.
         scan_deadline = deadline - (time.monotonic() - started) - 2
-        rows, reason = self.walk_rows(table, signature, scan_deadline)
+        rows, reason = self.walk_rows(table, signature, scan_deadline, cursor_only=cursor_only, stop_after=stop_after)
         if not prefix and reason is None and rows.count(original) == 1:
             prefix = rows[:rows.index(original)+1]
-        if prefix and rows[:len(prefix)] != prefix:
-            reason = reason or "table_row_boundary_unverified"
+        if prefix and ((reason is None and rows[:len(prefix)] != prefix)
+                       or (reason == "requested_slice" and rows[:len(prefix)] != prefix[:len(rows)])):
+            reason = "table_row_boundary_unverified"
         try:
             current_restored, selection_restored = self.restore_single_cursor(
                 table, signature, prefix, original, selected)
@@ -301,8 +332,8 @@ class TableEngine:
             current_restored, selection_restored = False, False
         self.guard(signature)
         return rows, reason, {
-            "selection_changed": not selection_restored,
-            "selection_restored": selection_restored,
+            "selection_changed": None if cursor_only else not selection_restored,
+            "selection_restored": None if cursor_only else selection_restored,
             "current_row_restored": current_restored,
             "had_current_row": original is not None,
         }
@@ -343,15 +374,17 @@ class TableEngine:
         self.guard(signature)
         # Start with known empty selection: a no-op SelectAllRows on a single-selection
         # table must not masquerade as a complete one-row table.
-        self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
+        self.change_selection(table, self.w.guids.DESELECT_ALL_ROWS)
+        self.verify_scope()
         before = self.w.wire.decode_rows(self.w.send(self.w.guids.GET_SELECTED_ROWS, table["key"],
                                                     middle=b"\xe0\x4b\x55", handle=table["handle"]))
         if before:
             raise self.Rejected("Could not establish empty table selection")
-        self.w.mutate(self.w.guids.SELECT_ALL_ROWS, table["key"], handle=table["handle"])
+        self.change_selection(table, self.w.guids.SELECT_ALL_ROWS)
+        self.verify_scope()
         rows = self.w.wire.decode_rows(self.w.send(self.w.guids.GET_SELECTED_ROWS, table["key"],
                                                   middle=b"\xe0\x4b\x55", handle=table["handle"]))
-        self.w.mutate(self.w.guids.DESELECT_ALL_ROWS, table["key"], handle=table["handle"])
+        self.change_selection(table, self.w.guids.DESELECT_ALL_ROWS)
         self.guard(signature)
         if not rows and verify_empty and self.verified_empty(table, signature):
             return []
@@ -479,7 +512,7 @@ class TableEngine:
         self.w.stage = "table_read.before_rows"
         if not self.modern_rows():
             raise self.Rejected("Table read requires platform 8.5.1")
-        if selection not in {"SINGLE_ROW", "MULTI_ROW"} and self.current(table) is None:
+        if request.get("read_mode") != "cursor" and selection not in {"SINGLE_ROW", "MULTI_ROW"} and self.current(table) is None:
             self.guard(signature)
             return dict(result, success=False, postcondition_verified=False, data_changed=False,
                         reason="table_current_row_unavailable", stage="table_read.before_rows",
@@ -488,7 +521,13 @@ class TableEngine:
         complete = False
         cursor = {}
         try:
-            if selection == "SINGLE_ROW":
+            if request.get("read_mode") == "cursor":
+                result["read_mode"] = "cursor"
+                stop = None
+                if not request.get("row_match") and "expect_count" not in request:
+                    stop = int(request.get("offset", 0)) + int(request.get("max_rows", 10))
+                native_rows, reason, cursor = self.single_rows(table, signature, cursor_only=True, stop_after=stop)
+            elif selection == "SINGLE_ROW":
                 native_rows, reason, cursor = self.single_rows(table, signature)
             else:
                 native_rows = self.bulk(table, signature, verify_empty=selection == "MULTI_ROW")
@@ -498,7 +537,8 @@ class TableEngine:
             self.guard(signature)
             return dict(result, success=False, postcondition_verified=False, data_changed=False,
                         reason="table_rows_unavailable", stage="table_read.rows",
-                        complete=False, row_count=None, selection_changed=self.w.dispatched,
+                        complete=False, row_count=None,
+                        selection_changed=None if request.get("read_mode") == "cursor" else self.w.dispatched,
                         message=str(error) + ". Observe the active table and supply exact expected_form on an EQUAL project.")
         match = request.get("row_match", {})
         projected = (self.project(row, columns) for row in native_rows)
@@ -511,7 +551,7 @@ class TableEngine:
                       row_count=len(matches) if complete else None, complete=complete,
                       truncated=not complete or offset+limit<len(matches), data_changed=False)
         result.update(cursor)
-        if not complete:
+        if not complete and reason != "requested_slice":
             message = {
                 "table_row_scan_limit": "The scan stopped at the 1000-row limit.",
                 "table_row_scan_budget": "The scan stopped to leave time to restore the original cursor.",
@@ -523,7 +563,7 @@ class TableEngine:
         passed = request.get("expect_count", len(matches)) == len(matches)
         if "expect_rows" in request:
             passed = passed and self.row_inventory(selected) == self.row_inventory(request["expect_rows"])
-        restored = not cursor or (cursor["selection_restored"]
+        restored = not cursor or ((request.get("read_mode") == "cursor" or cursor["selection_restored"])
                                   and (cursor["current_row_restored"] or not cursor["had_current_row"]))
         if not restored:
             result.update(reason="table_read_selection_unrestored", stage="table_read.restore_cursor",
@@ -606,14 +646,14 @@ class TableEngine:
         evidence.update(complete=True, row_count=final.total(), cells=actual, add_dispatched=True, phase="verified")
         return dict(evidence, success=True, postcondition_verified=True)
 
-    def run(self, request, snapshot=None):
+    def run(self, request, snapshot=None, *, observed=None):
         if request.get("action") == "table_open":
             for name in ("expected_form", "target_form"):
                 if not isinstance(request.get(name), str) or not request[name].strip() or len(request[name]) > 1024:
                     raise self.Rejected("table_open requires exact bounded " + name)
             if request["expected_form"] == request["target_form"]:
                 raise self.Rejected("table_open requires a different target form")
-        table, available, signature = self.resolve(request["table"], snapshot)
+        table, available, signature = self.resolve(request["table"], snapshot, observed=observed)
         action = request["action"]
         match, cells = request.get("row_match", {}), request.get("cells", {})
         if any(value == "" for value in cells.values()):

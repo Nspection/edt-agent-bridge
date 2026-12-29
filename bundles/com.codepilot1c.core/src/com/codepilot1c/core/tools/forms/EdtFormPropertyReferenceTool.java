@@ -13,7 +13,7 @@ import com.codepilot1c.core.tools.ToolResult;
 @ToolMeta(name = "edt_form_property_reference", category = "forms", tags = {"read-only", "workspace", "edt"})
 public final class EdtFormPropertyReferenceTool extends AbstractTool {
     @Override public String getDescription() {
-        return "Read writable scalar properties and current values for one managed form or a specific item_id. "
+        return "Read writable scalar properties, picture and titleDataPath bindings and current values for one managed form or a specific item_id. "
                 + "Russian EDT labels (label_ru) are included when available; filter by key or label. model_is_set is EMF state, not XML presence. Use returned keys in mutate_form_model, with the usual validation token.";
     }
 

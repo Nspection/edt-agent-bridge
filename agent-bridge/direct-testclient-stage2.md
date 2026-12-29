@@ -1,5 +1,20 @@
 # Direct TestClient: bounded table actions
 
+For deep forms, capture `view: "table"` with one exact `element_paths` path
+ending in the table name. Pass that snapshot and exact expected_form to
+standalone table_read. The path, handles and active pages are rechecked.
+
+Use `read_mode: "cursor"` on `table_read` to avoid GET_SELECTED_ROWS and select-all.
+Requires 8.5.1+. If no row initially has focus, reading starts at the first row
+and reports had_current_row=false and current_row_restored=false.
+Navigation can change selection. The worker checks
+the return to the original row but cannot verify selection. Without a filter
+or expect_count it stops after offset + max_rows and reports complete=false
+and row_count=null for a bounded slice. Omit read_mode for the original behavior.
+After a silent current/selected-row timeout in a standalone read, follow
+observe_original_client if offered. Earlier navigation may have changed the
+cursor. No operation is replayed. Take a fresh snapshot before continuing.
+
 The optional direct transport now adds `table_read`, `table_select`, `table_add`, and `table_set` to `edt_form_action`, including inside the existing batch of up to16 steps. Existing scalar actions and the default Vanessa route remain available. Use the [first-stage setup and recovery rules](direct-testclient-stage1.md).
 
 ## Observe and address a table
