@@ -118,6 +118,10 @@ public final class FormVisualComparison {
         var beforeRows = object(data.get("baseline"));
         var rows = object(data.get(work.phase()));
         var cases = definitions(data.get("scenarios"), mode);
+        if (work.phase().equals("comparison") && !work.skippedOnly()) {
+            rows.entrySet().removeIf(entry -> !blocked(row(entry.getValue())));
+            save(folder, data);
+        }
         for (var definition : cases) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Visual comparison interrupted");
             var scenario = scenario(definition, mode);

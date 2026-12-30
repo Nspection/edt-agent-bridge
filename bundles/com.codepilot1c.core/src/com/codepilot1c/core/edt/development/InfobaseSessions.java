@@ -18,6 +18,7 @@ public final class InfobaseSessions {
         boolean complete = false;
         try {
             if (connection != null && connection.matches("(?is)\\s*File\\s*=\\s*\"[^\"]+\"\\s*(;.*)?")) {
+                if (!absoluteFiles(connection)) return report(null,connected,rows,false);
                 target = ClientBindingVerifier.targetHash(connection);
                 if (System.getProperty("os.name","").startsWith("Windows")) complete = query(rows);
             }
@@ -60,6 +61,13 @@ public final class InfobaseSessions {
                 .toInstant(java.time.ZoneOffset.ofTotalSeconds(minutes*60)).isAfter(start);
     }
 
+    // A foreign process may have a different working directory, even on the same drive.
+    private static boolean absoluteFiles(String connection) {
+        var files = java.util.regex.Pattern.compile("(?i)(?:^|;)\\s*File\\s*=\\s*\"([^\"]+)\"").matcher(connection);
+        while (files.find()) if (!java.nio.file.Path.of(files.group(1)).isAbsolute()) return false;
+        return true;
+    }
+
     static Session parse(long pid, String name, List<String> args, boolean child) {
         boolean designer = name.equals("1cv8.exe") && !args.isEmpty() && args.get(0).equalsIgnoreCase("DESIGNER");
         boolean agent = false;
@@ -70,9 +78,15 @@ public final class InfobaseSessions {
             if (Set.of("/p","/n","/c","/out","/i","/l","/vl","/z").contains(key)) { i++; continue; }
             if (Set.of("/f","/s","/ibconnectionstring").contains(key)) {
                 targets.add(arg);
-                targets.add(args.get(++i));
+                String value = args.get(++i);
+                if (key.equals("/f") && !java.nio.file.Path.of(value).isAbsolute()
+                        || key.equals("/ibconnectionstring") && !absoluteFiles(value))
+                    return new Session(pid,name,null,agent,child);
+                targets.add(value);
             } else if (key.startsWith("/ibconnectionstring") || key.startsWith("/f") && arg.length()>2
                     && java.nio.file.Path.of(arg.substring(2)).isAbsolute() || key.startsWith("/s") && arg.contains("\\")) {
+                if (key.startsWith("/ibconnectionstring") && !absoluteFiles(arg.substring("/ibconnectionstring".length())))
+                    return new Session(pid,name,null,agent,child);
                 targets.add(arg);
             }
         }
@@ -83,8 +97,9 @@ public final class InfobaseSessions {
         var active = new ArrayList<Map<String,Object>>();
         var blockers = new ArrayList<Long>();
         var owned = new ArrayList<Long>();
-        long candidates = rows.stream().filter(row -> row.agent && row.child && row.target.equals(target)).count();
+        long candidates = rows.stream().filter(row -> row.agent && row.child && row.target != null && row.target.equals(target)).count();
         for (var row : rows) {
+            if (row.target == null) { complete = false; continue; }
             if (!row.target.equals(target)) continue;
             boolean own = row.agent && row.child && connected && candidates == 1;
             if (own) owned.add(row.pid); else blockers.add(row.pid);

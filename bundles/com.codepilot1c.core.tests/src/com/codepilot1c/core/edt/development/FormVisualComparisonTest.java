@@ -77,6 +77,38 @@ public class FormVisualComparisonTest {
         assertFalse(Files.exists(root.resolve(id)));
     }
 
+    @Test public void interruptedRepeatInvalidatesOldPassAndRetriesOnlyUnfinishedComparison() throws Exception {
+        var root = temporary.getRoot().toPath().toRealPath().resolve("visual");
+        var calls = new ArrayList<String>();
+        boolean[] interruptB = {false};
+        var service = new FormVisualComparison(root, (mode, scenario, context, receipt) -> {
+            calls.add(scenario.id());
+            if (interruptB[0] && scenario.id().equals("B")) throw new InterruptedException("Interrupted during capture");
+            return frame(raster(8, 7), "registered", 96);
+        });
+        var baseline = execute(service, Map.of("action", "baseline", "mode", "preview",
+                "scenarios", List.of(scenario("A"), scenario("B"))));
+        String id = (String) baseline.get("baseline_id");
+        var compare = Map.<String, Object>of("action", "compare", "baseline_id", id);
+        assertEquals(true, execute(service, compare).get("all_passed"));
+
+        calls.clear();
+        interruptB[0] = true;
+        assertThrows(InterruptedException.class, () -> execute(service, compare));
+        assertEquals(List.of("A", "B"), calls);
+        var incomplete = service.report(id);
+        assertEquals(false, incomplete.get("all_passed"));
+        assertEquals("passed", result(incomplete, "A", "comparison").get("state"));
+        assertEquals("not_run", result(incomplete, "B", "comparison").get("state"));
+        assertFalse(service.artifacts(id, "B").containsKey("comparison_png"));
+
+        calls.clear();
+        interruptB[0] = false;
+        var retried = execute(service, Map.of("action", "retry_skipped", "baseline_id", id, "phase", "comparison"));
+        assertEquals(List.of("B"), calls);
+        assertEquals(true, retried.get("all_passed"));
+    }
+
     @Test public void refusesDifferentConditionsAndIdentityAndPreservesUnknownNavigation() throws Exception {
         var root = temporary.getRoot().toPath().toRealPath().resolve("visual");
         boolean[] replay = {false};
