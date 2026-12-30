@@ -39,7 +39,7 @@ public class ArtifactLayout {
         return new ArtifactLayout(root, run, artifacts);
     }
 
-    private static Path resolveRootDirectory() {
+    static Path resolveRootDirectory() {
         String override = System.getProperty(PROP_TRACE_DIR);
         if (override != null && !override.isBlank()) {
             return Path.of(override);

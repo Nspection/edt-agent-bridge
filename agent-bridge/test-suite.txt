@@ -227,3 +227,5 @@ com.codepilot1c.core.internal.HeadlessApplicationTest
 com.codepilot1c.core.internal.HeadlessApplicationExtensionTest
 com.codepilot1c.core.edt.development.InfobaseSessionsTest
 com.codepilot1c.core.edt.metadata.FormPropertyHistoryTest
+com.codepilot1c.core.edt.development.ChangeCheckRetentionTest
+com.codepilot1c.core.evaluation.trace.tests.TraceStorageTest

@@ -4,11 +4,13 @@ package com.codepilot1c.core.edt.development;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -34,6 +36,8 @@ final class ChangeCheckSnapshots {
     private static final long MAX_BYTES = 256L * 1024 * 1024;
     private static final int MAX_BLOCK_BYTES = 8 * 1024 * 1024;
     private static final int MAX_INDEX_BYTES = 8 * 1024 * 1024;
+    // The MCP tool creates a store for each call. Keep retention and active snapshot I/O ordered across stores.
+    private static final Object STORAGE_LOCK = new Object();
     private static final java.lang.reflect.Type ROWS_TYPE = new TypeToken<List<Map<String,Object>>>() {}.getType();
     private static final java.lang.reflect.Type MAP_TYPE = new TypeToken<LinkedHashMap<String,Object>>() {}.getType();
 
@@ -44,13 +48,32 @@ final class ChangeCheckSnapshots {
     private record Index(Map<String,Object> metadata, Map<String,Section> sections) {}
 
     private final Path storage;
+    private final ChangeCheckRetention retention;
 
     ChangeCheckSnapshots(Path storage) throws IOException {
-        this.storage = storage;
-        Files.createDirectories(storage);
+        this.storage = storage.toAbsolutePath().normalize();
+        this.retention = new ChangeCheckRetention(this.storage);
+        synchronized (STORAGE_LOCK) {
+            Path existing = this.storage;
+            while (existing.getParent() != null && Files.notExists(existing, LinkOption.NOFOLLOW_LINKS)) {
+                existing = existing.getParent();
+            }
+            ChangeCheckRetention.requireDirectory(existing);
+            Files.createDirectories(this.storage);
+            ChangeCheckRetention.requireDirectory(this.storage);
+        }
     }
 
     String save(String role, Map<String,Object> snapshot) throws Exception {
+        synchronized (STORAGE_LOCK) {
+            ChangeCheckRetention.requireDirectory(storage);
+            String id = write(role, snapshot);
+            retention.prune(id, snapshot.get("baseline_id"));
+            return id;
+        }
+    }
+
+    private String write(String role, Map<String,Object> snapshot) throws Exception {
         var metadata = new LinkedHashMap<>(snapshot);
         SECTIONS.forEach(metadata::remove);
         var sections = new LinkedHashMap<String,Section>();
@@ -86,11 +109,13 @@ final class ChangeCheckSnapshots {
             Path target = file(id);
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 verifySameSnapshot(target, temporary);
+                retention.used(target);
             } else {
                 try {
                     Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
                 } catch (FileAlreadyExistsException concurrentSave) {
                     verifySameSnapshot(target, temporary);
+                    retention.used(target);
                 }
             }
             return id;
@@ -100,12 +125,19 @@ final class ChangeCheckSnapshots {
     }
 
     private static void verifySameSnapshot(Path target, Path temporary) throws IOException {
-        if (Files.isSymbolicLink(target) || Files.mismatch(target, temporary) != -1) {
+        if (!ChangeCheckRetention.isRegular(target) || Files.mismatch(target, temporary) != -1) {
             throw new IllegalStateException("Snapshot identity collision or modified content");
         }
     }
 
     Page page(String id, String project, String name, int offset, int limit) throws IOException {
+        synchronized (STORAGE_LOCK) {
+            ChangeCheckRetention.requireDirectory(storage);
+            return readPage(id, project, name, offset, limit);
+        }
+    }
+
+    private Page readPage(String id, String project, String name, int offset, int limit) throws IOException {
         Path file = file(id);
         if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) {
             List<Map<String,Object>> rows = rows(readLegacy(id, project), name);
@@ -126,12 +158,20 @@ final class ChangeCheckSnapshots {
                 page.addAll(block.subList(first - base, end));
                 first = base + end;
             }
+            retention.used(file);
             return new Page(section.total(), page,
                     (String) reader.index.metadata().get("diagnostic_delta_status"));
         }
     }
 
     Baseline baseline(String id, String project) throws IOException {
+        synchronized (STORAGE_LOCK) {
+            ChangeCheckRetention.requireDirectory(storage);
+            return readBaseline(id, project);
+        }
+    }
+
+    private Baseline readBaseline(String id, String project) throws IOException {
         Path file = file(id);
         if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) {
             return new Baseline(readLegacy(id, project), false);
@@ -146,6 +186,7 @@ final class ChangeCheckSnapshots {
                 }
                 snapshot.put(name, rows);
             }
+            retention.used(file);
             return new Baseline(snapshot, true);
         }
     }
@@ -157,10 +198,31 @@ final class ChangeCheckSnapshots {
 
     private Map<String,Object> readLegacy(String id, String project) throws IOException {
         Path legacy = storage.resolve(id + ".json");
-        if (Files.isSymbolicLink(legacy) || Files.size(legacy) > 8L * 1024 * 1024) throw invalid();
-        Map<String,Object> snapshot = JSON.fromJson(Files.readString(legacy), MAP_TYPE);
-        requireProject(snapshot, project);
-        return snapshot;
+        try {
+            if (!ChangeCheckRetention.isRegular(legacy)) throw invalid();
+            try (var channel = FileChannel.open(legacy, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+                int limit = (int) ChangeCheckRetention.MAX_LEGACY_BYTES;
+                if (channel.size() > limit) throw invalid();
+                byte[] data = Channels.newInputStream(channel).readNBytes(limit + 1);
+                if (data.length > limit) throw invalid();
+                String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data)).toString();
+                Map<String,Object> snapshot = JSON.fromJson(json, MAP_TYPE);
+                requireProject(snapshot, project);
+                retention.used(legacy);
+                return snapshot;
+            }
+        } catch (NoSuchFileException missing) {
+            throw new IllegalArgumentException("Check snapshot is missing or expired. Run edt_check baseline or changes to capture it again.", missing);
+        }
+    }
+
+    static boolean hasSnapshotHeader(FileChannel channel) throws IOException {
+        long size = channel.size();
+        if (size <= MAGIC.length + Long.BYTES || size > MAX_BYTES) return false;
+        if (!Arrays.equals(MAGIC, read(channel, 0, MAGIC.length).array())) return false;
+        long indexPosition = read(channel, size - Long.BYTES, Long.BYTES).getLong();
+        long indexSize = size - Long.BYTES - indexPosition;
+        return indexPosition >= MAGIC.length && indexSize > 0 && indexSize <= MAX_INDEX_BYTES;
     }
 
     private static void requireProject(Map<String,Object> metadata, String project) {
@@ -182,18 +244,27 @@ final class ChangeCheckSnapshots {
         return new IllegalArgumentException("Invalid check snapshot");
     }
 
+    private static ByteBuffer read(FileChannel channel, long position, int length) throws IOException {
+        var bytes = ByteBuffer.allocate(length);
+        while (bytes.hasRemaining()) {
+            if (channel.read(bytes, position + bytes.position()) <= 0) throw invalid();
+        }
+        return bytes.flip();
+    }
+
     private static final class Reader implements AutoCloseable {
         private final FileChannel channel;
         private final long indexPosition;
         private final Index index;
 
         Reader(Path file, String project) throws IOException {
+            if (!ChangeCheckRetention.isRegular(file)) throw invalid();
             channel = FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
             try {
                 long bytes = channel.size();
                 if (bytes <= MAGIC.length + Long.BYTES || bytes > MAX_BYTES) throw invalid();
-                if (!Arrays.equals(MAGIC, read(0, MAGIC.length).array())) throw invalid();
-                indexPosition = read(bytes - Long.BYTES, Long.BYTES).getLong();
+                if (!Arrays.equals(MAGIC, read(channel, 0, MAGIC.length).array())) throw invalid();
+                indexPosition = read(channel, bytes - Long.BYTES, Long.BYTES).getLong();
                 long indexBytes = bytes - Long.BYTES - indexPosition;
                 if (indexPosition < MAGIC.length || indexBytes <= 0 || indexBytes > MAX_INDEX_BYTES) throw invalid();
                 index = JSON.fromJson(text(indexPosition, (int) indexBytes), Index.class);
@@ -230,16 +301,7 @@ final class ChangeCheckSnapshots {
         }
 
         private String text(long position, int bytes) throws IOException {
-            return StandardCharsets.UTF_8.decode(read(position, bytes)).toString();
-        }
-
-        private ByteBuffer read(long position, int length) throws IOException {
-            var bytes = ByteBuffer.allocate(length);
-            while (bytes.hasRemaining()) {
-                int read = channel.read(bytes, position + bytes.position());
-                if (read < 0) throw invalid();
-            }
-            return bytes.flip();
+            return StandardCharsets.UTF_8.decode(read(channel, position, bytes)).toString();
         }
 
         @Override public void close() throws IOException {

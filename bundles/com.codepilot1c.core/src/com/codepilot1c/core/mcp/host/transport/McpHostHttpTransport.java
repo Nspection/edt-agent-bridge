@@ -169,6 +169,7 @@ public class McpHostHttpTransport implements IMcpHostTransport {
             };
             server.setExecutor(requestExecutor);
             running = true;
+            com.codepilot1c.core.evaluation.trace.TraceStorage.warmUp();
             server.start();
             startSessionCleanup();
             LOG.info("MCP host HTTP transport started on %s:%d", bindAddress, Integer.valueOf(port)); //$NON-NLS-1$
