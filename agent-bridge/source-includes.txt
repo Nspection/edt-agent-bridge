@@ -673,7 +673,11 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/dynamic/sp
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/dynamic/spi/ResultSink.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/BridgeCheckRules.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/EdtCheckCatalog.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/FormVisualCapture.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/FormVisualComparison.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/FormVisualMetrics.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/tools/development/EdtTestClientTool.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/tools/development/EdtFormVisualCompareTool.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/PythonEnvironmentService.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/mcp/host/McpCompactSurface.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/mcp/host/McpRuntimeRouting.java
@@ -800,3 +804,6 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/tools/forms/EdtFormPropert
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/tools/bsl/EdtApplyFixTool.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/EdtQuickFixService.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/tools/forms/FormLayoutProjection.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/InfobaseSessions.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/metadata/LabelAppearance.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/metadata/FormPropertyHistory.java

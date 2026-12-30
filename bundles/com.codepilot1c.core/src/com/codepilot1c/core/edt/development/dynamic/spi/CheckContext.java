@@ -17,6 +17,9 @@ public interface CheckContext {
     /** Rule code declared in the definition; useful for messages and parameter prefixes. */
     String ruleCode();
 
+    /** Original source of this BSL parse, including whitespace and comments. */
+    default String sourceText() { return ""; }
+
     /** Object selected by the rule target: an AST/EMF node or a top-level metadata object. */
     EObject object();
 

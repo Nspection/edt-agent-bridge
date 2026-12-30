@@ -69,6 +69,7 @@ com.codepilot1c.core.edt.development.DevelopmentRunWaitTest
 com.codepilot1c.core.edt.infobase.OwnedFileBaseServiceTest
 com.codepilot1c.core.edt.compare.SpreadsheetClipboardSafetyTest
 com.codepilot1c.core.tools.editor.EdtEditorCaptureBatchToolTest
+com.codepilot1c.core.edt.development.FormVisualComparisonTest
 com.codepilot1c.core.edt.development.ClientBindingVerifierTest
 com.codepilot1c.core.edt.development.DataAssertionServiceTest
 com.codepilot1c.core.edt.compare.MergeCheckpointStoreTest
@@ -224,3 +225,5 @@ com.codepilot1c.core.edt.metadata.FormBindingTest
 com.codepilot1c.core.tools.forms.CompactFormLayoutTest
 com.codepilot1c.core.internal.HeadlessApplicationTest
 com.codepilot1c.core.internal.HeadlessApplicationExtensionTest
+com.codepilot1c.core.edt.development.InfobaseSessionsTest
+com.codepilot1c.core.edt.metadata.FormPropertyHistoryTest

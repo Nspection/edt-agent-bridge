@@ -43,6 +43,7 @@ final class FormResultPayloads {
     static JsonObject formModelSuccess(UpdateFormModelResult result) {
         JsonObject structured = new JsonObject();
         structured.addProperty("form_fqn", result.formFqn()); //$NON-NLS-1$
+        if (!result.snapshots().isEmpty()) structured.add("snapshots",new com.google.gson.Gson().toJsonTree(result.snapshots()));
         structured.addProperty("operations_applied", result.operationsApplied()); //$NON-NLS-1$
         addStubBlock(structured, result.handlerStubs());
         return structured;

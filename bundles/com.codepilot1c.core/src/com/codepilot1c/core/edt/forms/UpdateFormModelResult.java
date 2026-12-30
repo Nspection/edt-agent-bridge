@@ -10,9 +10,16 @@ public record UpdateFormModelResult(
         String formFqn,
         int operationsApplied,
         List<String> operationSummaries,
-        HandlerStubReport handlerStubs
+        HandlerStubReport handlerStubs,
+        java.util.Map<Integer,String> snapshots
 ) {
+    public UpdateFormModelResult(String projectName, String formFqn, int operationsApplied,
+            List<String> operationSummaries, HandlerStubReport handlerStubs) {
+        this(projectName,formFqn,operationsApplied,operationSummaries,handlerStubs,java.util.Map.of());
+    }
+
     public UpdateFormModelResult {
+        snapshots = java.util.Map.copyOf(snapshots);
         operationSummaries = operationSummaries == null ? List.of() : List.copyOf(operationSummaries);
         handlerStubs = handlerStubs == null ? HandlerStubReport.empty() : handlerStubs;
     }
@@ -33,6 +40,8 @@ public record UpdateFormModelResult(
             }
             details.append("- ").append(operationSummary).append('\n'); //$NON-NLS-1$
         }
+        snapshots.forEach((item,id) -> details.append("item_id=").append(item)
+                .append(" snapshot_id=").append(id).append('\n'));
         String header = handlerStubs.header(
                 "✅ Модель формы обновлена.", //$NON-NLS-1$
                 "⚠️ Модель формы обновлена ЧАСТИЧНО: часть заглушек не записана (процедуры уже существуют)."); //$NON-NLS-1$

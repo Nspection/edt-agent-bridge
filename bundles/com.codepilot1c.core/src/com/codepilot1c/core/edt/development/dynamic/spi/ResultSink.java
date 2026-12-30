@@ -13,6 +13,11 @@ public interface ResultSink {
     /** Reports an issue on the object currently being checked. */
     void addIssue(String message);
 
+    /** Absolute UTF-16 offset and positive length in the checked BSL source. */
+    default void addIssue(String message, int offset, int length) {
+        throw new UnsupportedOperationException("BSL source locations are unavailable");
+    }
+
     /**
      * Reports an issue anchored to another model object, for example a nested AST node.
      *

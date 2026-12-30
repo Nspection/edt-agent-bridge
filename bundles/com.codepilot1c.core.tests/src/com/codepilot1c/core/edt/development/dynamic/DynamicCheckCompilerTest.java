@@ -214,6 +214,34 @@ public class DynamicCheckCompilerTest {
         assertEquals("javac", DynamicChecks.compilerName());
     }
 
+    @Test public void trailingWhitespaceReportsOnlyThreeExactRanges() throws Exception {
+        String source=java.nio.file.Files.readString(java.nio.file.Path.of(
+                "agent-bridge/examples/AB-trailing-whitespace/Logic.java"));
+        var logic=CheckLogicLoader.instantiate(DynamicCheckCompiler.compile(source), getClass().getClassLoader());
+        for (String newline : List.of("\n","\r\n")) {
+            String text=String.join(newline,"Процедура ПроверкаПробелов() Экспорт",
+                    "    ЧислоПримера = 1;  ","    // Комментарий\t","    \t  ",
+                    "    Текст = \"Первая строка  ","        |Вторая строка\"; \t",
+                    "    Сообщить(Текст);","КонецПроцедуры");
+            List<String> ranges=new ArrayList<>();
+            logic.evaluate(new CheckContext() {
+                public String ruleCode(){return "AB-trailing-whitespace";}
+                public String sourceText(){return text;}
+                public EObject object(){return null;}
+                public Map<String,String> parameters(){return Map.of();}
+                public boolean isCancelled(){return false;}
+                public List<String> types(EObject expression){return List.of();}
+            },new ResultSink(){
+                public void addIssue(String message){fail();}
+                public void addIssue(String message,EObject anchor){fail();}
+                public void addIssue(String message,int offset,int length){
+                    ranges.add(text.substring(0,offset).lines().count()+":"+text.substring(offset,offset+length));
+                }
+            });
+            assertEquals(List.of("2:  ","3:\t","6: \t"),ranges);
+        }
+    }
+
     private static CheckContext context(EObject object, Map<String, String> parameters) {
         return new CheckContext() {
             public String ruleCode() { return "test.rule"; }

@@ -114,7 +114,7 @@ public final class EdtEditorService {
                         var viewArgs=new LinkedHashMap<>(args);viewArgs.put("mode","list");
                         Map<String,Object> operation=executeUi("form_preview",viewArgs);operation.put("mode",mode);
                         Map<String,Object> result=operation;
-                        if(capture){var raster=NativeFormRaster.capture(context,context.mapping);result=nativeSnapshot(operation,raster);result.put("operation_result",operation);result.put("window_restored",initial.restored());}
+                        if(capture){var raster=NativeFormRaster.capture(context,context.mapping);result=nativeSnapshot(operation,raster);if(Boolean.TRUE.equals(args.get("visual_comparison")))describeVisualCapture(context.editor,operation,result);result.put("operation_result",operation);result.put("window_restored",initial.restored());}
                         if(receipt!=null&&!receipt.current(context))throw new FormProjectionGeneration.Unverified("generation_changed_during_capture");
                         var freshness=NativeFormProjection.status(context,source);annotateProjection(operation,freshness);if(result!=operation)annotateProjection(result,freshness);
                         rendered.complete(result);
@@ -419,6 +419,27 @@ public final class EdtEditorService {
         out.put("capture_method","sdk_native_offscreen_buffer");out.put("capture_scope","native_form_body_from_same_renderer_cache");
         out.put("capture_id",raster.id());out.put("viewport_equivalence_verified",false);out.put("captured_at",java.time.Instant.now().toString());
         return out;
+    }
+
+    private static void describeVisualCapture(IEditorPart editor, Map<String,Object> operation, Map<String,Object> result) {
+        var shell=editor.getSite().getShell();
+        var bounds=shell.getBounds();
+        var dpi=shell.getDisplay().getDPI();
+        var theme=PlatformUI.getWorkbench().getThemeManager().getCurrentTheme();
+        var conditions=new LinkedHashMap<String,Object>();
+        conditions.put("theme",theme==null?null:theme.getId());
+        conditions.put("dpi_x",dpi.x);
+        conditions.put("dpi_y",dpi.y);
+        conditions.put("scale_percent",Math.round(dpi.x*100f/96f));
+        conditions.put("window_width",bounds.width);
+        conditions.put("window_height",bounds.height);
+        conditions.put("window_size_units","SWT_logical_pixels");
+        conditions.put("editor_area_maximized",operation.get("editor_area_maximized"));
+        conditions.put("capture_method",result.get("capture_method"));
+        result.put("visual_capture_conditions",conditions);
+        if(operation.containsKey("visual_element_verified")) {
+            result.put("visual_element_verified",operation.get("visual_element_verified"));
+        }
     }
 
     /** Navigate from a review without applying stale snapshot coordinates to the working editor. */
