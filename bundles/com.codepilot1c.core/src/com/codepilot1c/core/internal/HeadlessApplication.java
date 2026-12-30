@@ -53,6 +53,8 @@ public final class HeadlessApplication implements IApplication {
                 throw new StartupFailure("workbench_running");
             }
             try {
+                com.codepilot1c.core.edt.development.BridgeCheckRules.contributeStartupChecks(
+                        org.osgi.framework.FrameworkUtil.getBundle(HeadlessApplication.class));
                 EdtRuntimeBootstrap.activate();
             } catch (RuntimeException | LinkageError e) {
                 throw new StartupFailure("edt_bootstrap_failed");
