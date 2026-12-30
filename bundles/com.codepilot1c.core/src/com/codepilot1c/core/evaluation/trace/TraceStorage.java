@@ -146,7 +146,7 @@ public final class TraceStorage {
             if (!root.equals(indexed)) scan(root);
             long next = line.length <= limit ? line.length : 0;
             reserve(next,limit);
-            if (next == 0) return;
+            if (next == 0 || total + next > limit) return;
             Files.write(path,line,StandardOpenOption.CREATE,StandardOpenOption.APPEND,LinkOption.NOFOLLOW_LINKS);
             Long previous = sizes.remove(path);
             total -= previous == null ? 0 : previous;
@@ -165,7 +165,15 @@ public final class TraceStorage {
         while (total + next > limit && it.hasNext()) {
             var entry = it.next();
             var file = entry.getKey();
-            if (owned(file.getParent()) && Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS)) Files.delete(file);
+            // An unreadable header does not mean the bytes have gone away.
+            if (!Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) {
+                if (!owned(file.getParent()) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
+                try {
+                    Files.delete(file);
+                } catch (IOException | SecurityException locked) {
+                    continue;
+                }
+            }
             total -= entry.getValue();
             it.remove();
         }

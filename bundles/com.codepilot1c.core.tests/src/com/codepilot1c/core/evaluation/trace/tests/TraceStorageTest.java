@@ -61,6 +61,34 @@ public class TraceStorageTest extends AbstractTraceTest {
         current.writeMcpEvent(TraceEventType.MCP_RESPONSE,null,Map.of("content","x".repeat(1100000)));
         assertEquals(1,Files.readAllLines(current.getLayout().getMcpFile()).size());
     }
+    @Test public void temporarilyUnverifiableTraceKeepsItsBytesInTheBudget() throws Exception {
+        System.setProperty(TraceStorage.CONTENT, "true");
+        int budget = 1024 * 1024;
+        var a = session();
+        Path aLog = a.getLayout().getMcpFile();
+        Path aMetadata = a.getLayout().getRunMetadataFile();
+        a.writeMcpEvent(TraceEventType.MCP_RESPONSE, null, Map.of("content", "x".repeat(budget - 16 * 1024)));
+        long aBytes = Files.size(aLog);
+        assertTrue("Session A should nearly fill the budget", aBytes >= budget - 16 * 1024 && aBytes <= budget);
+
+        byte[] savedMetadata = Files.readAllBytes(aMetadata);
+        Files.write(aMetadata, new byte[0]);
+        var b = session();
+        Path bLog = b.getLayout().getMcpFile();
+        var payload = Map.<String,Object>of("content", "y".repeat(32 * 1024));
+        b.writeMcpEvent(TraceEventType.MCP_RESPONSE, null, payload);
+
+        assertTrue("A's log should remain while its ownership cannot be verified", Files.exists(aLog));
+        assertEquals(aBytes, Files.size(aLog));
+        long firstBBytes = Files.exists(bLog) ? Files.size(bLog) : 0;
+        assertTrue("A's retained bytes still count toward the budget", Files.size(aLog) + firstBBytes <= budget);
+
+        Files.write(aMetadata, savedMetadata);
+        String retry = b.writeMcpEvent(TraceEventType.MCP_RESPONSE, null, payload);
+        assertFalse("A should be evicted after its metadata is restored", Files.exists(aLog));
+        assertTrue(readJsonLines(bLog).stream().anyMatch(row -> retry.equals(row.get("eventId").getAsString())));
+        assertTrue("The accepted retry should fit in the budget", Files.size(bLog) <= budget);
+    }
     @Test public void parallelSessionsRotateAtUtf8ByteBoundary() throws Exception {
         System.setProperty(TraceStorage.CONTENT,"true");
         var pool=Executors.newFixedThreadPool(3);

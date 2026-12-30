@@ -90,9 +90,17 @@ public class TraceWriter {
                 if (append) {
                     TraceStorage.append(path, (json + System.lineSeparator()).getBytes(StandardCharsets.UTF_8));
                 } else {
-                    Files.writeString(path, json + System.lineSeparator(), StandardCharsets.UTF_8,
-                            StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
-                            StandardOpenOption.WRITE, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                    // Inventory and eviction must see either the previous header or the complete new one.
+                    Path header = Files.createTempFile(path.getParent(), ".run-", ".tmp");
+                    try {
+                        Files.writeString(header, json + System.lineSeparator(), StandardCharsets.UTF_8,
+                                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE,
+                                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                        Files.move(header, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    } finally {
+                        Files.deleteIfExists(header);
+                    }
                 }
             } catch (IOException | RuntimeException e) {
                 LOG.error("Failed to write trace file %s", e, path); //$NON-NLS-1$
