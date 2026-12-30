@@ -43,7 +43,7 @@ with run_lease(root,build), VerificationRun(root,build,meta) as verification:
   args=build/'test-javac.args';args.write_text('\n'.join(['--release','17','-encoding','UTF-8','-classpath',quote(cp),'-d',quote(classes)]+[quote(x) for x in sources]),encoding='utf-8')
   subprocess.run([str(java/'bin/javac.exe'),'@'+str(args)],check=True)
   tests=(root/'agent-bridge/test-suite.txt').read_text(encoding='utf-8').splitlines()
-  args=build/'test-java.args';args.write_text('\n'.join(['-Djavax.xml.parsers.DocumentBuilderFactory=com.sun.org.apache.xerces.internal.jaxp.DocumentBuilderFactoryImpl','-Dcore.bundle.path='+quote(meta['artifacts'][0]),'-classpath',quote(str(classes)+';'+cp),'org.junit.runner.JUnitCore']+tests),encoding='utf-8')
+  args=build/'test-java.args';args.write_text('\n'.join(['-Dcodepilot1c.agent.trace.dir='+quote(build/'test-traces'),'-Djavax.xml.parsers.DocumentBuilderFactory=com.sun.org.apache.xerces.internal.jaxp.DocumentBuilderFactoryImpl','-Dcore.bundle.path='+quote(meta['artifacts'][0]),'-classpath',quote(str(classes)+';'+cp),'org.junit.runner.JUnitCore']+tests),encoding='utf-8')
   subprocess.run([str(java/'bin/java.exe'),'@'+str(args)],check=True)
 
  with verification.stage("python"):
