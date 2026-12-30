@@ -3,7 +3,6 @@ package com.codepilot1c.core.evaluation.trace;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
@@ -26,11 +25,6 @@ import com.google.gson.reflect.TypeToken;
 public class TraceWriter {
 
     private static final VibeLogger.CategoryLogger LOG = VibeLogger.forClass(TraceWriter.class);
-
-    private static final OpenOption[] APPEND_OPTIONS = new OpenOption[] {
-        StandardOpenOption.CREATE,
-        StandardOpenOption.APPEND
-    };
 
     private final ArtifactLayout layout;
     private final Gson lineGson;
@@ -62,7 +56,7 @@ public class TraceWriter {
         if (metadata == null) {
             return;
         }
-        writeJson(layout.getRunMetadataFile(), sanitizeValue(metadata), prettyGson, false);
+        writeJson(layout.getRunMetadataFile(), metadata, prettyGson, false);
     }
 
     public void appendEvents(TraceEvent event) {
@@ -78,29 +72,37 @@ public class TraceWriter {
     }
 
     public void appendMcp(TraceEvent event) {
-        appendLine(layout.getMcpFile(), event);
+        appendLine(layout.getMcpFile(), TraceStorage.metadata(event));
     }
 
     private void appendLine(Path path, TraceEvent event) {
         if (event == null) {
             return;
         }
-        writeJson(path, sanitizeValue(event), lineGson, true);
+        writeJson(path, event, lineGson, true);
     }
 
     private void writeJson(Path path, Object payload, Gson gson, boolean append) {
         synchronized (lock) {
             try {
                 Files.createDirectories(path.getParent());
-                String json = gson.toJson(payload);
+                String json = gson.toJson(sanitizeValue(payload));
                 if (append) {
-                    Files.writeString(path, json + System.lineSeparator(), StandardCharsets.UTF_8, APPEND_OPTIONS);
+                    TraceStorage.append(path, (json + System.lineSeparator()).getBytes(StandardCharsets.UTF_8));
                 } else {
-                    Files.writeString(path, json + System.lineSeparator(), StandardCharsets.UTF_8,
-                            StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
-                            StandardOpenOption.WRITE);
+                    // Inventory and eviction must see either the previous header or the complete new one.
+                    Path header = Files.createTempFile(path.getParent(), ".run-", ".tmp");
+                    try {
+                        Files.writeString(header, json + System.lineSeparator(), StandardCharsets.UTF_8,
+                                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE,
+                                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                        Files.move(header, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    } finally {
+                        Files.deleteIfExists(header);
+                    }
                 }
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 LOG.error("Failed to write trace file %s", e, path); //$NON-NLS-1$
             }
         }

@@ -276,6 +276,7 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/evaluation/trace/ArtifactL
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/evaluation/trace/RunTraceMetadata.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/evaluation/trace/TraceEvent.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/evaluation/trace/TraceEventType.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/evaluation/trace/TraceStorage.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/evaluation/trace/TraceWriter.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/http/DefaultHttpClientFactory.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/http/HttpClientConfig.java
@@ -807,3 +808,4 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/tools/forms/FormLayoutProj
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/InfobaseSessions.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/metadata/LabelAppearance.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/metadata/FormPropertyHistory.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/ChangeCheckRetention.java

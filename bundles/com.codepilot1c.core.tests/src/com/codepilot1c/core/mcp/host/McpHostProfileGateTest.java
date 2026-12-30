@@ -549,6 +549,16 @@ public class McpHostProfileGateTest {
 
     @Test
     public void mcpToolTraceKeyVocabularyIsUnchanged() throws Exception {
+        String key = com.codepilot1c.core.evaluation.trace.TraceStorage.CONTENT;
+        String previous = System.setProperty(key, "true");
+        try {
+            checkDetailedTraceVocabulary();
+        } finally {
+            if (previous == null) System.clearProperty(key); else System.setProperty(key, previous);
+        }
+    }
+
+    private void checkDetailedTraceVocabulary() throws Exception {
         Set<String> vocabulary = Set.of(
                 "method", "tool_name", "arguments", "permission_decision", "duration_ms", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$
                 "success", "result_type", "content", "error_message", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
