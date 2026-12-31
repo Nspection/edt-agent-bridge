@@ -310,6 +310,10 @@ public class McpHostRequestRouter {
         ToolResult toolResult;
         try {
             int timeoutSeconds = "qa_run".equals(toolName) ? 3600 : 120;
+            if ("edt_check".equals(toolName) && "changes".equals(action)
+                    && Boolean.TRUE.equals(arguments.get("wait_for_validation")))
+                timeoutSeconds = Math.max(timeoutSeconds,
+                        com.codepilot1c.core.edt.development.ValidatedSnapshot.timeout(arguments) / 1000 + 10);
             if("edt_form_state".equals(toolName)&&"testclient".equals(arguments.get("transport")))timeoutSeconds=Math.max(timeoutSeconds,com.codepilot1c.core.edt.development.DirectClientTiming.replySeconds(arguments)+5); //$NON-NLS-1$
             ToolCall call = new ToolCall(String.valueOf(request.getRawId()), toolName, null);
             ToolExecutionContext caller = reviewGuard

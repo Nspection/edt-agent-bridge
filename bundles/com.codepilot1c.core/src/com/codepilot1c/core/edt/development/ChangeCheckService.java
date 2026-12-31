@@ -74,7 +74,13 @@ public final class ChangeCheckService {
     public static ChangeCheckService workspace()throws Exception{return new ChangeCheckService(ResourcesPlugin.getWorkspace().getRoot().getLocation().toFile().toPath().resolve(".metadata/.plugins/com.codepilot1c.core/checks"),new NativeBackend());}
     public Map<String,Object> baseline(String project,List<String> files)throws Exception{Map<String,Object> snapshot=backend.capture(project,files);String id=snapshots.save("baseline",snapshot);return Map.of("baseline_id",id,"project",project,"diagnostics",rows(snapshot,"diagnostics").size(),"builders_busy",snapshot.get("builders_busy"),"writes_database",false);}
     public Map<String,Object> changes(String project,List<String> files,String baseline,String runId)throws Exception {
+        return changes(project,files,baseline,runId, ignored -> {});
+    }
+
+    Map<String,Object> changes(String project, List<String> files, String baseline, String runId,
+            java.util.function.Consumer<List<Map<String,Object>>> verify) throws Exception {
         Map<String,Object> now = new LinkedHashMap<>(backend.capture(project, files));
+        verify.accept(rows(now, "diagnostics"));
         var savedBaseline = baseline == null ? null : snapshots.baseline(baseline, project);
         Map<String,Object> before = savedBaseline == null ? null : savedBaseline.snapshot();
         if (before != null && !Objects.equals(before.get("project_location"), now.get("project_location"))) {
@@ -143,6 +149,7 @@ public final class ChangeCheckService {
 
         var out = new LinkedHashMap<String,Object>();
         out.put("check_id", id);
+        out.put("total", diagnostics.size());
         out.put("project", map.get("project"));
         out.put("git_state", gitState);
         if (map.get("branch") != null && !"unavailable".equals(gitState)) out.put("branch", map.get("branch"));

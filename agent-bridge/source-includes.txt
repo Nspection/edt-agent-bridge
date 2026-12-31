@@ -616,6 +616,7 @@ bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/TestDataCr
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/TestDataCreateService.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/TestDataCleanupService.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/ChangeCheckService.java
+bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/ValidatedSnapshot.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/ChangeCheckSnapshots.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/TestDataSetService.java
 bundles/com.codepilot1c.core/src/com/codepilot1c/core/edt/development/RuntimeFormService.java

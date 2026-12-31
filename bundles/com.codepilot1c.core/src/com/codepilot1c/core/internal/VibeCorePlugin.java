@@ -37,6 +37,10 @@ import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.IRuntimeCompon
 import com._1c.g5.v8.dt.validation.marker.IMarkerManager;
 import com.e1c.g5.dt.applications.IApplicationManager;
 import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
+import com._1c.g5.v8.dt.lifecycle.IServiceContextLifecycleListener;
+import com._1c.g5.v8.dt.lifecycle.IServicesOrchestrator;
+import com._1c.g5.v8.dt.lifecycle.ServiceState;
+import com.codepilot1c.core.edt.development.BridgeCheckRules;
 import com.e1c.g5.v8.dt.platform.standaloneserver.wst.core.IStandaloneServerService;
 import com.codepilot1c.core.http.DefaultHttpClientFactory;
 import com.codepilot1c.core.http.HttpClientFactory;
@@ -70,6 +74,7 @@ public class VibeCorePlugin extends Plugin {
     private ServiceTracker<ITopObjectFqnGenerator, ITopObjectFqnGenerator> topObjectFqnGeneratorTracker;
     private ServiceTracker<IMarkerManager, IMarkerManager> markerManagerTracker;
     private ServiceTracker<ICheckRepository, ICheckRepository> checkRepositoryTracker;
+    private ServiceTracker<IServicesOrchestrator, IServicesOrchestrator> checkLifecycleTracker;
     private ServiceTracker<IApplicationManager, IApplicationManager> applicationManagerTracker;
     private ServiceTracker<IInfobaseAssociationManager, IInfobaseAssociationManager> infobaseAssociationManagerTracker;
     private ServiceTracker<IInfobaseAccessManager, IInfobaseAccessManager> infobaseAccessManagerTracker;
@@ -92,6 +97,7 @@ public class VibeCorePlugin extends Plugin {
 
         // Headless startup initializes workspace-backed logging only after acquiring the lock.
         if (!HeadlessModeSignal.isActive()) {
+            BridgeCheckRules.contributeStartupChecks(context.getBundle());
             VibeLogger vibeLogger = initializeWorkspaceLogging();
             WorkspaceProjectBootstrap.importConfiguredProjects();
             CompletableFuture.runAsync(() -> {
@@ -128,19 +134,37 @@ public class VibeCorePlugin extends Plugin {
         topObjectFqnGeneratorTracker.open();
         markerManagerTracker = new ServiceTracker<>(context, IMarkerManager.class, null);
         markerManagerTracker.open();
+        IServiceContextLifecycleListener checkLifecycleListener = (lifecycleContext, state) -> {
+            if (state == ServiceState.LINKED) {
+                BridgeCheckRules.restoreReadyRepositories();
+            }
+        };
+        checkLifecycleTracker = new ServiceTracker<>(context, IServicesOrchestrator.class, null) {
+            @Override public IServicesOrchestrator addingService(
+                    org.osgi.framework.ServiceReference<IServicesOrchestrator> reference) {
+                var orchestrator = super.addingService(reference);
+                if (orchestrator != null) orchestrator.addListener(checkLifecycleListener);
+                return orchestrator;
+            }
+            @Override public void removedService(org.osgi.framework.ServiceReference<IServicesOrchestrator> reference,
+                    IServicesOrchestrator orchestrator) {
+                try {
+                    orchestrator.removeListener(checkLifecycleListener);
+                } finally {
+                    super.removedService(reference, orchestrator);
+                }
+            }
+        };
+        checkLifecycleTracker.open();
         checkRepositoryTracker = new ServiceTracker<>(context, ICheckRepository.class, null) {
             @Override public ICheckRepository addingService(org.osgi.framework.ServiceReference<ICheckRepository> reference) {
                 var repository = super.addingService(reference);
-                try {
-                    com.codepilot1c.core.edt.development.BridgeCheckRules.restore(repository);
-                } catch (Exception error) {
-                    logError("Cannot restore dynamic EDT checks", error);
-                }
+                if (repository != null) BridgeCheckRules.track(repository);
                 return repository;
             }
             @Override public void removedService(org.osgi.framework.ServiceReference<ICheckRepository> reference, ICheckRepository repository) {
                 try {
-                    com.codepilot1c.core.edt.development.BridgeCheckRules.release(repository);
+                    BridgeCheckRules.release(repository);
                 } finally {
                     super.removedService(reference, repository);
                 }
@@ -232,8 +256,11 @@ public class VibeCorePlugin extends Plugin {
         topObjectFqnGeneratorTracker = null;
         closeTracker(markerManagerTracker);
         markerManagerTracker = null;
+        closeTracker(checkLifecycleTracker);
+        checkLifecycleTracker = null;
         closeTracker(checkRepositoryTracker);
         checkRepositoryTracker = null;
+        BridgeCheckRules.removeStartupChecks();
         closeTracker(applicationManagerTracker);
         applicationManagerTracker = null;
         closeTracker(infobaseAssociationManagerTracker);

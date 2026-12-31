@@ -94,7 +94,7 @@ public final class Logic implements CheckLogic {
 
 | Действие | Обязательные поля | Результат |
 |---|---|---|
-| `rule_create` | `project`, `code`, `description`, `message`, `kind` и поля вида | `applied`, `restart_required` или ошибка; исходник компилируется до сохранения |
+| `rule_create` | `project`, `code`, `description`, `message`, `kind` и поля вида | `restart_required` или ошибка. Исходник компилируется до сохранения |
 | `rule_update` | `project`, `code`, `contributor_id` и изменяемые поля | компилирует и сохраняет изменённое правило, возвращает `restart_required` |
 | `rule_delete` | `project`, `code`, `contributor_id` | удаляет определение вместе с исходником и возвращает `restart_required`: исполняющие проверки проекта перестают использовать удалённую проверку после перезапуска EDT |
 | `rule_status` | `project`, `code`, `contributor_id` | определение без исходника, `status`, `reason`, `registered`, `project_applicable`, `source_sha256`, `source_chars`, `compiler`, `spi_version`, `load_problems` при проблемах чтения файла; `include_source=true` дополнительно возвращает исходник |
@@ -111,7 +111,7 @@ public final class Logic implements CheckLogic {
 {"action":"rule_settings","project":"Demo","code":"custom.callparams","contributor_id":"com.codepilot1c.core","severity":"MAJOR","parameters":{"maxExtra":"1"}}
 ```
 
-До перезапуска EDT может выполнять предыдущую версию правила. Последовательные `rule_update` проверяют и сохраняют последнюю версию. После `rule_delete` сочетание `status=absent` и `registered=true` означает, что определение и исходник удалены, а проверка ещё выполняется до перезапуска. Если создать правило с тем же кодом, Bridge сохранит новое определение и вернёт `restart_required`. Правила с новыми кодами по-прежнему регистрируются в текущем сеансе.
+До перезапуска EDT может выполнять предыдущую версию правила. Последовательные `rule_update` проверяют и сохраняют последнюю версию. После `rule_delete` сочетание `status=absent` и `registered=true` означает, что определение и исходник удалены, а проверка ещё выполняется до перезапуска. Если создать правило с тем же кодом, Bridge сохранит новое определение и вернёт `restart_required`. Новое правило может сразу появиться в каталоге и настройках второго проекта. Даже при `registered=true` и `project_applicable=true` дождитесь перезапуска EDT и проверьте `rule_status` перед проверкой исполнения.
 
 ## Обновление EDT и Bridge
 

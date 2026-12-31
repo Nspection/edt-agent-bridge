@@ -1,13 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package com.codepilot1c.core.edt.development;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.file.*;
 import java.util.*;
+import java.util.function.Supplier;
 import com.codepilot1c.core.edt.development.dynamic.*;
 import com.codepilot1c.core.internal.VibeCorePlugin;
+import com.e1c.g5.v8.dt.check.components.BasicCheck;
 import com.e1c.g5.v8.dt.check.settings.*;
+import com._1c.g5.v8.dt.core.platform.IDtProject;
+import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.ResourcesPlugin;
+import org.eclipse.core.runtime.ContributorFactoryOSGi;
+import org.eclipse.core.runtime.CoreException;
+import org.eclipse.core.runtime.IConfigurationElement;
+import org.eclipse.core.runtime.IExecutableExtension;
+import org.eclipse.core.runtime.IExecutableExtensionFactory;
+import org.eclipse.core.runtime.IExtensionRegistry;
+import org.eclipse.core.runtime.Platform;
+import org.eclipse.core.runtime.Status;
+import org.osgi.framework.Bundle;
 
 /**
  * Dynamic check management through MCP.
@@ -26,7 +43,27 @@ import org.eclipse.core.resources.ResourcesPlugin;
 public final class BridgeCheckRules {
     static final String OWNER = "com.codepilot1c.core";
     private static final CheckUid CATEGORY = new CheckUid("bridge.dynamic", "CP");
+    private static final Set<ICheckRepository> tracked = Collections.newSetFromMap(new IdentityHashMap<>());
     private static final Map<ICheckRepository,List<Provider>> registered = new IdentityHashMap<>();
+    private static final String EDT_CHECK_REPOSITORY =
+            "com.e1c.g5.v8.dt.internal.check.repository.CheckRepository";
+    private static final ClassValue<Optional<Field>> INITIALIZED_FIELD = new ClassValue<>() {
+        @Override protected Optional<Field> computeValue(Class<?> type) {
+            // EDT's public service and catalog API do not expose completion of CheckRepository.init().
+            // Only the known implementation's volatile flag is a safe late-attachment probe.
+            while (type != null && !type.getName().equals(EDT_CHECK_REPOSITORY)) {
+                type = type.getSuperclass();
+            }
+            if (type == null) return Optional.empty();
+            try {
+                Field field = type.getDeclaredField("initialized");
+                return field.getType() == boolean.class && Modifier.isVolatile(field.getModifiers())
+                        && field.trySetAccessible() ? Optional.of(field) : Optional.empty();
+            } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                return Optional.empty();
+            }
+        }
+    };
     private static final Map<ICheckRepository,Map<String,String>> failures = new IdentityHashMap<>();
     private static final Map<String,Provider> built = new LinkedHashMap<>();
     private static final Map<String,DynamicRule> rules = new LinkedHashMap<>();
@@ -35,6 +72,13 @@ public final class BridgeCheckRules {
     private static final String REMOVED_REASON = "The definition and source are removed; restart EDT to retire the running check";
     private static final Map<String,String> loadProblems = new LinkedHashMap<>();
     private static String sessionBackup;
+    private static final String CHECKS_EXTENSION_POINT = "com.e1c.g5.v8.dt.check.checks";
+    private static final String STARTUP_EXTENSION = "restoredDynamicChecks";
+    private static final Map<String,DynamicRule> startupRules = new LinkedHashMap<>();
+    private static final Map<String,Provider> startupProviders = new LinkedHashMap<>();
+    private static final Map<String,String> startupFailures = new LinkedHashMap<>();
+    private static IExtensionRegistry startupRegistry;
+    private static Object startupToken;
 
     private static final class Provider implements ICheckProvider {
         private final DynamicRule rule;
@@ -62,11 +106,145 @@ public final class BridgeCheckRules {
     }
 
     /**
-     * Restores definitions and registers their checks. Never fails as a whole: an unreadable file,
-     * an invalid definition, a compilation error or a registration error is recorded per rule.
+     * Adds the saved workspace definitions to EDT's native startup scan. The extension exists only
+     * in this OSGi session. The check factory is invoked by EDT while it initializes the repository,
+     * before its validation services snapshot the registered checks.
      */
-    public static synchronized void restore(ICheckRepository repository) throws IOException {
+    public static synchronized void contributeStartupChecks(Bundle owner) {
+        try {
+            Path state = file();
+            if (!Files.isRegularFile(state)) return;
+            var loaded = DynamicRuleStore.parse(Files.readString(state));
+            if (loaded.rules().isEmpty()) return;
+            var registry = Platform.getExtensionRegistry();
+            if (registry == null) throw new IllegalStateException("Eclipse extension registry is unavailable");
+            var declared = new HashSet<String>();
+            for (var element : registry.getConfigurationElementsFor(CHECKS_EXTENSION_POINT)) {
+                if ("check".equals(element.getName())) declared.add(element.getAttribute("id"));
+            }
+            loaded.rules().forEach((code, rule) -> {
+                if (!declared.contains(code)) startupRules.put(code, rule);
+            });
+            if (startupRules.isEmpty()) return;
+            // The Eclipse registry issues a key restricted to temporary contributions.
+            Object token = registry.getClass().getMethod("getTemporaryUserToken").invoke(registry);
+            byte[] contribution = startupContributionXml(startupRules.values()).getBytes(StandardCharsets.UTF_8);
+            boolean added = registry.addContribution(new ByteArrayInputStream(contribution),
+                    ContributorFactoryOSGi.createContributor(owner), false, STARTUP_EXTENSION, null, token);
+            if (!added) throw new IllegalStateException("Eclipse rejected the temporary dynamic check contribution");
+            startupRegistry = registry;
+            startupToken = token;
+        } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError error) {
+            startupRules.clear();
+            VibeCorePlugin.logError("Cannot add saved checks to EDT startup", error);
+        }
+    }
+
+    static String startupContributionXml(Collection<DynamicRule> definitions) {
+        var xml = new StringBuilder("<plugin><extension point=\"")
+                .append(CHECKS_EXTENSION_POINT).append("\" id=\"").append(STARTUP_EXTENSION).append("\">");
+        for (var definition : definitions) {
+            // Validation restricts code to ASCII letters, digits, dots, underscores and hyphens.
+            definition.validate();
+            xml.append("<check id=\"").append(definition.code()).append("\" category=\"bridge.dynamic\" class=\"")
+                    .append(SavedCheckFactory.class.getName()).append(':').append(definition.code()).append("\"/>");
+        }
+        return xml.append("</extension></plugin>").toString();
+    }
+
+    public static synchronized void removeStartupChecks() {
+        try {
+            if (startupRegistry != null) {
+                var extension = startupRegistry.getExtension(OWNER + "." + STARTUP_EXTENSION);
+                if (extension != null && !startupRegistry.removeExtension(extension, startupToken)) {
+                    VibeCorePlugin.logWarn("Eclipse did not remove the temporary dynamic check contribution", null);
+                }
+            }
+        } catch (RuntimeException | LinkageError error) {
+            VibeCorePlugin.logError("Cannot remove the temporary dynamic check contribution", error);
+        } finally {
+            startupRegistry = null;
+            startupToken = null;
+            startupRules.clear();
+            startupProviders.clear();
+            startupFailures.clear();
+        }
+    }
+
+    public static final class SavedCheckFactory implements IExecutableExtension, IExecutableExtensionFactory {
+        private String code;
+
+        @Override public void setInitializationData(IConfigurationElement config, String property, Object data) {
+            code = data instanceof String value ? value : null;
+        }
+
+        @Override public Object create() throws CoreException {
+            synchronized (BridgeCheckRules.class) {
+                var rule = startupRules.get(code);
+                if (rule == null) throw new CoreException(Status.error("Unknown saved dynamic check: " + code));
+                try {
+                    Provider provider = startupProviders.get(code);
+                    if (provider == null) {
+                        provider = new Provider(rule, new ICheckProvider.CheckInfo(OWNER, CATEGORY, build(rule)));
+                        startupProviders.put(code, provider);
+                    }
+                    return provider.info.getCheck();
+                } catch (Exception | LinkageError error) {
+                    startupFailures.put(code, describe(error));
+                    throw new CoreException(Status.error("Cannot construct saved dynamic check " + code, error));
+                }
+            }
+        }
+    }
+
+    public static synchronized void track(ICheckRepository repository) {
+        tracked.add(repository);
+        // If Bridge starts after LINKED, EDT has already published its completed repository.
+        restoreIfReady(repository);
+    }
+
+    public static synchronized void restoreReadyRepositories() {
+        // LINKED is delivered before project check metadata takes its snapshot of registered checks.
+        for (var repository : List.copyOf(tracked)) {
+            restoreIfReady(repository);
+        }
+    }
+
+    private static void restoreIfReady(ICheckRepository repository) {
+        if (!isInitialized(repository)) return;
+        try {
+            restore(repository, BridgeCheckRules::file);
+        } catch (RuntimeException | LinkageError error) {
+            VibeCorePlugin.logError("Cannot restore dynamic EDT checks", error);
+        }
+    }
+
+    static boolean isInitialized(ICheckRepository repository) {
+        if (repository == null) return false;
+        var initialized = INITIALIZED_FIELD.get(repository.getClass());
+        if (initialized.isEmpty()) return false;
+        try {
+            return initialized.get().getBoolean(repository);
+        } catch (IllegalAccessException unavailable) {
+            return false;
+        }
+    }
+
+    private static void requireReady(ICheckRepository repository) {
+        if (!tracked.contains(repository) || !isInitialized(repository)) {
+            throw new IllegalStateException("EDT check repository is not ready; retry once EDT validation is initialized");
+        }
+    }
+
+    /**
+     * Restores each saved check once per tracked repository. The state file is resolved only after
+     * EDT confirms initialization.
+     * Errors in a definition are recorded individually.
+     */
+    static synchronized void restore(ICheckRepository repository, Supplier<Path> stateFile) {
+        requireReady(repository);
         if (registered.containsKey(repository)) return;
+        Path state = stateFile.get();
         var installed = new ArrayList<Provider>();
         registered.put(repository, installed);
         var problems = new LinkedHashMap<String,String>();
@@ -75,10 +253,10 @@ public final class BridgeCheckRules {
         built.clear();
         deferredUntilRestart.clear();
         loadProblems.clear();
-        DynamicRuleStore.cleanupBackups(file());
+        DynamicRuleStore.cleanupBackups(state);
         try {
-            if (Files.exists(file())) {
-                var loaded = DynamicRuleStore.parse(Files.readString(file()));
+            if (Files.exists(state)) {
+                var loaded = DynamicRuleStore.parse(Files.readString(state));
                 rules.putAll(loaded.rules());
                 loadProblems.putAll(loaded.problems());
             }
@@ -93,13 +271,23 @@ public final class BridgeCheckRules {
                     new IllegalStateException(detail.toString()));
         }
         problems.putAll(installIsolated(List.copyOf(rules.values()), rule -> {
-            var provider = new Provider(rule, new ICheckProvider.CheckInfo(OWNER, CATEGORY, build(rule)));
-            if (repository.getChecksWithDescriptions().keySet().stream()
-                    .anyMatch(uid -> rule.code().equals(uid.getCheckId())))
-                throw new IllegalStateException("Rule code already registered: " + rule.code());
-            repository.registerChecks(provider);
-            if (!repository.getChecksWithDescriptions().containsKey(new CheckUid(rule.code(), OWNER)))
-                throw new IllegalStateException("EDT did not register " + rule.code());
+            var uid = new CheckUid(rule.code(), OWNER);
+            var actual = repository.getChecksWithDescriptions();
+            Provider provider = startupProviders.get(rule.code());
+            if (provider != null && actual.containsKey(uid)) {
+                // This instance already entered the repository through EDT's extension scan.
+                if (!provider.rule().equals(rule)) deferredUntilRestart.add(rule.code());
+            } else {
+                String failure = startupFailures.get(rule.code());
+                if (failure != null && rule.equals(startupRules.get(rule.code())))
+                    throw new IllegalStateException(failure);
+                if (provider != null)
+                    throw new IllegalStateException("EDT did not register the startup contribution for " + rule.code());
+                if (hasCreateCollision(actual.keySet(), rule.code(), false))
+                    throw new IllegalStateException("Rule code already registered: " + rule.code());
+                registerSavedRuleInRunningRepository(repository, rule, build(rule));
+                return;
+            }
             built.put(rule.code(), provider);
             installed.add(provider);
         }));
@@ -115,7 +303,7 @@ public final class BridgeCheckRules {
      *
      * @throws DynamicChecks.RuleException when the source does not compile or fails verification
      */
-    static com.e1c.g5.v8.dt.check.components.BasicCheck<?> build(DynamicRule rule) throws DynamicChecks.RuleException {
+    static BasicCheck<?> build(DynamicRule rule) throws DynamicChecks.RuleException {
         rule.validate();
         if (!rule.isSourceKind()) return new BridgeDynamicCheck(rule);
         return new JavaSourceCheck(rule, DynamicChecks.compile(rule));
@@ -145,10 +333,39 @@ public final class BridgeCheckRules {
         return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;
     }
 
+    static synchronized void registerSavedRuleInRunningRepository(ICheckRepository repository, DynamicRule rule,
+            BasicCheck<?> check) {
+        requireReady(repository);
+        // A project opened later can list a rule even when EDT's running check executor does not use it.
+        deferredUntilRestart.add(rule.code());
+        var provider = new Provider(rule, new ICheckProvider.CheckInfo(OWNER, CATEGORY, check));
+        repository.registerChecks(provider);
+        if (!repository.getChecksWithDescriptions().containsKey(new CheckUid(rule.code(), OWNER)))
+            throw new IllegalStateException("EDT did not register " + rule.code());
+        built.put(rule.code(), provider);
+        registered.get(repository).add(provider);
+    }
+
+    // Under the same monitor as rule_create/update/delete. A saved definition need not
+    // be the definition used by the running EDT executor until the next startup.
+    static synchronized Set<String> validationRules(ICheckRepository repository) {
+        if (!deferredUntilRestart.isEmpty())
+            throw new IllegalStateException("diagnostics_unconfirmed: restart EDT to apply pending dynamic checks");
+        if (!loadProblems.isEmpty() || !failures.getOrDefault(repository,Map.of()).isEmpty()
+                || !built.keySet().containsAll(rules.keySet()))
+            throw new IllegalStateException("diagnostics_unconfirmed: dynamic checks failed to load");
+        return Set.copyOf(rules.keySet());
+    }
+
+    static synchronized boolean isDeferredUntilRestart(String code) {
+        return deferredUntilRestart.contains(code);
+    }
+
     public static synchronized void release(ICheckRepository repository) {
+        tracked.remove(repository);
         failures.remove(repository);
         var installed = registered.remove(repository);
-        if (installed != null) {
+        if (installed != null && isInitialized(repository)) {
             for (var provider : installed) unregister(repository,provider);
         }
     }
@@ -178,25 +395,27 @@ public final class BridgeCheckRules {
     }
 
     public static Map<String,Object> execute(String action, Map<String,Object> args) throws Exception {
-        if (action.equals("rule_settings")) {
-            // EDT preferences are changed on the workbench thread. Keep read, apply and verification in one UI turn.
-            var display = org.eclipse.ui.PlatformUI.getWorkbench().getDisplay();
-            return display.syncCall(() -> executeLocked(action, args));
-        }
-        return executeLocked(action, args);
-    }
-
-    private static synchronized Map<String,Object> executeLocked(String action, Map<String,Object> args) throws Exception {
         var plugin = VibeCorePlugin.getDefault();
-        String code = string(args,"code");
-        String owner = action.equals("rule_create") ? OWNER : string(args,"contributor_id");
+        var repo = plugin.getCheckRepository();
         String projectName = string(args,"project");
         var project = ResourcesPlugin.getWorkspace().getRoot().getProject(projectName);
         if (!project.isAccessible()) throw new IllegalArgumentException("Project is not accessible: " + projectName);
         var dt = plugin.getDtProjectManager().getDtProject(project);
         if (dt == null) throw new IllegalStateException("Project model is not ready: " + projectName);
-        var repo = plugin.getCheckRepository();
-        restore(repo);
+        if (action.equals("rule_settings")) {
+            // EDT preferences are changed on the workbench thread. Keep read, apply and verification in one UI turn.
+            var display = org.eclipse.ui.PlatformUI.getWorkbench().getDisplay();
+            return display.syncCall(() -> executeLocked(action, args, repo, project, dt));
+        }
+        return executeLocked(action, args, repo, project, dt);
+    }
+
+    private static synchronized Map<String,Object> executeLocked(String action, Map<String,Object> args,
+            ICheckRepository repo, IProject project, IDtProject dt) throws Exception {
+        String code = string(args,"code");
+        String owner = action.equals("rule_create") ? OWNER : string(args,"contributor_id");
+        String projectName = project.getName();
+        restore(repo, BridgeCheckRules::file);
         var uid = new CheckUid(code,owner);
         var result = new LinkedHashMap<String,Object>();
         result.put("code",code);
@@ -249,7 +468,7 @@ public final class BridgeCheckRules {
             } else if (existing == null) {
                 result.put("status","absent");
                 if (running != null) result.put("reason", REMOVED_REASON);
-            } else if (deferredUntilRestart.contains(code)) {
+            } else if (isDeferredUntilRestart(code)) {
                 result.put("status", "restart_required");
                 result.put("reason", RESTART_REASON);
             } else if (Objects.equals(existing,running == null ? null : running.rule()) && applicable) {
@@ -358,23 +577,12 @@ public final class BridgeCheckRules {
             return result;
         }
 
-        var installed = registered.get(repo);
+        result.put("status", "restart_required");
+        result.put("reason", RESTART_REASON);
         try {
-            var provider = new Provider(definition,new ICheckProvider.CheckInfo(OWNER,CATEGORY,check));
-            repo.registerChecks(provider);
-            if (!repo.getChecksWithDescriptions().containsKey(new CheckUid(code,OWNER)))
-                throw new IllegalStateException("EDT did not register " + code);
-            built.put(code,provider);
-            if (installed != null) installed.add(provider);
-            if (repo.getCheckUids().getOrDefault(dt,Set.of()).contains(uid)) {
-                result.put("status","applied");
-            } else {
-                result.put("status","restart_required");
-                result.put("reason", RESTART_REASON);
-            }
+            registerSavedRuleInRunningRepository(repo, definition, check);
         } catch (RuntimeException | LinkageError notApplied) {
-            result.put("status","restart_required");
-            result.put("reason",describe(notApplied));
+            result.put("reason", describe(notApplied));
         }
         return result;
     }
