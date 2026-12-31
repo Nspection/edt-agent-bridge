@@ -85,6 +85,26 @@ public class DynamicCheckIsolationTest {
         assertEquals(1, repository.registrations);
     }
 
+    @Test public void ruleCreatedAfterLinkingRemainsDeferredWhenListedByEdt() throws Exception {
+        var repository = new RecordingRepository();
+        var rule = legacyCall("runtime.created");
+        var uid = new CheckUid(rule.code(), BridgeCheckRules.OWNER);
+        var stateFile = workspace.getRoot().toPath().resolve("dynamic-checks.json");
+        BridgeCheckRules.track(repository);
+        try {
+            repository.finishEdtInitialization();
+            BridgeCheckRules.restore(repository, () -> stateFile);
+            BridgeCheckRules.registerSavedRuleInRunningRepository(repository, rule, BridgeCheckRules.build(rule));
+
+            assertTrue(repository.getChecksWithDescriptions().containsKey(uid));
+            assertTrue(BridgeCheckRules.isDeferredUntilRestart(rule.code()));
+            assertEquals(1, repository.registrations);
+        } finally {
+            BridgeCheckRules.release(repository);
+        }
+        assertEquals(1, repository.removals);
+    }
+
     @Test public void startupContributionContainsOnlyValidatedRuleIds() throws Exception {
         var definition = new DynamicRule("startup.rule-1", "Title <&>", "Message <&>",
                 DynamicRule.KIND_BSL_METHOD_CALL, null, "Сообщить");

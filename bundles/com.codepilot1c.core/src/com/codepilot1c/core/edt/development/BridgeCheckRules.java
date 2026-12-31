@@ -11,6 +11,7 @@ import java.util.*;
 import java.util.function.Supplier;
 import com.codepilot1c.core.edt.development.dynamic.*;
 import com.codepilot1c.core.internal.VibeCorePlugin;
+import com.e1c.g5.v8.dt.check.components.BasicCheck;
 import com.e1c.g5.v8.dt.check.settings.*;
 import com._1c.g5.v8.dt.core.platform.IDtProject;
 import org.eclipse.core.resources.IProject;
@@ -284,12 +285,8 @@ public final class BridgeCheckRules {
                     throw new IllegalStateException("EDT did not register the startup contribution for " + rule.code());
                 if (hasCreateCollision(actual.keySet(), rule.code(), false))
                     throw new IllegalStateException("Rule code already registered: " + rule.code());
-                provider = new Provider(rule, new ICheckProvider.CheckInfo(OWNER, CATEGORY, build(rule)));
-                register(repository, provider);
-                if (!repository.getChecksWithDescriptions().containsKey(uid))
-                    throw new IllegalStateException("EDT did not register " + rule.code());
-                // The catalog can include a late provider even after validation captured its active checks.
-                deferredUntilRestart.add(rule.code());
+                registerSavedRuleInRunningRepository(repository, rule, build(rule));
+                return;
             }
             built.put(rule.code(), provider);
             installed.add(provider);
@@ -306,7 +303,7 @@ public final class BridgeCheckRules {
      *
      * @throws DynamicChecks.RuleException when the source does not compile or fails verification
      */
-    static com.e1c.g5.v8.dt.check.components.BasicCheck<?> build(DynamicRule rule) throws DynamicChecks.RuleException {
+    static BasicCheck<?> build(DynamicRule rule) throws DynamicChecks.RuleException {
         rule.validate();
         if (!rule.isSourceKind()) return new BridgeDynamicCheck(rule);
         return new JavaSourceCheck(rule, DynamicChecks.compile(rule));
@@ -336,9 +333,21 @@ public final class BridgeCheckRules {
         return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;
     }
 
-    private static void register(ICheckRepository repository, Provider provider) {
+    static synchronized void registerSavedRuleInRunningRepository(ICheckRepository repository, DynamicRule rule,
+            BasicCheck<?> check) {
         requireReady(repository);
+        // A project opened later can list a rule even when EDT's running check executor does not use it.
+        deferredUntilRestart.add(rule.code());
+        var provider = new Provider(rule, new ICheckProvider.CheckInfo(OWNER, CATEGORY, check));
         repository.registerChecks(provider);
+        if (!repository.getChecksWithDescriptions().containsKey(new CheckUid(rule.code(), OWNER)))
+            throw new IllegalStateException("EDT did not register " + rule.code());
+        built.put(rule.code(), provider);
+        registered.get(repository).add(provider);
+    }
+
+    static synchronized boolean isDeferredUntilRestart(String code) {
+        return deferredUntilRestart.contains(code);
     }
 
     public static synchronized void release(ICheckRepository repository) {
@@ -448,7 +457,7 @@ public final class BridgeCheckRules {
             } else if (existing == null) {
                 result.put("status","absent");
                 if (running != null) result.put("reason", REMOVED_REASON);
-            } else if (deferredUntilRestart.contains(code)) {
+            } else if (isDeferredUntilRestart(code)) {
                 result.put("status", "restart_required");
                 result.put("reason", RESTART_REASON);
             } else if (Objects.equals(existing,running == null ? null : running.rule()) && applicable) {
@@ -557,23 +566,12 @@ public final class BridgeCheckRules {
             return result;
         }
 
-        var installed = registered.get(repo);
+        result.put("status", "restart_required");
+        result.put("reason", RESTART_REASON);
         try {
-            var provider = new Provider(definition,new ICheckProvider.CheckInfo(OWNER,CATEGORY,check));
-            register(repo, provider);
-            if (!repo.getChecksWithDescriptions().containsKey(new CheckUid(code,OWNER)))
-                throw new IllegalStateException("EDT did not register " + code);
-            built.put(code,provider);
-            if (installed != null) installed.add(provider);
-            if (repo.getCheckUids().getOrDefault(dt,Set.of()).contains(uid)) {
-                result.put("status","applied");
-            } else {
-                result.put("status","restart_required");
-                result.put("reason", RESTART_REASON);
-            }
+            registerSavedRuleInRunningRepository(repo, definition, check);
         } catch (RuntimeException | LinkageError notApplied) {
-            result.put("status","restart_required");
-            result.put("reason",describe(notApplied));
+            result.put("reason", describe(notApplied));
         }
         return result;
     }

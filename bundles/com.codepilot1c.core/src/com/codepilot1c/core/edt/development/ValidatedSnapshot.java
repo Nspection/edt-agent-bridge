@@ -2,6 +2,8 @@
 package com.codepilot1c.core.edt.development;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.nio.file.*;
 import java.nio.file.attribute.*;
 import java.time.Duration;
@@ -39,6 +41,7 @@ public final class ValidatedSnapshot {
         Object synchronize(Deadline deadline) throws Exception;
         void validate(Deadline deadline) throws Exception;
         boolean current(Object stamp, Deadline deadline) throws Exception;
+        default void confirm(Map<String,Object> result, Deadline deadline) throws Exception {}
     }
 
     static final class Deadline extends NullProgressMonitor {
@@ -86,6 +89,8 @@ public final class ValidatedSnapshot {
                     var result = new LinkedHashMap<>(capture.call());
                     if (!Boolean.FALSE.equals(result.get("builders_busy")) || !barrier.current(stamp,deadline))
                         throw new IllegalStateException("diagnostics_unconfirmed: project changed or validation pending");
+                    deadline.remaining();
+                    barrier.confirm(result, deadline);
                     deadline.remaining();
                     long finished = System.nanoTime();
                     result.put("status","completed");
@@ -142,6 +147,79 @@ public final class ValidatedSnapshot {
         return result;
     }
 
+    // Keep only digests, never source, marker text or Git identifiers. A previous result
+    // is a consistency constraint, never a substitute for calling EDT.
+    static String inputDigest(Map<Path,Stamp> files, String settings, Deadline deadline) throws IOException {
+        var digest = sha();
+        var buffer = new byte[65536];
+        add(digest,settings);
+        for (Path path : new TreeSet<>(files.keySet())) {
+            if (deadline.isCanceled()) throw new IOException("validation_timeout");
+            add(digest,path.toString());
+            try (var stream = Files.newInputStream(path,LinkOption.NOFOLLOW_LINKS)) {
+                var file = sha();
+                for (int n; (n = stream.read(buffer)) != -1;) {
+                    if (deadline.isCanceled()) throw new IOException("validation_timeout");
+                    file.update(buffer,0,n);
+                }
+                digest.update(file.digest());
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static MessageDigest sha() {
+        try { return MessageDigest.getInstance("SHA-256"); }
+        catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    }
+
+    private static void add(MessageDigest digest,String text) {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.length).array());
+        digest.update(bytes);
+    }
+
+    static String markerDigest(List<Map<String,Object>> markers) {
+        var digest = sha();
+        // Include repetitions, independent of marker publication order.
+        markers.stream().map(ChangeCheckSnapshots.JSON::toJson).sorted().forEach(s -> add(digest,s));
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    static synchronized String reconcile(Path storage,String input,String observed) throws IOException {
+        ChangeCheckRetention.requireDirectory(storage);
+        Path ledger = storage.resolve("validation-consistency-v1.txt");
+        var records = new LinkedHashMap<String,String>();
+        if (!Files.notExists(ledger, LinkOption.NOFOLLOW_LINKS)) {
+            if (!ChangeCheckRetention.isRegular(ledger) || Files.size(ledger) > 65536)
+                throw new IOException("diagnostics_unconfirmed: invalid validation history");
+            try (var stream = Files.newInputStream(ledger, LinkOption.NOFOLLOW_LINKS)) {
+                for (String line : new String(stream.readNBytes(65537),StandardCharsets.US_ASCII).lines().toList()) {
+                    if (!line.matches("[a-f0-9]{64} [a-f0-9]{64}") ||
+                            records.put(line.substring(0,64),line.substring(65)) != null)
+                        throw new IOException("diagnostics_unconfirmed: invalid validation history");
+                }
+            }
+        }
+        String previous = records.get(input);
+        if (previous != null) {
+            if (!previous.equals(observed))
+                throw new IOException("diagnostics_unconfirmed: EDT returned different markers for identical "
+                        + "project sources and validation settings. Verify the project index in a clean workspace.");
+            return "matched";
+        }
+        while (records.size() >= 256) records.remove(records.keySet().iterator().next());
+        records.put(input,observed);
+        Path temp = Files.createTempFile(storage,"validation-", ".tmp");
+        try {
+            var lines = new StringBuilder();
+            records.forEach((key,value) -> lines.append(key).append(' ').append(value).append('\n'));
+            Files.writeString(temp,lines,StandardCharsets.US_ASCII,StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS);
+            Files.move(temp,ledger,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);
+        } finally { Files.deleteIfExists(temp); }
+        return "first_observation";
+    }
+
     static void verifyEnabled(List<Map<String,Object>> markers, java.util.function.Predicate<String> enabled) {
         var checked = new HashSet<String>();
         for (var marker : markers) {
@@ -155,7 +233,10 @@ public final class ValidatedSnapshot {
         private final String name;
         private IProject project;
         private VibeCorePlugin plugin;
-        private Object profile;
+        private String profile;
+        private Map<Path,Stamp> initial;
+        private String inputs;
+        private String observed;
         EdtBarrier(String name) { this.name = name; }
 
         @Override public Object synchronize(Deadline deadline) throws Exception {
@@ -170,25 +251,43 @@ public final class ValidatedSnapshot {
                     orchestrator.waitUntilStarted(project,Duration.ofMillis(deadline.remaining()));
                 if (!orchestrator.isStarted(project)) throw new IOException("EDT project initialization incomplete");
             } finally { context.ungetService(ref); }
-            var stamp = sources(project.getLocation().toFile().toPath().toRealPath(),deadline);
+            initial = sources(project.getLocation().toFile().toPath().toRealPath(),deadline);
             project.refreshLocal(IResource.DEPTH_INFINITE,deadline);
             deadline.remaining();
             plugin.getBmModelManager().waitModelSynchronization(project);
-            return stamp;
+            return initial;
         }
 
-        private Object activeProfile() throws IOException {
+        private String activeProfile() throws IOException {
             var repo = plugin.getCheckRepository();
             var model = plugin.getDtProjectManager().getDtProject(project);
             if (model == null || repo.getCheckUids().getOrDefault(model,Set.of()).isEmpty())
                 throw new IOException("EDT check settings unavailable");
-            return Objects.requireNonNull(repo.getActiveSettingsProfile(project),"EDT validation profile unavailable");
+            var settings = new TreeMap<String,Object>();
+            for (var uid : repo.getCheckUids().get(model)) {
+                var check = repo.getSettings(uid,project);
+                if (check == null) throw new IOException("diagnostics_unconfirmed: check settings unavailable");
+                var parameters = new TreeMap<String,String>();
+                check.getParameters().forEach((key,value) -> parameters.put(key,String.valueOf(value.getValue())));
+                settings.put(uid.toString(),Arrays.asList(check.isEnabled(),check.getSeverity(),parameters));
+            }
+            var digest = sha();
+            add(digest,name);
+            add(digest,Objects.requireNonNull(repo.getActiveSettingsProfile(project),"EDT validation profile unavailable"));
+            add(digest,ChangeCheckSnapshots.JSON.toJson(settings));
+            Path rules = plugin.getStateLocation().toFile().toPath().resolve("dynamic-checks.json");
+            if (!Files.notExists(rules,LinkOption.NOFOLLOW_LINKS)) {
+                if (!ChangeCheckRetention.isRegular(rules)) throw new IOException("Invalid dynamic rules");
+                digest.update(Files.readAllBytes(rules));
+            }
+            return HexFormat.of().formatHex(digest.digest());
         }
 
         // A changed profile can leave persisted markers even after EDT reports an idle project.
         // Reject the whole snapshot instead of silently filtering out inconsistent diagnostics.
         private void verifyMarkers(List<Map<String,Object>> markers) {
             var repo = plugin.getCheckRepository();
+            observed = markerDigest(markers);
             verifyEnabled(markers, id -> {
                 var uid = repo.getUidForShortUid(id,project);
                 if (uid == null) return true; // Model diagnostic without a registered check.
@@ -203,6 +302,7 @@ public final class ValidatedSnapshot {
             jobs.join(ResourcesPlugin.FAMILY_MANUAL_BUILD,deadline);
             deadline.remaining();
             profile = activeProfile();
+            inputs = inputDigest(initial,profile,deadline);
             project.build(IncrementalProjectBuilder.INCREMENTAL_BUILD,deadline);
             plugin.getBmModelManager().waitModelSynchronization(project);
             var derived = plugin.getDerivedDataManagerProvider().get(project);
@@ -212,6 +312,12 @@ public final class ValidatedSnapshot {
             var ref = Objects.requireNonNull(context.getServiceReference(IMarkerManagerV2.class),"EDT markers unavailable");
             try { context.getService(ref).commit(List.of(project)); }
             finally { context.ungetService(ref); }
+        }
+
+        @Override public void confirm(Map<String,Object> result, Deadline deadline) throws IOException {
+            if (deadline.isCanceled()) throw new IOException("validation_timeout");
+            result.put("diagnostics_consistency",reconcile(plugin.getStateLocation().toFile().toPath(),
+                    inputs,Objects.requireNonNull(observed)));
         }
 
         @Override public boolean current(Object stamp, Deadline deadline) throws Exception {

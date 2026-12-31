@@ -96,6 +96,39 @@ public class ValidatedSnapshotTest {
         assertThrows(IllegalStateException.class, () -> ValidatedSnapshot.verifyEnabled(rows,"first"::equals));
     }
 
+    @Test public void detectsDifferentMarkersOnReturnToIdenticalSources() throws Exception {
+        var root = Files.createTempDirectory("validation-history").toRealPath();
+        var file = root.resolve(".project");
+        var deadline = new ValidatedSnapshot.Deadline(10000);
+        try {
+            Files.writeString(file,"B");
+            var first = ValidatedSnapshot.inputDigest(ValidatedSnapshot.sources(root,deadline),"profile",deadline);
+            Map<String,Object> a = Map.of("check_id","L","line",1);
+            Map<String,Object> b = Map.of("check_id","L","line",2);
+            var complete = ValidatedSnapshot.markerDigest(List.of(a,b,a));
+            assertEquals("first_observation",ValidatedSnapshot.reconcile(root,first,complete));
+            Files.writeString(file,"A");
+            var other = ValidatedSnapshot.inputDigest(ValidatedSnapshot.sources(root,deadline),"profile",deadline);
+            assertNotEquals(first,other);
+            assertEquals("first_observation",ValidatedSnapshot.reconcile(root,other,complete));
+            Files.delete(file);
+            Files.writeString(file,"B");
+            var again = ValidatedSnapshot.inputDigest(ValidatedSnapshot.sources(root,deadline),"profile",deadline);
+            assertEquals(first,again);
+            assertNotEquals(first,ValidatedSnapshot.inputDigest(ValidatedSnapshot.sources(root,deadline),"other",deadline));
+            for (var mismatch : List.of(List.of(a,b),List.of(b,b,a),List.of(b,a,b,a))) {
+                var ex = assertThrows(java.io.IOException.class, () ->
+                        ValidatedSnapshot.reconcile(root,again,ValidatedSnapshot.markerDigest(mismatch)));
+                assertTrue(ex.getMessage().contains("diagnostics_unconfirmed"));
+            }
+            assertEquals("matched",ValidatedSnapshot.reconcile(root,again,ValidatedSnapshot.markerDigest(List.of(a,a,b))));
+        } finally {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(root.resolve("validation-consistency-v1.txt"));
+            Files.delete(root);
+        }
+    }
+
     @Test public void rejectsInvalidTimeouts() {
         assertEquals(600000,ValidatedSnapshot.timeout(Map.of()));
         assertEquals(123,ValidatedSnapshot.timeout(Map.of("timeout_ms",123.0)));
