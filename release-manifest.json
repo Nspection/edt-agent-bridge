@@ -3,8 +3,8 @@
     ".nojekyll": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "LICENSE": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0",
     "THIRD_PARTY_NOTICES.md": "5794297f6002a2d28c9a566df9f707f3b76bcc2f7bc226b6df1cc1dbb67139d5",
-    "artifacts.jar": "2174c62fa33d2c1a0bb2816e25860634f12e68be5872ed12e7bae4094c22fec9",
-    "content.jar": "e30a9a175f17f584a33ae325f1c5007adce5fd4091f48a3298934a29aa9bd16a",
+    "artifacts.jar": "4357d96de0a8615ce0e28346dcb2812fa90438c1f088d05fb755d3b8f373e080",
+    "content.jar": "8720d9892a0065821053d94eb41ac520501d6596915bad9cfc8ff195e3e79119",
     "downloads/AgentHost.epf": "acee865f2a5e7ea51876300839241c340248c9ad5a3663c35f6239e2d55b6986",
     "downloads/SHA256SUMS.txt": "bb1a93d1fd2c662a9afad5afed3cba8d67991cd8a334642a35d9df74244d7520",
     "downloads/agent-host-native-windows-x64.zip": "607d0bad5847594d067cb9a360464e4747eb03e140dce881fbcf2e80a7e9a214",
@@ -151,33 +151,37 @@
     "downloads/edt-agent-bridge-1.4.0.20261227zbridge20r1-update-site.zip": "a68ff1e04ffc7899236d857a275b09a3f7d7d7e2d2fa9cc88b0e0fc1229ff7cf",
     "downloads/edt-agent-bridge-1.4.0.20261229zbridge22r1-update-site.zip": "89377afbce8a007acc61151d4432aa78cef647e0273721f7c2980cd49f5f8cb5",
     "downloads/edt-agent-bridge-1.4.0.20261230zbridge25r1-update-site.zip": "846a27062529950d9694f5bc44534e055a7a59f2208764e88ad7eba928cdec8c",
-    "features/com.codepilot1c.feature_1.4.0.20261230zbridge25r1.jar": "ddb0e4bc449093b5f77555dad0c2fad48387cc17d1f4535bd6f7e7f8ecc1124a",
-    "index.html": "cdef8d51ca26eb4a597182b8b2673c85edf9a7039a6bb397b9b9503d254f6281",
-    "plugins/com.codepilot1c.core_1.4.0.20261230zbridge25r1.jar": "eacbbfc36e2c19478215be4ee88e42eb78893c6bf1640469299663d836819461",
-    "plugins/com.codepilot1c.ui_1.4.0.20261230zbridge25r1.jar": "044f2fc1e89753b27783102082d0b0971e2b72793ffbc9d196bfd8514a975a45"
+    "downloads/edt-agent-bridge-1.4.0.20261231zbridge28r1-update-site.zip": "0275745b1170eb2d5a456d99d20f306cb51a4985fbd3d0f3d6855a28ba3c90c1",
+    "features/com.codepilot1c.feature_1.4.0.20261231zbridge28r1.jar": "b6b39d86d2f68e7344b2afbc5c6b9f33b06694e5ea40ac6f77c90fecc7992f9b",
+    "index.html": "bfb7c7156efd4355b46f7c10354de0002dc9144ef1d4dc1e1b966fccdb7e746e",
+    "plugins/com.codepilot1c.core_1.4.0.20261231zbridge28r1.jar": "fb70bfc0a9876016a21da4de94253a26af0c429bc1ac3958d8a08db8658f3481",
+    "plugins/com.codepilot1c.ui_1.4.0.20261231zbridge28r1.jar": "80020fd199ca770425723bbb089dccfd9f13524e16c91fbbfa046a240ac06242"
   },
   "license": "AGPL-3.0",
   "product": "EDT Agent Bridge",
-  "source": "https://github.com/Nspection/edt-agent-bridge/tree/aaea6835296c632d00227400f08d845f7fa4bd7f",
-  "source_commit": "aaea6835296c632d00227400f08d845f7fa4bd7f",
-  "source_tree": "9c337b8b3635b1d782817c78b543a123440d475b",
+  "source": "https://github.com/Nspection/edt-agent-bridge/tree/4adf393ecebbfbf4f61b41eccb903267d4c4d7f8",
+  "source_commit": "4adf393ecebbfbf4f61b41eccb903267d4c4d7f8",
+  "source_tree": "86c7a2f6381a69d9e2e60b86ffda530ab582b584",
   "validation": {
     "ci_runs": [
-      52699492232,
-      52707531406
+      52931048129
     ],
-    "edt_check_live_rows": 918510,
-    "java_ci_run_id": 52707531406,
-    "java_tests_passed": 1907,
-    "java_verification_attempt": 1,
+    "focused_tests_passed": 20,
+    "headless_diagnostics_counts": [
+      19,
+      20,
+      19
+    ],
+    "java_ci_run_id": 52931048129,
+    "java_tests_passed": 1919,
+    "java_verification_attempt": 3,
     "merged_tree_identical": true,
     "native_windows_contract": "passed",
-    "package_archive_sha256": "846a27062529950d9694f5bc44534e055a7a59f2208764e88ad7eba928cdec8c",
-    "verification_run_id": "97f5676ae3074349aa8efa1212ba2fcf",
+    "package_archive_sha256": "0275745b1170eb2d5a456d99d20f306cb51a4985fbd3d0f3d6855a28ba3c90c1",
+    "verification_run_id": "1c4a94f035e84d11b56128cfb65a2ba8",
     "verified_pull_requests": [
-      178,
-      179
+      182
     ]
   },
-  "version": "1.4.0.20261230zbridge25r1"
+  "version": "1.4.0.20261231zbridge28r1"
 }
