@@ -98,6 +98,10 @@ public class DynamicCheckIsolationTest {
 
             assertTrue(repository.getChecksWithDescriptions().containsKey(uid));
             assertTrue(BridgeCheckRules.isDeferredUntilRestart(rule.code()));
+            var error = org.junit.Assert.assertThrows(IllegalStateException.class,
+                    () -> BridgeCheckRules.validationRules(repository));
+            assertTrue(error.getMessage().contains("diagnostics_unconfirmed"));
+            assertTrue(error.getMessage().contains("restart EDT"));
             assertEquals(1, repository.registrations);
         } finally {
             BridgeCheckRules.release(repository);

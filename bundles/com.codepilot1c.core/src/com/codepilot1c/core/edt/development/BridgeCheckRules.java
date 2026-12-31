@@ -346,6 +346,17 @@ public final class BridgeCheckRules {
         registered.get(repository).add(provider);
     }
 
+    // Under the same monitor as rule_create/update/delete. A saved definition need not
+    // be the definition used by the running EDT executor until the next startup.
+    static synchronized Set<String> validationRules(ICheckRepository repository) {
+        if (!deferredUntilRestart.isEmpty())
+            throw new IllegalStateException("diagnostics_unconfirmed: restart EDT to apply pending dynamic checks");
+        if (!loadProblems.isEmpty() || !failures.getOrDefault(repository,Map.of()).isEmpty()
+                || !built.keySet().containsAll(rules.keySet()))
+            throw new IllegalStateException("diagnostics_unconfirmed: dynamic checks failed to load");
+        return Set.copyOf(rules.keySet());
+    }
+
     static synchronized boolean isDeferredUntilRestart(String code) {
         return deferredUntilRestart.contains(code);
     }

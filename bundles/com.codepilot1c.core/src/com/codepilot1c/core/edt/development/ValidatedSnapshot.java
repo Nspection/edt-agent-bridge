@@ -14,6 +14,7 @@ import org.eclipse.core.resources.*;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import org.eclipse.core.runtime.jobs.Job;
 import org.osgi.framework.FrameworkUtil;
+import com.e1c.g5.v8.dt.check.ICheckScheduler;
 import com._1c.g5.v8.dt.core.platform.IWorkspaceOrchestrator;
 import com._1c.g5.v8.dt.validation.marker.v2.IMarkerManagerV2;
 import com.codepilot1c.core.internal.VibeCorePlugin;
@@ -87,7 +88,9 @@ public final class ValidatedSnapshot {
                     long validated = System.nanoTime();
                     deadline.phase = "snapshot";
                     var result = new LinkedHashMap<>(capture.call());
-                    if (!Boolean.FALSE.equals(result.get("builders_busy")) || !barrier.current(stamp,deadline))
+                    if (!Boolean.FALSE.equals(result.get("builders_busy")))
+                        throw new IllegalStateException("diagnostics_unconfirmed: workspace builders pending");
+                    if (!barrier.current(stamp,deadline))
                         throw new IllegalStateException("diagnostics_unconfirmed: project changed or validation pending");
                     deadline.remaining();
                     barrier.confirm(result, deadline);
@@ -263,6 +266,7 @@ public final class ValidatedSnapshot {
             var model = plugin.getDtProjectManager().getDtProject(project);
             if (model == null || repo.getCheckUids().getOrDefault(model,Set.of()).isEmpty())
                 throw new IOException("EDT check settings unavailable");
+            BridgeCheckRules.validationRules(repo);
             var settings = new TreeMap<String,Object>();
             for (var uid : repo.getCheckUids().get(model)) {
                 var check = repo.getSettings(uid,project);
@@ -280,6 +284,7 @@ public final class ValidatedSnapshot {
                 if (!ChangeCheckRetention.isRegular(rules)) throw new IOException("Invalid dynamic rules");
                 digest.update(Files.readAllBytes(rules));
             }
+            BridgeCheckRules.validationRules(repo);
             return HexFormat.of().formatHex(digest.digest());
         }
 
@@ -309,22 +314,60 @@ public final class ValidatedSnapshot {
             if (!derived.waitAllComputations(deadline.remaining()) || !derived.isAllComputed())
                 throw new IOException("EDT validation incomplete");
             var context = FrameworkUtil.getBundle(ValidatedSnapshot.class).getBundleContext();
+            // A restart replaces the executors, but existing marker storage can still
+            // describe yesterday's dynamic rule on an unchanged module.
+            var repo = plugin.getCheckRepository();
+            var dynamic = BridgeCheckRules.validationRules(repo);
+            if (!dynamic.isEmpty()) {
+                var applicable = repo.getCheckUids().get(plugin.getDtProjectManager().getDtProject(project));
+                var selected = new HashSet<String>();
+                for (var uid : applicable) {
+                    if (BridgeCheckRules.OWNER.equals(uid.getContributorId()) && dynamic.contains(uid.getCheckId())
+                            && repo.getSettings(uid,project).isEnabled()) {
+                        if (!repo.toUid(uid.getCheckId(),project).equals(Set.of(uid)))
+                            throw new IOException("diagnostics_unconfirmed: ambiguous dynamic check");
+                        selected.add(uid.getCheckId());
+                    }
+                }
+                // Empty means every check to EDT. Never submit an empty selection.
+                if (!selected.isEmpty()) {
+                    var scheduler = Objects.requireNonNull(context.getServiceReference(ICheckScheduler.class),
+                            "diagnostics_unconfirmed: validation scheduler unavailable");
+                    try {
+                        context.getService(scheduler).scheduleValidation(project,selected,Set.of(),deadline);
+                    } finally { context.ungetService(scheduler); }
+                    if (!derived.waitAllComputations(deadline.remaining()) || !derived.isAllComputed())
+                        throw new IOException("diagnostics_unconfirmed: dynamic checks pending");
+                }
+            }
             var ref = Objects.requireNonNull(context.getServiceReference(IMarkerManagerV2.class),"EDT markers unavailable");
             try { context.getService(ref).commit(List.of(project)); }
             finally { context.ungetService(ref); }
+            // Publishing resource changes in the workbench can enqueue a follow-up
+            // auto-build. A sleeping build still belongs to the job family.
+            jobs.join(ResourcesPlugin.FAMILY_AUTO_BUILD,deadline);
+            jobs.join(ResourcesPlugin.FAMILY_MANUAL_BUILD,deadline);
+            deadline.remaining();
+            plugin.getBmModelManager().waitModelSynchronization(project);
+            if (!derived.waitAllComputations(deadline.remaining()) || !derived.isAllComputed())
+                throw new IOException("diagnostics_unconfirmed: follow-up checks pending");
         }
 
         @Override public void confirm(Map<String,Object> result, Deadline deadline) throws IOException {
             if (deadline.isCanceled()) throw new IOException("validation_timeout");
+            BridgeCheckRules.validationRules(plugin.getCheckRepository());
             result.put("diagnostics_consistency",reconcile(plugin.getStateLocation().toFile().toPath(),
                     inputs,Objects.requireNonNull(observed)));
         }
 
         @Override public boolean current(Object stamp, Deadline deadline) throws Exception {
-            return project.isAccessible() && profile.equals(activeProfile())
-                    && stamp.equals(sources(project.getLocation().toFile().toPath().toRealPath(),deadline))
-                    && project.isSynchronized(IResource.DEPTH_INFINITE)
-                    && plugin.getDerivedDataManagerProvider().get(project).isAllComputed();
+            if (!project.isAccessible() || !profile.equals(activeProfile()))
+                throw new IOException("diagnostics_unconfirmed: validation profile changed");
+            if (!stamp.equals(sources(project.getLocation().toFile().toPath().toRealPath(),deadline)))
+                throw new IOException("diagnostics_unconfirmed: project sources changed");
+            if (!project.isSynchronized(IResource.DEPTH_INFINITE))
+                throw new IOException("diagnostics_unconfirmed: workspace refresh pending");
+            return plugin.getDerivedDataManagerProvider().get(project).isAllComputed();
         }
     }
 }
